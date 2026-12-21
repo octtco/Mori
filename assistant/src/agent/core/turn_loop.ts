@@ -2,11 +2,11 @@ import { chatOptions, type ChatOptions } from "./chat_controls.ts";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
+import { BudgetExceededError, detectInlineSecretPattern, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type {
   ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, DeviceContext, MessageImageAttachment,
-  MessageRecord, ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
+  MessageRecord, ModelConversationItem, ModelRoleSlot, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
   ReasoningEffort, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind,
   ToolExecutionRecord, TraceLinkRelation,
 } from "../../types.ts";
@@ -20,13 +20,14 @@ import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/id
 import { stepDownReasoningEffort } from "../providers/reasoning_capability.ts";
 import {
   buildContextManifest, buildConversationItems, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
-  formatContextBudgetHint, isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage,
-  selectContextHistoryWithDiagnostics, toolAllowedInSession, type ContextMessage,
+  formatContextBudgetHint, getCachedToolSchemaMeta, isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS,
+  readWorkspaceImage, selectContextHistoryWithDiagnostics, toolAllowedInSession,
+  type ContextMessage, type PersistedTurnContextSnapshot,
 } from "./context_builder.ts";
 import {
-  checkpointItem, compactConversation, estimateTokens, formatUserMessageEnvelope, isContextOverflowError,
-  isTruncatedFinishReason, modelMessagesFromItems, repairConversationItemEdges, resolveContextWindow, withTurnContext,
-  type CompactionEvent,
+  checkpointItem, compactConversation, estimateTokens, extractTurnContextEnvelope, formatUserMessageEnvelope,
+  isContextOverflowError, isTruncatedFinishReason, modelMessagesFromItems, repairConversationItemEdges,
+  resolveContextWindow, withTurnContext, type CompactionEvent,
 } from "./rolling_context.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
 import type { TrustProfile } from "./permission_policy.ts";
@@ -154,8 +155,168 @@ type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; sessi
 interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[]; allowRestrictedModelEgress?: boolean; }
 type EventListener = (event: RuntimeEvent) => void;
 
-const STREAM_FLUSH_INTERVAL_MS = 150;
+const STREAM_FLUSH_INTERVAL_MS = 1_500;
+const REASONING_SCAN_OVERLAP_CHARS = 256;
+const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
+const MAX_PERSISTED_TURN_CONTEXT_CHARS = 24_000;
 const MAX_EVENT_BUFFER = 512;
+
+export type PrefixCacheDriftReason =
+  | "none"
+  | "model_changed"
+  | "instructions_changed"
+  | "tools_changed"
+  | "anchor_moved"
+  | "compaction"
+  | "item_mutated"
+  | "prefix_shrunk";
+
+export interface PrefixCacheCheckResult {
+  provider: string;
+  model: string;
+  instructionsHash: string;
+  toolsHash: string;
+  itemsPrefixHash: string;
+  previousItemCount: number;
+  currentItemCount: number;
+  longestCommonPrefixItems: number;
+  firstDivergentItemIndex: number | null;
+  commonPrefixRatio: number;
+  driftReason: PrefixCacheDriftReason;
+  cachePrefixDrift: Record<string, unknown> | null;
+}
+
+interface PrefixCacheSnapshot {
+  provider: string;
+  model: string;
+  instructionsHash: string;
+  toolsHash: string;
+  windowAnchorMessageId: string | null;
+  compactionCutoffMessageId: string | null;
+  itemHashes: string[];
+  itemsPrefixHash: string;
+}
+
+function hashWireItem(item: ModelConversationItem): string {
+  const sig = item.type === "message"
+    ? `m:${item.role}:${item.content}:${item.images?.map((im) => `${im.mimeType}:${im.dataBase64.length}:${im.basename ?? ""}`).join(",") ?? ""}`
+    : item.type === "function_call"
+      ? `fc:${item.callId}:${item.name}:${item.argumentsJson}`
+      : `fco:${item.callId}:${item.output}`;
+  return createHash("sha256").update(sig, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * Agent-layer KV prefix cache monitor (zero kernel edits): compares instructionsHash, toolsHash,
+ * and per-item wire hashes against the previous step/turn to detect real prefix divergence.
+ */
+export class PrefixCacheTracker {
+  private readonly snapshots = new Map<string, PrefixCacheSnapshot>();
+  private readonly lastResults = new Map<string, PrefixCacheCheckResult>();
+
+  public checkAndRecord(params: {
+    sessionId: string;
+    roleSlot: ModelRoleSlot;
+    provider: string;
+    model: string;
+    instructionsHash: string;
+    toolsHash: string;
+    windowAnchorMessageId: string | null;
+    compactionCutoffMessageId: string | null;
+    items: readonly ModelConversationItem[];
+  }): PrefixCacheCheckResult {
+    const key = `${params.sessionId}:${params.roleSlot}`;
+    const itemHashes = params.items.map(hashWireItem);
+    const itemsPrefixHash = createHash("sha256").update(itemHashes.join("|"), "utf8").digest("hex").slice(0, 16);
+    const prev = this.snapshots.get(key);
+
+    let result: PrefixCacheCheckResult;
+    if (!prev) {
+      result = {
+        provider: params.provider,
+        model: params.model,
+        instructionsHash: params.instructionsHash,
+        toolsHash: params.toolsHash,
+        itemsPrefixHash,
+        previousItemCount: 0,
+        currentItemCount: itemHashes.length,
+        longestCommonPrefixItems: 0,
+        firstDivergentItemIndex: null,
+        commonPrefixRatio: 1,
+        driftReason: "none",
+        cachePrefixDrift: null,
+      };
+    } else {
+      const minLen = Math.min(prev.itemHashes.length, itemHashes.length);
+      let lcp = 0;
+      while (lcp < minLen && prev.itemHashes[lcp] === itemHashes[lcp]) lcp += 1;
+      const firstDivergentItemIndex = lcp < prev.itemHashes.length ? lcp : null;
+      const commonPrefixRatio = prev.itemHashes.length > 0 ? Number((lcp / prev.itemHashes.length).toFixed(4)) : 1;
+
+      let driftReason: PrefixCacheDriftReason = "none";
+      if (prev.provider !== params.provider || prev.model !== params.model) driftReason = "model_changed";
+      else if (prev.instructionsHash !== params.instructionsHash) driftReason = "instructions_changed";
+      else if (prev.toolsHash !== params.toolsHash) driftReason = "tools_changed";
+      else if (prev.compactionCutoffMessageId !== params.compactionCutoffMessageId) driftReason = "compaction";
+      else if (prev.windowAnchorMessageId !== params.windowAnchorMessageId) driftReason = "anchor_moved";
+      else if (lcp < prev.itemHashes.length) {
+        driftReason = itemHashes.length < prev.itemHashes.length && lcp === itemHashes.length
+          ? "prefix_shrunk"
+          : "item_mutated";
+      }
+
+      result = {
+        provider: params.provider,
+        model: params.model,
+        instructionsHash: params.instructionsHash,
+        toolsHash: params.toolsHash,
+        itemsPrefixHash,
+        previousItemCount: prev.itemHashes.length,
+        currentItemCount: itemHashes.length,
+        longestCommonPrefixItems: lcp,
+        firstDivergentItemIndex,
+        commonPrefixRatio,
+        driftReason,
+        cachePrefixDrift: driftReason === "none"
+          ? null
+          : {
+              reason: driftReason,
+              firstDivergentItemIndex,
+              longestCommonPrefixItems: lcp,
+              previousItemCount: prev.itemHashes.length,
+              currentItemCount: itemHashes.length,
+              commonPrefixRatio,
+            },
+      };
+    }
+
+    this.snapshots.delete(key);
+    this.snapshots.set(key, {
+      provider: params.provider,
+      model: params.model,
+      instructionsHash: params.instructionsHash,
+      toolsHash: params.toolsHash,
+      windowAnchorMessageId: params.windowAnchorMessageId,
+      compactionCutoffMessageId: params.compactionCutoffMessageId,
+      itemHashes,
+      itemsPrefixHash,
+    });
+    this.lastResults.delete(key);
+    this.lastResults.set(key, result);
+    if (this.snapshots.size > 512) {
+      const oldest = this.snapshots.keys().next().value;
+      if (oldest) {
+        this.snapshots.delete(oldest);
+        this.lastResults.delete(oldest);
+      }
+    }
+    return result;
+  }
+
+  public getLastCheck(sessionId: string, roleSlot: ModelRoleSlot = "companion"): PrefixCacheCheckResult | null {
+    return this.lastResults.get(`${sessionId}:${roleSlot}`) ?? null;
+  }
+}
 function isReasoningRejection(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const { status, body, message } = err as { status?: number; body?: string; message?: string };
@@ -193,6 +354,7 @@ export class AssistantRuntime {
   private readonly activeTraceIds = new Map<string, string>();
   private readonly pendingSteers = new Map<string, PendingSteer[]>();
   private readonly activeSnapshots = new Map<string, ActiveTurnSnapshot>();
+  private readonly prefixCacheTracker = new PrefixCacheTracker();
   private readonly listeners = new Set<EventListener>();
   private readonly envelopedListeners = new Set<EventListener>();
   private acceptingTurns = true;
@@ -269,6 +431,9 @@ export class AssistantRuntime {
   public getActiveTurnSnapshot(sessionId: string): ActiveTurnSnapshot | null {
     const s = this.activeSnapshots.get(sessionId);
     return s ? structuredClone(s) : null;
+  }
+  public getLastPrefixCacheCheck(sessionId: string, roleSlot: ModelRoleSlot = "companion"): PrefixCacheCheckResult | null {
+    return this.prefixCacheTracker.getLastCheck(sessionId, roleSlot);
   }
   public waitForSessionIdle(sessionId: string): Promise<void> { return this.concurrency.waitForSessionIdle(sessionId); }
 
@@ -552,6 +717,22 @@ export class AssistantRuntime {
     const enabledTools = (opts.toolGateway?.listDescriptors(false) ?? [])
       .filter((t) => toolAllowedInSession(t.name, session.kind) && (scope !== "public_only" || !PRIVATE_SCOPE_TOOLS.has(t.name)));
     const replayableTools = new Set(enabledTools.filter((t) => t.effectiveMode !== "deny").map((t) => t.name));
+    const instructionsContentHash = createHash("sha256").update(instructions, "utf8").digest("hex").slice(0, 16);
+    const instructionsTokens = estimateTokens(instructions);
+    const precomputedToolEntries = enabledTools.map((t) => ({
+      name: t.name,
+      schemaHash: getCachedToolSchemaMeta(t).schemaHash,
+      effectiveMode: t.effectiveMode ?? t.defaultPermission,
+    }));
+    const toolsDigest = createHash("sha256").update(JSON.stringify(precomputedToolEntries), "utf8").digest("hex").slice(0, 16);
+    const toolsTokens = enabledTools.reduce((sum, t) => sum + getCachedToolSchemaMeta(t).tokenEstimate, 0);
+    const precomputedStatic = {
+      instructionsContentHash,
+      instructionsTokens,
+      toolEntries: precomputedToolEntries,
+      toolsDigest,
+      toolsTokens,
+    };
 
     const providerInfo = this.gateway.getSessionProviderInfo(session.id, roleSlot);
     const contextWindow = opts.contextWindowTokens ?? resolveContextWindow(providerInfo.model);
@@ -577,12 +758,14 @@ export class AssistantRuntime {
       && (initialRestrictedOptIn === true || storedCp.dataClass !== "restricted")
       ? storedCp : null;
     let includedStart = cpIdx >= 0 ? cpIdx : -1;
+    let anchorRolledOver = false;
 
     // Advance hysteresis anchor in ONE coarse batch ONLY once messages after anchor exceed hysteresisMax (20 -> 60 pure append, U02).
     if (session.kind === "bot" && canCompact && curIdx > 0) {
       const priorWindow = allMessages.slice(includedStart + 1, curIdx)
         .filter((m) => (m.role === "user" || m.role === "assistant") && (m.status === "committed" || m.status === "interrupted"));
       if (priorWindow.length > hysteresisMax) {
+        anchorRolledOver = true;
         const retireCount = Math.max(1, priorWindow.length - hysteresisMin);
         const retired = priorWindow.slice(0, retireCount);
         const newAnchor = retired.at(-1)!;
@@ -645,6 +828,7 @@ export class AssistantRuntime {
       const projection = this.segmentedContext.projectMessages(session.id, history, {
         allowRestricted: initialRestrictedOptIn === true,
         protectedMessageIds: [userMessage.id],
+        windowMessages: allMessages,
       });
       if (projection.activeBlocks.length > 0) {
         effectiveHistory = projection.projectedMessages.filter(
@@ -662,7 +846,13 @@ export class AssistantRuntime {
       }
     }
     const itemMessageIds = new Map<ModelConversationItem, string>();
-    const rawItems = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history: effectiveHistory, scope, availableTools: replayableTools, itemMessageIds });
+    const replayedWindowBlockHashes: Record<string, string> = {};
+    const rawItems = buildConversationItems({
+      db: this.db, toolGateway: opts.toolGateway, session, history: effectiveHistory, scope,
+      availableTools: replayableTools, itemMessageIds,
+      currentUserMessageId: userMessage.id,
+      replayedWindowBlockHashes,
+    });
     const items = repairConversationItemEdges(rawItems);
     if (syntheticBlockEndIds.size > 0) {
       for (const [item, msgId] of itemMessageIds) {
@@ -689,17 +879,19 @@ export class AssistantRuntime {
     ) {
       const dynamicTokens = dynamic.blocks.length ? estimateTokens(dynamic.blocks.join("\n\n")) : 0;
       const checkpointTokens = checkpoint ? estimateTokens(checkpointItem(checkpoint.summaryText, checkpoint.dataClass)) : 0;
-      const projectedTotalTokens = estimateTokens(instructions) + estimateTokens(enabledTools) + estimateTokens(items) + dynamicTokens + checkpointTokens;
+      const projectedTotalTokens = instructionsTokens + toolsTokens + estimateTokens(items) + dynamicTokens + checkpointTokens;
       const occupancyRatio = contextWindow > 0 ? projectedTotalTokens / contextWindow : 0;
       const uncompressedCount = effectiveHistory.filter(
         (m) => m.id !== userMessage.id && !m.metadata.compressedSegment,
       ).length;
       const budgetHint = formatContextBudgetHint(occupancyRatio, uncompressedCount);
       if (budgetHint) {
+        const budgetHash = createHash("sha256").update(budgetHint, "utf8").digest("hex").slice(0, 16);
         dynamic.blocks.push(budgetHint);
+        dynamic.blockEntries?.push({ name: "context_budget_hint", text: budgetHint, contentHash: budgetHash, dataClass: "public", deduplicatable: false });
         dynamic.dynamicBlocks.push({
           name: "context_budget_hint",
-          contentHash: createHash("sha256").update(budgetHint, "utf8").digest("hex").slice(0, 16),
+          contentHash: budgetHash,
           tokenEstimate: estimateTokens(budgetHint),
           dataClass: "public",
           included: true,
@@ -707,10 +899,73 @@ export class AssistantRuntime {
       }
     }
     if (currentItem?.type === "message") {
-      currentItem.content = withTurnContext(currentItem.content, dynamic.blocks.join("\n\n"), {
-        snapshotAt: new Date(startedAt),
-        messageId: userMessage.id,
+      const allDynamicEntries = dynamic.blockEntries ?? dynamic.blocks.map((text, idx) => ({
+        name: `block_${idx}`,
+        text,
+        contentHash: createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16),
+        dataClass: dynamic.dataClasses[idx] ?? "personal",
+        deduplicatable: false,
+      }));
+      const emittedEntries = allDynamicEntries.filter((entry) => {
+        if (!entry.deduplicatable) return true;
+        const prevHash = replayedWindowBlockHashes[entry.name];
+        if (prevHash && prevHash === entry.contentHash) {
+          const diag = dynamic.dynamicBlocks.find((b) => b.name === entry.name && b.included && b.contentHash === entry.contentHash);
+          if (diag) diag.reason = "inherited_in_prefix";
+          return false;
+        }
+        return true;
       });
+      const nextWindowBlockHashes: Record<string, string> = {};
+      for (const entry of allDynamicEntries) {
+        if (entry.deduplicatable) nextWindowBlockHashes[entry.name] = entry.contentHash;
+      }
+      const emittedContextText = emittedEntries.map((e) => e.text).join("\n\n");
+      if (emittedContextText) {
+        currentItem.content = withTurnContext(currentItem.content, emittedContextText, {
+          snapshotAt: new Date(startedAt),
+          messageId: userMessage.id,
+        });
+        const emittedDataClass = resolveEffectiveDataClass(emittedEntries.map((e) => e.dataClass));
+        const renderedEnvelope = extractTurnContextEnvelope(currentItem.content);
+        const canPersistSnapshot = Boolean(
+          renderedEnvelope
+          && session.kind === "bot"
+          && renderedEnvelope.length <= MAX_PERSISTED_TURN_CONTEXT_CHARS
+          && emittedDataClass !== "restricted"
+          && emittedDataClass !== "secret"
+          && session.dataClass !== "restricted"
+          && userMessage.dataClass !== "restricted"
+          && (scope !== "public_only" || emittedDataClass === "public")
+          && !detectInlineSecretPattern([renderedEnvelope]),
+        );
+        if (canPersistSnapshot && renderedEnvelope) {
+          const cognitiveIdSet = new Set<string>(dynamic.recalledMemoryIds);
+          const sourceRefSet = new Set<string>();
+          for (const c of dynamic.memoryCandidates) {
+            if (c.decision !== "included") continue;
+            if (c.source === "retired_history") sourceRefSet.add(`message:${c.id}`);
+            else cognitiveIdSet.add(c.id);
+          }
+          for (const r of dynamic.rules) {
+            if (r.decision === "applied" || r.decision === "candidate") cognitiveIdSet.add(r.id);
+          }
+          for (const ref of dynamic.sourceRefs) {
+            if (ref.sourceKind === "message") sourceRefSet.add(`message:${ref.sourceId}`);
+            else if (ref.sourceKind === "cognitive_doc") cognitiveIdSet.add(ref.sourceId);
+          }
+          const turnContextSnapshot: PersistedTurnContextSnapshot = {
+            envelope: renderedEnvelope,
+            dataClass: emittedDataClass === "public" ? "public" : "personal",
+            blockHashes: nextWindowBlockHashes,
+            ...(sourceRefSet.size > 0 ? { sourceRefs: Array.from(sourceRefSet) } : {}),
+            ...(cognitiveIdSet.size > 0 ? { cognitiveIds: Array.from(cognitiveIdSet) } : {}),
+          };
+          userMessage = this.db.updateMessage(userMessage.id, { metadata: { turnContextSnapshot } });
+        }
+      } else if (userMessage.metadata.turnContextSnapshot !== undefined) {
+        userMessage = this.db.updateMessage(userMessage.id, { metadata: { turnContextSnapshot: null } });
+      }
       currentItem.dataClass = resolveEffectiveDataClass([currentItem.dataClass, ...contextDataClasses]);
     }
     if (checkpoint) items.unshift(checkpointItem(checkpoint.summaryText, checkpoint.dataClass));
@@ -762,10 +1017,19 @@ export class AssistantRuntime {
     let reasoningStepDownCount = 0;
     let allowRestrictedModelEgress = initialRestrictedOptIn;
     let compaction: CompactionEvent | undefined;
+    let manifestHistory: ContextMessage[] = history;
+    let manifestExcludedCount = excludedMessageCount;
+    let reasoningSecretDetected = false;
+    let reasoningScanTail = "";
+    const lastModelCallMs = session.lastModelCallAt ? Date.parse(session.lastModelCallAt) : NaN;
+    const isCacheWarm = Number.isFinite(lastModelCallMs)
+      && (startedAt - lastModelCallMs) <= PROMPT_CACHE_WARM_WINDOW_MS
+      && !anchorRolledOver;
     const restrictsOriginal = responseDataClass === "restricted" || items.some((i) => i.dataClass === "restricted");
     const reasoningSummary = (): string | undefined => {
+      if (reasoningSecretDetected) return "[redacted secret]";
       const t = reasoningAccumulated.trim();
-      return classifyLocalSensitivity(t).level === "secret" ? "[redacted secret]" : t.slice(0, 6_000) || undefined;
+      return t.slice(0, 6_000) || undefined;
     };
 
     const drainSteers = (stepText?: string): boolean => {
@@ -795,11 +1059,23 @@ export class AssistantRuntime {
       });
       assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
       this.emit({ type: "turn.steer_applied", sessionId: session.id, messageId: assistantMessage.id, steerMessageIds });
+      opts.traceStore?.startSpan({
+        traceId,
+        parentSpanId: turnSpanId,
+        kind: "turn_steer",
+        name: "turn.steer_applied",
+        status: "ok",
+        endedAt: new Date().toISOString(),
+        sessionId: session.id,
+        messageId: assistantMessage.id,
+        summary: { steerMessageIds, count: steerMessageIds.length },
+      });
       return true;
     };
 
     const compact = async (request: ModelStreamRequest, trigger: CompactionEvent["trigger"], keepRecentTokens: number) => {
       if (!canCompact && session.kind !== "work") return false;
+      const compactStartedAt = new Date().toISOString();
       const result = await compactConversation({
         db: this.db, gateway: this.gateway, items, itemMessageIds, currentUserId: userMessage.id, request, checkpoint, keepRecentTokens, trigger,
         canPersist: (cutoffId) => {
@@ -812,6 +1088,23 @@ export class AssistantRuntime {
       });
       if (!result) return false;
       checkpoint = result.checkpoint; compaction = result.event;
+      const cutoffPos = manifestHistory.findIndex((m) => m.id === result.checkpoint.cutoffMessageId);
+      if (cutoffPos >= 0) {
+        manifestExcludedCount += cutoffPos + 1;
+        manifestHistory = manifestHistory.slice(cutoffPos + 1);
+      }
+      opts.traceStore?.startSpan({
+        traceId,
+        parentSpanId: turnSpanId,
+        kind: "context_compaction",
+        name: `turn.context_compaction.${trigger}`,
+        status: "ok",
+        startedAt: compactStartedAt,
+        endedAt: new Date().toISOString(),
+        sessionId: session.id,
+        messageId: assistantMessage.id,
+        summary: { ...result.event },
+      });
       return true;
     };
 
@@ -833,14 +1126,19 @@ export class AssistantRuntime {
           metadata: { trustedConversation: opts.trustedConversationEgress === true && scope === "full_trust" && session.kind === "bot" },
           signal: controller.signal,
         };
-        const est = estimateTokens(instructions) + estimateTokens(enabledTools) + estimateTokens(items);
+        const est = instructionsTokens + toolsTokens + estimateTokens(items);
         if (est > contextWindow - compactionReserveTokens) {
-          await compact(request, "threshold", Math.min(compactionKeepRecentTokens, Math.max(0, contextWindow - compactionReserveTokens - estimateTokens(instructions) - estimateTokens(enabledTools))));
+          await compact(request, "threshold", Math.min(compactionKeepRecentTokens, Math.max(0, contextWindow - compactionReserveTokens - instructionsTokens - toolsTokens)));
         }
 
         let emittedOutput = false, compactedOverflow = false;
+        let stepUsage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+        let prefixCheck: PrefixCacheCheckResult | null = null;
         for (;;) {
-          const wireItems = prepareWireItems({ workspaceDir: this.workspaceDir, items, itemMessageIds, imageAttachments, imagesDisabled });
+          const wireItems = prepareWireItems({
+            workspaceDir: this.workspaceDir, items, itemMessageIds, imageAttachments, imagesDisabled,
+            maxMaterializedImages: (isCacheWarm && !compaction) ? 8 : 3,
+          });
           request.items = wireItems;
           const turnStart = currentItem ? items.indexOf(currentItem) : -1;
           request.currentTurnItemStart = turnStart >= 0 ? turnStart : undefined;
@@ -862,6 +1160,17 @@ export class AssistantRuntime {
             compaction,
             ...(captureWireOnSuccess ? { captureWireOnSuccess: true } : {}),
           };
+          prefixCheck = this.prefixCacheTracker.checkAndRecord({
+            sessionId: session.id,
+            roleSlot,
+            provider: providerInfo.name,
+            model: providerInfo.model,
+            instructionsHash: instructionsContentHash,
+            toolsHash: toolsDigest,
+            windowAnchorMessageId: session.windowAnchorMessageId ?? null,
+            compactionCutoffMessageId: checkpoint?.cutoffMessageId ?? null,
+            items: wireItems,
+          });
           if (opts.traceStore) {
             const manifest = buildContextManifest({
               stepIndex: step + 1,
@@ -869,8 +1178,8 @@ export class AssistantRuntime {
               instructions,
               identityHashes,
               compactionCutoffMessageId: checkpoint?.cutoffMessageId ?? null,
-              history,
-              excludedMessageCount,
+              history: manifestHistory,
+              excludedMessageCount: manifestExcludedCount,
               excludedReasons,
               items: wireItems,
               currentTurnItemStart: request.currentTurnItemStart ?? null,
@@ -881,6 +1190,7 @@ export class AssistantRuntime {
               allowRestricted: allowRestrictedModelEgress === true,
               trustedConversation: opts.trustedConversationEgress === true && scope === "full_trust" && session.kind === "bot",
               segmentedContext: segmentedProjectionMeta,
+              precomputedStatic,
             });
             opts.traceStore.recordContextManifest({
               traceId,
@@ -897,6 +1207,16 @@ export class AssistantRuntime {
               if (chunk.type === "reasoning_delta") {
                 if (!chunk.text) continue;
                 const prev = snapshot.reasoningSummary;
+                if (!reasoningSecretDetected) {
+                  const scanWindow = reasoningScanTail + chunk.text;
+                  if (classifyLocalSensitivity(scanWindow).level === "secret") {
+                    reasoningSecretDetected = true;
+                  } else {
+                    reasoningScanTail = scanWindow.length > REASONING_SCAN_OVERLAP_CHARS
+                      ? scanWindow.slice(-REASONING_SCAN_OVERLAP_CHARS)
+                      : scanWindow;
+                  }
+                }
                 reasoningAccumulated += chunk.text;
                 snapshot.reasoningSummary = reasoningSummary() ?? "";
                 if (snapshot.reasoningSummary !== "[redacted secret]" || prev !== snapshot.reasoningSummary) {
@@ -919,6 +1239,7 @@ export class AssistantRuntime {
                 }
                 if (chunk.toolCalls?.length) pendingCalls = chunk.toolCalls;
                 if (chunk.finishReason) lastFinishReason = chunk.finishReason;
+                stepUsage = chunk.usage;
                 aggregateUsage.inputTokens += chunk.usage.inputTokens;
                 aggregateUsage.cachedTokens += chunk.usage.cachedTokens;
                 aggregateUsage.outputTokens += chunk.usage.outputTokens;
@@ -927,12 +1248,52 @@ export class AssistantRuntime {
               }
             }
             controller.signal.throwIfAborted();
+            if (prefixCheck) {
+              const relayShardMissSuspected = !providerInfo.isMock
+                && prefixCheck.previousItemCount > 0
+                && prefixCheck.driftReason === "none"
+                && stepUsage.inputTokens >= 1024
+                && stepUsage.cachedTokens === 0;
+              const cacheHitPct = stepUsage.inputTokens > 0
+                ? Number(((stepUsage.cachedTokens / stepUsage.inputTokens) * 100).toFixed(1))
+                : null;
+              const prefixDiag = {
+                ...prefixCheck,
+                inputTokens: stepUsage.inputTokens,
+                cachedTokens: stepUsage.cachedTokens,
+                cacheHitPct,
+                relayShardMissSuspected,
+              };
+              this.db.mergeTurnTraceStepMetadata(assistantMessage.id, step + 1, { prefixCache: prefixDiag });
+              opts.traceStore?.startSpan({
+                traceId,
+                parentSpanId: turnSpanId,
+                kind: "cache_prefix",
+                name: `cache.prefix_check.step_${step + 1}`,
+                status: "ok",
+                endedAt: new Date().toISOString(),
+                sessionId: session.id,
+                messageId: assistantMessage.id,
+                summary: { stepIndex: step + 1, ...prefixDiag },
+              });
+            }
             break;
           } catch (error) {
             if (emittedOutput || controller.signal.aborted) throw error;
             if (!imagesDisabled && request.messages.some((m) => m.images?.length) && isImageInputRejectionError(error)) {
               imagesDisabled = true;
               this.db.appendAuditEvent({ eventType: "runtime.images_stripped_fallback", sessionId: session.id, actor: "agent", dataClass: responseDataClass, payload: { messageId: assistantMessage.id, stepIndex: step + 1 } });
+              opts.traceStore?.startSpan({
+                traceId,
+                parentSpanId: turnSpanId,
+                kind: "model_fallback",
+                name: "turn.model_fallback.images_stripped",
+                status: "ok",
+                endedAt: new Date().toISOString(),
+                sessionId: session.id,
+                messageId: assistantMessage.id,
+                summary: { stepIndex: step + 1, reason: "images_stripped_fallback" },
+              });
               continue;
             }
             const currentEffort = reasoningEffortOverride ?? chat?.effort ?? providerInfo.reasoningEffort;
@@ -952,6 +1313,17 @@ export class AssistantRuntime {
                 dataClass: responseDataClass,
                 payload: { messageId: assistantMessage.id, stepIndex: step + 1, from: currentEffort, to: stepped },
               });
+              opts.traceStore?.startSpan({
+                traceId,
+                parentSpanId: turnSpanId,
+                kind: "model_fallback",
+                name: "turn.model_fallback.reasoning_effort",
+                status: "ok",
+                endedAt: new Date().toISOString(),
+                sessionId: session.id,
+                messageId: assistantMessage.id,
+                summary: { stepIndex: step + 1, reason: "reasoning_effort_fallback", from: currentEffort, to: stepped },
+              });
               continue;
             }
             if (compactedOverflow || !isContextOverflowError(error) || !await compact(request, "overflow", Math.max(512, Math.floor(compactionKeepRecentTokens / 2)))) throw error;
@@ -970,7 +1342,7 @@ export class AssistantRuntime {
           db: this.db, toolGateway: opts.toolGateway, rwLock, session, assistantMessageId: assistantMessage.id,
           userDataClass: userMessage.dataClass, contextDataClasses, responseDataClass, scope, pendingCalls, usedCallIds,
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
-          interactive: !!chat, signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
+          interactive: session.kind === "bot", signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
           traceStore: opts.traceStore, traceId, parentSpanId: turnSpanId,
           assistantStepText: stepText, toolCallRepeatCounts, getTrustProfile: opts.getTrustProfile,
         });
@@ -992,11 +1364,132 @@ export class AssistantRuntime {
         if (step + 1 < effectiveMaxSteps) drainSteers();
       }
 
+      // P0-4: Graceful step-limit final synthesis — never discard multi-step tool evidence with a blank cutoff!
+      let synthesizedOnStepLimit = false;
+      if (exhaustedSteps && !controller.signal.aborted && (accumulated.trim().length === 0 || needsStepTextSeparator)) {
+        const synthSpanId = opts.traceStore ? newSpanId() : null;
+        const synthStartedMs = Date.now();
+        if (synthSpanId) {
+          opts.traceStore?.startSpan({
+            spanId: synthSpanId,
+            traceId,
+            parentSpanId: turnSpanId,
+            kind: "step_limit_synthesis",
+            name: "turn.step_limit_synthesis",
+            status: "running",
+            sessionId: session.id,
+            messageId: assistantMessage.id,
+            summary: { effectiveMaxSteps, executedToolCount: executedTools.length },
+          });
+        }
+        try {
+          const synthNote: ModelConversationItem = {
+            type: "message",
+            role: "user",
+            content: `[SYSTEM NOTICE — STEP LIMIT REACHED]\n已达到本轮工具调用步数上限（${effectiveMaxSteps} 步），禁止继续调用工具。请立即基于上方已获取的工具执行结果，直接、简洁地向用户给出：1) 已查明的核心结论与关键证据；2) 尚未完成或未核实的部分；3) 建议的下一步。`,
+            dataClass: responseDataClass,
+          };
+          const synthBaseItems = [...items, synthNote];
+          const synthWireItems = prepareWireItems({
+            workspaceDir: this.workspaceDir,
+            items: synthBaseItems,
+            itemMessageIds,
+            imageAttachments,
+            imagesDisabled,
+            maxMaterializedImages: (isCacheWarm && !compaction) ? 8 : 3,
+          });
+          const effectiveEffort = reasoningEffortOverride ?? chat?.effort;
+          const synthRequest: ModelStreamRequest = {
+            sessionId: session.id,
+            messageId: assistantMessage.id,
+            traceId,
+            spanId: turnSpanId,
+            identityHashes,
+            roleSlot,
+            taskKind,
+            stepIndex: effectiveMaxSteps + 1,
+            recalledMemoryIds: dynamic.recalledMemoryIds,
+            contextDataClasses,
+            instructions,
+            messages: modelMessagesFromItems(synthWireItems),
+            queryPreview: userMessage.content,
+            items: synthWireItems,
+            currentTurnItemStart: currentItem ? Math.max(0, synthBaseItems.indexOf(currentItem)) : undefined,
+            tools: undefined,
+            maxOutputTokens,
+            allowRestrictedModelEgress,
+            ...(reasoningDisabled
+              ? { reasoningEffort: "off" as const, reasoningSummary: false, omitReasoningParameters: true }
+              : effectiveEffort !== undefined
+                ? { reasoningEffort: effectiveEffort, reasoningSummary: effectiveEffort !== "off" }
+                : {}),
+            metadata: {
+              trustedConversation: opts.trustedConversationEgress === true && scope === "full_trust" && session.kind === "bot",
+              stepLimitSynthesis: true,
+            },
+            signal: controller.signal,
+          };
+          let synthText = "";
+          for await (const chunk of this.gateway.streamModel(synthRequest)) {
+            if (chunk.type === "delta" && chunk.text) {
+              const sep = needsStepTextSeparator ? stepTextSeparator(accumulated, chunk.text) : "";
+              needsStepTextSeparator = false;
+              synthText += chunk.text;
+              accumulated += sep + chunk.text;
+              this.emit({ type: "message.delta", sessionId: session.id, messageId: assistantMessage.id, delta: sep + chunk.text });
+              const now = Date.now();
+              if (now - lastFlushAt >= STREAM_FLUSH_INTERVAL_MS) {
+                assistantMessage = this.db.updateMessage(assistantMessage.id, { content: accumulated });
+                lastFlushAt = now;
+              }
+            } else if (chunk.type === "completed") {
+              if (!synthText && chunk.text) {
+                const sep = needsStepTextSeparator ? stepTextSeparator(accumulated, chunk.text) : "";
+                needsStepTextSeparator = false;
+                synthText = chunk.text;
+                accumulated += sep + chunk.text;
+                this.emit({ type: "message.delta", sessionId: session.id, messageId: assistantMessage.id, delta: sep + chunk.text });
+              }
+              if (chunk.finishReason) lastFinishReason = chunk.finishReason;
+              aggregateUsage.inputTokens += chunk.usage.inputTokens;
+              aggregateUsage.cachedTokens += chunk.usage.cachedTokens;
+              aggregateUsage.outputTokens += chunk.usage.outputTokens;
+              aggregateUsage.estimatedCostUsd = Number((aggregateUsage.estimatedCostUsd + chunk.usage.estimatedCostUsd).toFixed(6));
+              if (chunk.responseId) lastResponseId = chunk.responseId;
+            }
+          }
+          synthesizedOnStepLimit = synthText.trim().length > 0;
+          if (synthSpanId) {
+            opts.traceStore?.finishSpan({
+              spanId: synthSpanId,
+              traceId,
+              status: "ok",
+              summaryPatch: { synthesized: synthesizedOnStepLimit, synthChars: synthText.length, durationMs: Date.now() - synthStartedMs },
+            });
+          }
+        } catch (synthErr) {
+          if (controller.signal.aborted || (synthErr instanceof Error && synthErr.name === "AbortError")) throw synthErr;
+          if (synthSpanId) {
+            opts.traceStore?.finishSpan({
+              spanId: synthSpanId,
+              traceId,
+              status: "error",
+              errorCode: "step_limit_synthesis_failed",
+              errorClass: synthErr instanceof Error ? synthErr.name : "Error",
+              summaryPatch: { error: (synthErr instanceof Error ? synthErr.message : String(synthErr)).slice(0, 240), durationMs: Date.now() - synthStartedMs },
+            });
+          }
+        }
+      }
+
       const truncated = lastPendingCallsCount === 0 && isTruncatedFinishReason(lastFinishReason);
       this.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date().toISOString() });
       const factCard = buildToolFactCard(executedTools);
       if (exhaustedSteps) {
-        accumulated += `${accumulated ? "\n\n" : ""}已达到本轮操作步数上限（${effectiveMaxSteps} 步），任务尚未完成。进度已保存，可以继续。`;
+        const limitNotice = synthesizedOnStepLimit
+          ? `（注：已达到本轮操作步数上限 ${effectiveMaxSteps} 步；以上为基于已收集证据的阶段性结论，如需继续排查可直接让我接着查。）`
+          : `已达到本轮操作步数上限（${effectiveMaxSteps} 步），任务尚未完成。进度已保存，可以继续。`;
+        accumulated += `${accumulated ? "\n\n" : ""}${limitNotice}`;
         if (factCard?.status === "completed") factCard.status = "paused";
       }
       const toolSummary = turnApprovals.some(a => a.details.reminderDraft) ? "请确认提醒时间。" : !factCard ? ""

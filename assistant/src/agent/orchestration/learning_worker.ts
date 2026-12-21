@@ -107,6 +107,7 @@ const LEARNING_PROPOSAL_SYSTEM_PROMPT = [
   "5. Resolve indirect coreferences using `nearbyDialogue` and `visibleItems` (e.g. if Nut75 keyboard is in `visibleItems` and user says \"我已经换掉那把键盘了\", emit an `entity_transition` with `targetItemId` + `expectedVersion` and `nextStatus: \"retired\"` or `\"unknown\"`).",
   "6. Keep distinct items/models strictly separate (e.g. `keyboard:orion` vs `mouse:orion`, `机械键盘` vs `机械手表`, `iPhone 15` vs `iPhone 16`).",
   "7. EVERY decision MUST cite one or more `sourceMessageIds` strictly chosen from `targetMessageIds`. NEVER cite assistant messages or IDs outside `targetMessageIds`.",
+  "8. PREFERENCE REPLACEMENT & HABIT SWITCHES (CRITICAL): Whenever the user switches, stops, or retracts a habit or preference (e.g. \"不再喝美式，改喝热乌龙茶\", \"以后不用 X 了，改用 Y\"), you MUST inspect `visibleItems` and ALWAYS emit a `counterexample` (with `targetItemId` + `expectedVersion`) for EVERY contradicting `visibleItems` candidate in that domain (or an `entity_transition` with `nextStatus: \"retired\"` for a contradicting promoted preference/episode) alongside the new `preference_candidate` — NEVER leave opposing preferences active simultaneously.",
 ].join("\n");
 
 /**
@@ -836,6 +837,7 @@ export class LearningWorker {
     }
 
     // Visibility-isolated existing items (V02: strictly global + current scope; NEVER cross-project or cross-side-chat!)
+    // Sort deterministically by itemId (after capping top 25) so existing items stay at stable prefix positions for Prompt Cache!
     const visibleItems: LearningVisibleEntitySummary[] = this.cognitiveIndex
       .listItems()
       .filter((item: CognitiveIndexRecord) =>
@@ -847,6 +849,7 @@ export class LearningWorker {
         && !this.cognitiveIndex.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash }),
       )
       .slice(0, 25)
+      .sort((a, b) => a.itemId.localeCompare(b.itemId))
       .map((item) => ({
         itemId: item.itemId,
         version: item.version,
@@ -867,6 +870,24 @@ export class LearningWorker {
       nearbyDialogue,
       visibleItems,
     };
+  }
+
+  /**
+   * Serializes the learning context packet with static scope & sorted `visibleItems` FIRST,
+   * followed by volatile per-turn `targetMessageIds` and `nearbyDialogue` at the tail,
+   * maximizing cross-turn Prompt Cache hit rates on `background_research` (`learning_extract`).
+   */
+  public static formatCacheStablePacketPrompt(packet: LearningContextPacket): string {
+    const stableItems = [...packet.visibleItems].sort((a, b) => a.itemId.localeCompare(b.itemId));
+    return JSON.stringify({
+      sessionId: packet.sessionId,
+      visibility: packet.visibility,
+      projectId: packet.projectId,
+      taskKind: packet.taskKind,
+      visibleItems: stableItems,
+      targetMessageIds: packet.targetMessageIds,
+      nearbyDialogue: packet.nearbyDialogue,
+    });
   }
 
   private async invokeProposalModel(event: LearningOutboxRecord, packet: LearningContextPacket): Promise<LearningProposalOutput> {
@@ -894,7 +915,7 @@ export class LearningWorker {
       pool: "background_research",
       taskKind: "other",
       instructions: LEARNING_PROPOSAL_SYSTEM_PROMPT,
-      messages: [{ role: "user", content: JSON.stringify(packet), dataClass: "personal" }],
+      messages: [{ role: "user", content: LearningWorker.formatCacheStablePacketPrompt(packet), dataClass: "personal" }],
       maxOutputTokens: 1200,
       reasoningEffort: "off",
       reasoningSummary: false,

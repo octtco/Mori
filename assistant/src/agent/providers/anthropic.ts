@@ -51,51 +51,81 @@ export class AnthropicMessagesProvider implements ModelProvider {
 
   private async *streamAttempt(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
     const messages: Array<{ role: "user" | "assistant"; content: Block[] }> = [];
+    const taggedBlocks: Array<{ block: Block; msgIndex: number; itemIndex?: number }> = [];
     const callId = createToolCallIdMap();
-    const append = (role: "user" | "assistant", block: Block) => {
+    const append = (role: "user" | "assistant", block: Block, itemIndex?: number) => {
       if (!sendable(block)) return;
       const prev = messages.at(-1);
-      if (prev?.role === role) prev.content.push(block);
-      else messages.push({ role, content: [block] });
+      let msgIndex: number;
+      if (prev?.role === role) {
+        prev.content.push(block);
+        msgIndex = messages.length - 1;
+      } else {
+        messages.push({ role, content: [block] });
+        msgIndex = messages.length - 1;
+      }
+      taggedBlocks.push({ block, msgIndex, itemIndex });
     };
-    const appendMsg = ({ role, content, images }: ModelProviderRequest["messages"][number]) => {
+    const appendMsg = ({ role, content, images }: ModelProviderRequest["messages"][number], itemIndex?: number) => {
       if (role === "user") {
         const { harnessContext, userContent } = splitTurnContextEnvelope(content);
         if (harnessContext) {
-          append(role, { type: "text", text: `<system-reminder>\n${harnessContext}\n</system-reminder>` });
-          append(role, { type: "text", text: userContent });
-          for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } });
+          append(role, { type: "text", text: `<system-reminder>\n${harnessContext}\n</system-reminder>` }, itemIndex);
+          append(role, { type: "text", text: userContent }, itemIndex);
+          for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } }, itemIndex);
           return;
         }
       }
-      append(role, { type: "text", text: content });
-      for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } });
+      append(role, { type: "text", text: content }, itemIndex);
+      for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } }, itemIndex);
     };
-    const appendThinking = (block: Block) => {
+    const appendThinking = (block: Block, itemIndex?: number) => {
       if (!sendable(block)) return;
       const prev = messages.at(-1);
+      let msgIndex: number;
       if (prev?.role === "assistant") {
         const firstNonThinkingIdx = prev.content.findIndex((b) => b.type !== "thinking" && b.type !== "redacted_thinking");
         if (firstNonThinkingIdx >= 0) prev.content.splice(firstNonThinkingIdx, 0, block);
         else prev.content.push(block);
+        msgIndex = messages.length - 1;
       } else {
         messages.push({ role: "assistant", content: [block] });
+        msgIndex = messages.length - 1;
       }
+      taggedBlocks.push({ block, msgIndex, itemIndex });
     };
     if (request.items?.length) {
-      for (const item of request.items) {
-        if (item.type === "message") appendMsg(item);
+      for (let itemIndex = 0; itemIndex < request.items.length; itemIndex += 1) {
+        const item = request.items[itemIndex]!;
+        if (item.type === "message") appendMsg(item, itemIndex);
         else if (item.type === "function_call") {
           if (request.reasoningEffort !== "off" && !request.omitReasoningParameters) {
-            for (const block of item.providerContext?.anthropicThinking ?? []) appendThinking(block);
+            for (const block of item.providerContext?.anthropicThinking ?? []) appendThinking(block, itemIndex);
           }
-          append("assistant", { type: "tool_use", id: callId(item.callId), name: item.name, input: parseToolArguments(item.argumentsJson) ?? {} });
-        } else append("user", { type: "tool_result", tool_use_id: callId(item.callId), content: item.output });
+          append("assistant", { type: "tool_use", id: callId(item.callId), name: item.name, input: parseToolArguments(item.argumentsJson) ?? {} }, itemIndex);
+        } else append("user", { type: "tool_result", tool_use_id: callId(item.callId), content: item.output }, itemIndex);
       }
-    } else for (const m of request.messages) appendMsg(m);
+    } else {
+      for (let idx = 0; idx < request.messages.length; idx += 1) appendMsg(request.messages[idx]!, idx);
+    }
 
-    for (const block of messages.flatMap((m) => m.content).filter((b) => b.type !== "thinking" && b.type !== "redacted_thinking").slice(-2)) {
-      block.cache_control = EPHEMERAL;
+    // Place Breakpoint #3 on the last stable history message (before the volatile current turn)
+    // and Breakpoint #4 on the final eligible block so cross-turn AND in-turn prefixes both hit cache.
+    const eligible = taggedBlocks.filter((e) => e.block.type !== "thinking" && e.block.type !== "redacted_thinking");
+    const tailEntry = eligible.at(-1);
+    if (tailEntry) {
+      tailEntry.block.cache_control = EPHEMERAL;
+      const turnStart = typeof request.currentTurnItemStart === "number" && request.currentTurnItemStart > 0
+        ? request.currentTurnItemStart
+        : undefined;
+      const historyEntry = (turnStart !== undefined
+        ? eligible.findLast((e) => e.itemIndex !== undefined && e.itemIndex < turnStart)
+        : undefined)
+        ?? eligible.findLast((e) => e.msgIndex < tailEntry.msgIndex)
+        ?? (eligible.length >= 2 ? eligible[eligible.length - 2] : undefined);
+      if (historyEntry && historyEntry !== tailEntry) {
+        historyEntry.block.cache_control = EPHEMERAL;
+      }
     }
 
     const payload: Record<string, unknown> = { model: this.model, messages, max_tokens: request.maxOutputTokens, stream: true };

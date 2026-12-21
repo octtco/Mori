@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
+import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type {
   ChannelDataScope, ContextManifest, ContextManifestDynamicBlock, ContextManifestMemoryCandidate,
@@ -12,7 +12,7 @@ import type {
 import type { ContextContributor } from "../extensions/types.ts";
 import { INLINE_CARDS_PROMPT_SECTION, projectAssistantContentForHistory } from "../cards/inline_cards_service.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
-import { estimateTokens, formatLocalTimestamp, formatUserMessageEnvelope, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+import { applyTurnContextEnvelope, estimateTokens, formatLocalTimestamp, formatUserMessageEnvelope, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 import type { ContextWorkingState } from "./segmented_context.ts";
 
 // --- Image Attachment Storage & Validation ---
@@ -125,6 +125,7 @@ export const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_histo
 export const PRIVATE_SCOPE_TOOLS = new Set([
   "memory_search",
   "memory_write",
+  "memory_forget",
   "memory_save_raw",
   "conversation_history",
   "rule_write",
@@ -142,6 +143,7 @@ export const PRIVATE_SCOPE_TOOLS = new Set([
 ]);
 export const COMPANION_ONLY_TOOLS = new Set([
   "identity_write",
+  "memory_forget",
   "memory_save_raw",
   "rule_write",
   "rule_revoke",
@@ -199,6 +201,23 @@ function shortHash(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
 }
 
+/** Persisted clean dynamic turn context snapshot on `userMessage.metadata.turnContextSnapshot` for append-only cross-turn KV-cache stability. */
+export interface PersistedTurnContextSnapshot {
+  envelope: string;
+  dataClass: "public" | "personal";
+  blockHashes: Record<string, string>;
+  sourceRefs?: string[];
+  cognitiveIds?: string[];
+}
+
+export interface DynamicBlockEntry {
+  name: string;
+  text: string;
+  contentHash: string;
+  dataClass: StoredDataClass;
+  deduplicatable: boolean;
+}
+
 export interface DynamicTurnContextResult {
   blocks: string[];
   recalledMemoryIds: string[];
@@ -207,6 +226,123 @@ export interface DynamicTurnContextResult {
   memoryCandidates: ContextManifestMemoryCandidate[];
   rules: ContextManifestRuleCandidate[];
   sourceRefs: TraceBlobSourceRef[];
+  blockEntries?: DynamicBlockEntry[];
+}
+
+interface RevocationIndexCacheEntry {
+  mtimeNs: bigint;
+  size: bigint;
+  revokedItems: Set<string>;
+  revokedSources: Set<string>;
+}
+const revocationFileCache = new Map<string, RevocationIndexCacheEntry>();
+
+function loadRevocationSets(dataDir: string): { revokedItems: Set<string>; revokedSources: Set<string> } {
+  const revPath = path.join(dataDir, "memory_meta", "revocations.jsonl");
+  const stat = fs.lstatSync(revPath, { bigint: true, throwIfNoEntry: false });
+  if (!stat || !stat.isFile()) {
+    revocationFileCache.delete(revPath);
+    return { revokedItems: new Set(), revokedSources: new Set() };
+  }
+  const cached = revocationFileCache.get(revPath);
+  if (cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size) {
+    return cached;
+  }
+  const revokedItems = new Set<string>();
+  const revokedSources = new Set<string>();
+  try {
+    const raw = fs.readFileSync(revPath, "utf8");
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const entry = JSON.parse(trimmed) as { itemId?: unknown; sourceRefs?: unknown; scopeValue?: unknown };
+        if (typeof entry.itemId === "string" && entry.itemId) revokedItems.add(entry.itemId);
+        if (typeof entry.scopeValue === "string" && entry.scopeValue) revokedSources.add(entry.scopeValue);
+        if (Array.isArray(entry.sourceRefs)) {
+          for (const ref of entry.sourceRefs) {
+            if (typeof ref === "string" && ref) revokedSources.add(ref);
+          }
+        }
+      } catch (err) {
+        void err; /* Skip malformed JSONL line */
+      }
+    }
+  } catch (err) {
+    void err; /* Revocation read error falls back to empty set */
+  }
+  const next: RevocationIndexCacheEntry = { mtimeNs: stat.mtimeNs, size: stat.size, revokedItems, revokedSources };
+  revocationFileCache.set(revPath, next);
+  return next;
+}
+
+export function parsePersistedTurnContextSnapshot(raw: unknown): PersistedTurnContextSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.envelope !== "string" || !obj.envelope.startsWith("[TURN CONTEXT")) return null;
+  if (obj.dataClass !== "public" && obj.dataClass !== "personal") return null;
+  const blockHashes: Record<string, string> = {};
+  if (obj.blockHashes && typeof obj.blockHashes === "object" && !Array.isArray(obj.blockHashes)) {
+    for (const [k, v] of Object.entries(obj.blockHashes as Record<string, unknown>)) {
+      if (typeof v === "string") blockHashes[k] = v;
+    }
+  }
+  const sourceRefs = Array.isArray(obj.sourceRefs)
+    ? obj.sourceRefs.filter((r): r is string => typeof r === "string" && r.length > 0)
+    : undefined;
+  const cognitiveIds = Array.isArray(obj.cognitiveIds)
+    ? obj.cognitiveIds.filter((r): r is string => typeof r === "string" && r.length > 0)
+    : undefined;
+  return {
+    envelope: obj.envelope,
+    dataClass: obj.dataClass,
+    blockHashes,
+    ...(sourceRefs?.length ? { sourceRefs } : {}),
+    ...(cognitiveIds?.length ? { cognitiveIds } : {}),
+  };
+}
+
+function isTurnContextSnapshotSafeToReplay(
+  db: KernelDatabase,
+  snap: PersistedTurnContextSnapshot,
+  scope: ChannelDataScope,
+): boolean {
+  if (scope === "public_only" && snap.dataClass !== "public") return false;
+  if (detectInlineSecretPattern([snap.envelope])) return false;
+  const { revokedItems, revokedSources } = loadRevocationSets(db.dataDir);
+  if (snap.cognitiveIds?.length && revokedItems.size > 0) {
+    for (const id of snap.cognitiveIds) {
+      if (revokedItems.has(id) || revokedSources.has(id)) return false;
+    }
+  }
+  if (snap.sourceRefs?.length) {
+    for (const ref of snap.sourceRefs) {
+      if (revokedSources.has(ref) || revokedItems.has(ref)) return false;
+      if (ref.startsWith("message:")) {
+        const msgId = ref.slice("message:".length);
+        const referenced = db.getMessage(msgId);
+        if (!referenced || referenced.metadata.superseded === true) return false;
+      }
+    }
+  }
+  return true;
+}
+
+const toolSchemaMetaCache = new WeakMap<
+  ToolDescriptor["parameters"],
+  { name: string; description: string; schemaHash: string; tokenEstimate: number }
+>();
+
+export function getCachedToolSchemaMeta(t: ToolDescriptor): { schemaHash: string; tokenEstimate: number } {
+  const cached = toolSchemaMetaCache.get(t.parameters);
+  if (cached && cached.name === t.name && cached.description === t.description) {
+    return { schemaHash: cached.schemaHash, tokenEstimate: cached.tokenEstimate };
+  }
+  const serialized = JSON.stringify({ name: t.name, description: t.description, parameters: t.parameters });
+  const schemaHash = shortHash(serialized);
+  const tokenEstimate = estimateTokens(t);
+  toolSchemaMetaCache.set(t.parameters, { name: t.name, description: t.description, schemaHash, tokenEstimate });
+  return { schemaHash, tokenEstimate };
 }
 
 export function formatAcpRosterBlock(rawText: string | null | undefined): string | null {
@@ -364,6 +500,107 @@ export function formatContextBudgetHint(occupancyRatio: number, uncompressedCoun
   return `[CONTEXT BUDGET HINT] Context occupancy is ~${pct}% (${count} uncompressed messages). You may call context_outline and compress_context to fold wrapped-up earlier segments while preserving the latest turn and active working state.`;
 }
 
+export interface RuntimeHealthPulseItem {
+  kind: "failure" | "approval" | "stalled_work";
+  summary: string;
+}
+
+export interface RuntimeHealthPulseSource {
+  db?: KernelDatabase;
+  getRecentAnomalies?: (params: { sessionId: string; windowMinutes: number }) => readonly { message: string; code?: string | null; at?: string | null }[];
+  listPendingApprovals?: () => readonly { id: string; title: string; sessionId?: string }[];
+  listStalledWork?: () => readonly { workSessionId: string; title: string; status: string; reason?: string | null }[];
+  windowMinutes?: number;
+}
+
+/**
+ * Formats a compact, zero-noise runtime anomaly pulse (`null` when completely healthy -> 0 tokens added).
+ */
+export function formatRuntimeHealthPulseBlock(items: readonly RuntimeHealthPulseItem[] | null | undefined): string | null {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const cleaned = item.summary
+      .replace(/[\r\n]+/g, " ")
+      .replaceAll("[/RUNTIME HEALTH PULSE]", "[/RUNTIME HEALTH PULSE ESCAPED]")
+      .trim();
+    if (!cleaned || detectInlineSecretPattern([cleaned])) continue;
+    const line = `- [${item.kind}] ${cleaned.length > 100 ? `${cleaned.slice(0, 99)}…` : cleaned}`;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    lines.push(line);
+    if (lines.length >= 3) break;
+  }
+  if (lines.length === 0) return null;
+  const body = `[RUNTIME HEALTH PULSE]\n${lines.join("\n")}\n(如需排查详情，可先调用一次 runtime_audit_inspect(section="diagnose"))\n[/RUNTIME HEALTH PULSE]`;
+  return body.length <= 420 ? body : `${body.slice(0, 390)}…\n[/RUNTIME HEALTH PULSE]`;
+}
+
+/**
+ * Zero-noise proactive self-awareness contributor (P2-1):
+ * Returns `null` (0 tokens, Prompt Cache untouched) whenever runtime is healthy;
+ * emits a compact <=420-char notice ONLY when an unhandled recent failure, pending approval, or stalled worker exists.
+ */
+export function createRuntimeHealthPulseContextContributor(source: RuntimeHealthPulseSource): ContextContributor {
+  const windowMinutes = Math.max(1, Math.min(24 * 60, source.windowMinutes ?? 30));
+  return {
+    name: "runtime_health_pulse",
+    contribute: ({ session, scope }) => {
+      if (session.kind !== "bot" || scope === "public_only") return null;
+      const items: RuntimeHealthPulseItem[] = [];
+      try {
+        const anomalies = source.getRecentAnomalies?.({ sessionId: session.id, windowMinutes }) ?? [];
+        for (const a of anomalies.slice(0, 2)) {
+          const msg = [a.code ? `${a.code}:` : "", a.message].filter(Boolean).join(" ").trim();
+          if (msg) items.push({ kind: "failure", summary: msg });
+        }
+      } catch (err) {
+        void err; /* Health pulse never blocks a turn. */
+      }
+      try {
+        const approvals = source.listPendingApprovals
+          ? source.listPendingApprovals()
+          : source.db
+            ? source.db.raw
+                .query<{ id: string; title: string; session_id: string }, []>(
+                  "SELECT id, title, session_id FROM approvals_executions WHERE record_kind = 'approval' AND status = 'pending' ORDER BY created_at DESC LIMIT 3",
+                )
+                .all()
+                .map((r) => ({ id: r.id, title: r.title, sessionId: r.session_id }))
+            : [];
+        if (approvals.length === 1) {
+          items.push({ kind: "approval", summary: `1 项待审批：${approvals[0]!.title}` });
+        } else if (approvals.length > 1) {
+          items.push({ kind: "approval", summary: `${approvals.length} 项待审批（最新：${approvals[0]!.title}）` });
+        }
+      } catch (err) {
+        void err; /* Approval check never blocks a turn. */
+      }
+      try {
+        const stalled = source.listStalledWork
+          ? source.listStalledWork()
+          : source.db
+            ? source.db.raw
+                .query<{ id: string; title: string; status: string }, []>(
+                  "SELECT id, title, status FROM sessions WHERE kind = 'work' AND status = 'paused' ORDER BY updated_at DESC LIMIT 2",
+                )
+                .all()
+                .map((r) => ({ workSessionId: r.id, title: r.title, status: r.status, reason: null }))
+            : [];
+        for (const w of stalled.slice(0, 2)) {
+          items.push({ kind: "stalled_work", summary: `后台任务暂停：「${w.title}」${w.reason ? `（${w.reason}）` : ""}` });
+        }
+      } catch (err) {
+        void err; /* Work status check never blocks a turn. */
+      }
+      const text = formatRuntimeHealthPulseBlock(items);
+      if (!text) return null;
+      return { text, dataClass: "personal" };
+    },
+  };
+}
+
 export function collectDynamicTurnContext(params: {
   db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
   allowRestricted?: boolean;
@@ -377,22 +614,40 @@ export function collectDynamicTurnContext(params: {
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
 }): DynamicTurnContextResult {
   const blocks: string[] = [], recalledMemoryIds: string[] = [], dataClasses: StoredDataClass[] = [];
+  const blockEntries: DynamicBlockEntry[] = [];
   const dynamicBlocks: ContextManifestDynamicBlock[] = [];
   const memoryCandidates: ContextManifestMemoryCandidate[] = [];
   const rules: ContextManifestRuleCandidate[] = [];
   const sourceRefs: TraceBlobSourceRef[] = [];
   const { db, session, userMessage, scope } = params;
   const allowRestricted = params.allowRestricted === true;
+  const pushBlock = (
+    name: string,
+    text: string,
+    dataClass: StoredDataClass,
+    opts?: { deduplicatable?: boolean; publicPreview?: string },
+  ) => {
+    const contentHash = shortHash(text);
+    blocks.push(text);
+    dataClasses.push(dataClass);
+    blockEntries.push({ name, text, contentHash, dataClass, deduplicatable: opts?.deduplicatable ?? true });
+    dynamicBlocks.push({
+      name,
+      contentHash,
+      tokenEstimate: estimateTokens(text),
+      dataClass,
+      included: true,
+      ...(opts?.publicPreview ? { publicPreview: opts.publicPreview } : {}),
+    });
+  };
 
   if (session.kind === "bot" && params.onBeforeBotTurn) {
     try {
       const notice = params.onBeforeBotTurn(session, userMessage.content);
       if (notice) {
-        blocks.push(notice);
-        dataClasses.push("personal");
-        dynamicBlocks.push({ name: "before_bot_turn", contentHash: shortHash(notice), tokenEstimate: estimateTokens(notice), dataClass: "personal", included: true });
+        pushBlock("before_bot_turn", notice, "personal", { deduplicatable: false });
       }
-    } catch { /* Pre-turn hook never blocks a turn. */ }
+    } catch (err) { void err; /* Pre-turn hook never blocks a turn. */ }
   }
 
   if (session.kind === "bot" && session.channel === "web_sidechat" && scope !== "public_only") {
@@ -418,11 +673,9 @@ export function collectDynamicTurnContext(params: {
           }
         }
         const sideBlock = `[SIDE CHAT ANCHOR]\n${lines.join("\n")}\n[/SIDE CHAT ANCHOR]`;
-        blocks.push(sideBlock);
-        dataClasses.push(anchorClass);
-        dynamicBlocks.push({ name: "side_chat_anchor", contentHash: shortHash(sideBlock), tokenEstimate: estimateTokens(sideBlock), dataClass: anchorClass, included: true });
+        pushBlock("side_chat_anchor", sideBlock, anchorClass);
       }
-    } catch { /* Side chat lookup never blocks turn. */ }
+    } catch (err) { void err; /* Side chat lookup never blocks turn. */ }
   }
 
   if (session.kind === "bot" && scope !== "public_only") {
@@ -430,29 +683,21 @@ export function collectDynamicTurnContext(params: {
     if (map) {
       const mapText = typeof map === "string" ? map : map.text;
       const mapClass = typeof map === "string" ? "personal" : map.dataClass;
-      blocks.push(mapText);
-      dataClasses.push(mapClass);
-      dynamicBlocks.push({ name: "live_work_map", contentHash: shortHash(mapText), tokenEstimate: estimateTokens(mapText), dataClass: mapClass, included: true });
+      pushBlock("live_work_map", mapText, mapClass);
     }
     let rawRoster: string | null | undefined = params.acpRosterText;
     if (rawRoster === undefined && params.getAcpRosterText) {
       try {
         rawRoster = params.getAcpRosterText();
-      } catch {
+      } catch (err) {
+        void err;
         rawRoster = null;
       }
     }
     const rosterBlock = formatAcpRosterBlock(rawRoster);
     if (rosterBlock) {
-      blocks.push(rosterBlock);
-      dataClasses.push("public");
-      dynamicBlocks.push({
-        name: "acp_roster",
-        contentHash: shortHash(rosterBlock),
-        tokenEstimate: estimateTokens(rosterBlock),
-        dataClass: "public",
-        included: true,
-        ...(!detectInlineSecretPattern([rosterBlock]) ? { publicPreview: rosterBlock.slice(0, 480) } : {}),
+      pushBlock("acp_roster", rosterBlock, "public", {
+        publicPreview: !detectInlineSecretPattern([rosterBlock]) ? rosterBlock.slice(0, 480) : undefined,
       });
     }
   }
@@ -465,18 +710,13 @@ export function collectDynamicTurnContext(params: {
         if (extra?.diagnostics?.rules?.length) rules.push(...extra.diagnostics.rules);
         if (extra?.diagnostics?.sourceRefs?.length) sourceRefs.push(...extra.diagnostics.sourceRefs);
         if (extra?.text) {
-          blocks.push(extra.text);
           if (extra.recalledMemoryIds?.length) recalledMemoryIds.push(...extra.recalledMemoryIds);
-          dataClasses.push(extra.dataClass);
-          dynamicBlocks.push({
-            name: c.name,
-            contentHash: shortHash(extra.text),
-            tokenEstimate: estimateTokens(extra.text),
-            dataClass: extra.dataClass,
-            included: true,
-            ...(extra.dataClass === "public" && !detectInlineSecretPattern([extra.text])
-              ? { publicPreview: extra.text.slice(0, 480) }
-              : {}),
+          const deduplicatable = c.name !== "dream_notices" && c.name !== "runtime_health_pulse";
+          pushBlock(c.name, extra.text, extra.dataClass, {
+            deduplicatable,
+            publicPreview: extra.dataClass === "public" && !detectInlineSecretPattern([extra.text])
+              ? extra.text.slice(0, 480)
+              : undefined,
           });
         } else {
           dynamicBlocks.push({
@@ -488,7 +728,8 @@ export function collectDynamicTurnContext(params: {
             reason: extra ? "empty_text" : "no_contribution",
           });
         }
-      } catch {
+      } catch (err) {
+        void err;
         dynamicBlocks.push({
           name: c.name,
           contentHash: "",
@@ -502,38 +743,23 @@ export function collectDynamicTurnContext(params: {
     if (params.contextAugmenter) {
       const extra = params.contextAugmenter({ session, userQuery: userMessage.content, scope, allowRestricted });
       if (extra?.text) {
-        blocks.push(extra.text);
         recalledMemoryIds.push(...extra.recalledMemoryIds);
-        dataClasses.push(extra.dataClass);
-        dynamicBlocks.push({
-          name: "context_augmenter",
-          contentHash: shortHash(extra.text),
-          tokenEstimate: estimateTokens(extra.text),
-          dataClass: extra.dataClass,
-          included: true,
-        });
+        pushBlock("context_augmenter", extra.text, extra.dataClass);
       }
     }
-    if (isSessionEligibleForDreamNotices(session, db)) {
+    if ((params.dreamNotices !== undefined || params.consumeDreamNotices !== undefined) && isSessionEligibleForDreamNotices(session, db)) {
       let rawDreamNotices: readonly string[] | null | undefined = params.dreamNotices;
       if (rawDreamNotices === undefined && params.consumeDreamNotices) {
         try {
           rawDreamNotices = params.consumeDreamNotices(session.id);
-        } catch {
+        } catch (err) {
+          void err;
           rawDreamNotices = null;
         }
       }
       const dreamBlock = formatDreamNoticeBlock(rawDreamNotices);
       if (dreamBlock) {
-        blocks.push(dreamBlock);
-        dataClasses.push("personal");
-        dynamicBlocks.push({
-          name: "dream_notices",
-          contentHash: shortHash(dreamBlock),
-          tokenEstimate: estimateTokens(dreamBlock),
-          dataClass: "personal",
-          included: true,
-        });
+        pushBlock("dream_notices", dreamBlock, "personal", { deduplicatable: false });
       }
     }
   } else {
@@ -548,7 +774,7 @@ export function collectDynamicTurnContext(params: {
       });
     }
   }
-  return { blocks, recalledMemoryIds, dataClasses, dynamicBlocks, memoryCandidates, rules, sourceRefs };
+  return { blocks, recalledMemoryIds, dataClasses, dynamicBlocks, memoryCandidates, rules, sourceRefs, blockEntries };
 }
 
 export function selectContextHistoryWithDiagnostics(
@@ -610,12 +836,24 @@ export function buildContextManifest(params: {
   allowRestricted: boolean;
   trustedConversation: boolean;
   segmentedContext?: ContextManifest["segmentedContext"];
+  precomputedStatic?: {
+    instructionsContentHash: string;
+    instructionsTokens: number;
+    toolEntries: Array<{ name: string; schemaHash: string; effectiveMode: string }>;
+    toolsDigest: string;
+    toolsTokens: number;
+  };
 }): ContextManifest {
   const baseProtocol = params.session.kind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_GROUNDING_PROTOCOL;
-  const instructionsContentHash = shortHash(params.instructions);
+  const instructionsContentHash = params.precomputedStatic?.instructionsContentHash ?? shortHash(params.instructions);
   const protocolHash = shortHash(baseProtocol);
-  const instructionsTokens = estimateTokens(params.instructions);
-  const toolsTokens = estimateTokens(params.tools);
+  const instructionsTokens = params.precomputedStatic?.instructionsTokens ?? estimateTokens(params.instructions);
+  const toolEntries = params.precomputedStatic?.toolEntries ?? params.tools.map((t) => ({
+    name: t.name,
+    schemaHash: getCachedToolSchemaMeta(t).schemaHash,
+    effectiveMode: t.effectiveMode ?? t.defaultPermission,
+  }));
+  const toolsTokens = params.precomputedStatic?.toolsTokens ?? params.tools.reduce((sum, t) => sum + getCachedToolSchemaMeta(t).tokenEstimate, 0);
   const itemsTokens = estimateTokens(params.items);
 
   const itemShape = params.items.map((it) => {
@@ -625,12 +863,7 @@ export function buildContextManifest(params: {
   });
   const itemOrderHash = shortHash(itemShape.join("|"));
 
-  const toolEntries = params.tools.map((t) => ({
-    name: t.name,
-    schemaHash: shortHash(JSON.stringify({ name: t.name, description: t.description, parameters: t.parameters })),
-    effectiveMode: t.effectiveMode ?? t.defaultPermission,
-  }));
-  const toolsDigest = shortHash(JSON.stringify(toolEntries));
+  const toolsDigest = params.precomputedStatic?.toolsDigest ?? shortHash(JSON.stringify(toolEntries));
   const wireInputHash = createHash("sha256")
     .update(JSON.stringify({
       instructionsContentHash,
@@ -723,6 +956,10 @@ function formatHistoryMessageContent(msg: ContextMessage, options: { annotateUse
 export function buildConversationItems(params: {
   db: KernelDatabase; toolGateway?: KernelToolGateway; session: SessionRecord; history: ContextMessage[];
   scope: ChannelDataScope; availableTools: ReadonlySet<string>; itemMessageIds: Map<ModelConversationItem, string>;
+  /** Current turn's user message ID (never replays an older turnContextSnapshot onto itself). */
+  currentUserMessageId?: string;
+  /** Optional output map populated with the latest replayed blockHashes across active history turns. */
+  replayedWindowBlockHashes?: Record<string, string>;
 }): ModelConversationItem[] {
   const { db, toolGateway, session, history, scope, availableTools, itemMessageIds } = params;
   const traces = history.map((msg) => msg.role === "assistant"
@@ -755,14 +992,15 @@ export function buildConversationItems(params: {
   const usedCallIds = new Set<string>(), items: ModelConversationItem[] = [];
   for (const [msgIdx, msg] of history.entries()) {
     const start = items.length, pastWatermark = msgIdx <= cutoffIdx;
-    for (const [callIdx, e] of traces[msgIdx]!.entries()) {
-      const callId = reserveToolCallId(`hist_${msg.id}_${callIdx}_${e.callId}`, usedCallIds);
+    for (const e of traces[msgIdx]!) {
+      // Preserve canonical original callId on replay; only disambiguate on actual collision (Prompt-Cache stability!).
+      const callId = reserveToolCallId(e.callId, usedCallIds);
       const dataClass = e.dataClass ?? msg.dataClass;
       const res = toolGateway?.resolveToolName(e.toolName) ?? e.toolName;
       const clear = pastWatermark && !EXCLUDE_CLEAR_TOOLS.has(e.toolName) && !EXCLUDE_CLEAR_TOOLS.has(res);
       const output = clear
         ? `[tool output cleared; status=${e.status}${e.errorText ? `; error=${e.errorText.slice(0, 200)}` : ""}]`
-        : (e.outputPreview || e.errorText || `[tool status=${e.status}]`).slice(0, 1_500);
+        : (e.outputPreview && e.outputPreview.length > 0 ? e.outputPreview : (e.errorText || `[tool status=${e.status}]`));
       items.push(
         { type: "function_call", callId, name: e.toolName, argumentsJson: traceArguments(e.argumentsJson ?? e.argsPreview), vendorExtra: e.vendorExtra, dataClass },
         { type: "function_call_output", callId, output, dataClass },
@@ -770,7 +1008,27 @@ export function buildConversationItems(params: {
     }
     if (msg.content !== "") {
       const annotateUserMessages = session.kind === "bot" && scope !== "public_only";
-      items.push({ type: "message", role: msg.role, content: formatHistoryMessageContent(msg, { annotateUserMessages }), dataClass: msg.dataClass, messageId: msg.id });
+      let content = formatHistoryMessageContent(msg, { annotateUserMessages });
+      let itemDataClass: StoredDataClass = msg.dataClass;
+      // Append-only cross-turn prefix preservation: replay prior turns' clean dynamic turnContextSnapshot verbatim
+      // at its original chronological position until anchor rollover/compaction (skipping revoked/restricted snapshots).
+      if (
+        msg.role === "user"
+        && msg.id !== params.currentUserMessageId
+        && !msg.metadata.compressedSegment
+        && session.kind === "bot"
+      ) {
+        const snap = parsePersistedTurnContextSnapshot(msg.metadata.turnContextSnapshot);
+        if (snap && isTurnContextSnapshotSafeToReplay(db, snap, scope)) {
+          content = applyTurnContextEnvelope(content, snap.envelope);
+          itemDataClass = resolveEffectiveDataClass([itemDataClass, snap.dataClass]) as StoredDataClass;
+          if (params.replayedWindowBlockHashes) {
+            for (const k of Object.keys(params.replayedWindowBlockHashes)) delete params.replayedWindowBlockHashes[k];
+            Object.assign(params.replayedWindowBlockHashes, snap.blockHashes);
+          }
+        }
+      }
+      items.push({ type: "message", role: msg.role, content, dataClass: itemDataClass, messageId: msg.id });
     }
     for (let i = start; i < items.length; i += 1) itemMessageIds.set(items[i]!, msg.id);
   }
@@ -780,9 +1038,12 @@ export function buildConversationItems(params: {
 export function prepareWireItems(params: {
   workspaceDir: string; items: readonly ModelConversationItem[]; itemMessageIds: ReadonlyMap<ModelConversationItem, string>;
   imageAttachments: ReadonlyMap<string, MessageImageAttachment[]>; imagesDisabled: boolean;
+  /** Maximum materialized image messages to retain in wire items (defaults to 3; raised while warm to avoid mid-window prefix mutation). */
+  maxMaterializedImages?: number;
 }): ModelConversationItem[] {
+  const keepCount = Math.max(1, Math.trunc(params.maxMaterializedImages ?? 3));
   const imageItems = params.items.filter((i) => i.type === "message" && params.imageAttachments.has(params.itemMessageIds.get(i)!));
-  const recent = new Set(imageItems.slice(-3));
+  const recent = new Set(imageItems.slice(-keepCount));
   return params.items.map((item): ModelConversationItem => {
     if (item.type !== "message") return item;
     const attachments = params.imageAttachments.get(params.itemMessageIds.get(item)!);

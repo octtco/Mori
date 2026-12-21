@@ -1,0 +1,474 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CognitiveIndex } from "../src/agent/cognition/cognitive_index.ts";
+import { resolveConstraints } from "../src/agent/cognition/constraint_resolver.ts";
+import { MarkdownVault } from "../src/agent/cognition/markdown_vault.ts";
+import { createRuleTools } from "../src/agent/cognition/rule_tools.ts";
+import {
+  COMPANION_ONLY_TOOLS,
+  createRuntimeHealthPulseContextContributor,
+  PRIVATE_SCOPE_TOOLS,
+} from "../src/agent/core/context_builder.ts";
+import { currentTurnToolOutputs } from "../src/agent/core/rolling_context.ts";
+import { AssistantRuntime } from "../src/agent/core/turn_loop.ts";
+import { COMPANION_GROUNDING_PROTOCOL } from "../src/agent/identity/identity_store.ts";
+import { TraceStore } from "../src/agent/observability/trace_store.ts";
+import { ForgetAndBackupService } from "../src/agent/orchestration/forget_and_backup.ts";
+import { createBrowserTools } from "../src/agent/tools/browser_tools.ts";
+import { createPimTools, InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
+import { createMemoryForgetTool } from "../src/agent/tools/memory_forget_tool.ts";
+import { ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
+import { KernelDatabase } from "../src/kernel/db.ts";
+import { BudgetLedger, KernelGateway } from "../src/kernel/gateway.ts";
+import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
+import type { BrowserAdapter } from "../src/agent/extensions/types.ts";
+import type { ModelProvider, ModelProviderRequest, RuntimeEvent } from "../src/types.ts";
+
+process.env.ASSISTANT_DISABLE_KEYCHAIN = "1";
+const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
+const tempDirs: string[] = [];
+const cleanups: Array<() => void | Promise<void>> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe("Real-User UX, Trust & Low-Prompt-Engineering Fixes", () => {
+  test("P0-1: rule_write(domain='communication') applies in untagged chats and returns honest appliesTo/activeInCurrentSession receipt", async () => {
+    const dataDir = makeTempDir("pa-ux-rule-domain-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    cleanups.push(() => db.close());
+    const vault = new MarkdownVault(dataDir);
+    const cognitiveIndex = new CognitiveIndex(db, vault);
+    const toolGw = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
+    for (const t of createRuleTools(db, cognitiveIndex)) toolGw.registerTool(t);
+
+    const session = db.getOrCreatePrimaryBotSession();
+
+    // 1. User asks to be concise; LLM sets domain="communication" -> auto-normalized & immediately active!
+    const writeRes = await toolGw.invoke(
+      "rule_write",
+      {
+        key: "concise_direct_responses",
+        body: "聊天时优先直接给结论，避免一二三四式的长列表。",
+        domain: "communication",
+        visibilityKind: "global",
+      },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(writeRes.execution.status).toBe("completed");
+    const out = writeRes.execution.result as {
+      ruleId: string;
+      appliesTo: string;
+      activeInCurrentSession: boolean;
+      excludedReason: string | null;
+      normalizedFromDomain?: string;
+      scope: Record<string, unknown>;
+    };
+    expect(out.activeInCurrentSession).toBe(true);
+    expect(out.excludedReason).toBeNull();
+    expect(out.appliesTo).toBe("global (all chats)");
+    expect(out.normalizedFromDomain).toBe("communication");
+    expect(out.scope.domain).toBeUndefined();
+
+    // 2. Pre-existing global rule already stored with domain="communication" or unrestricted global domain
+    //    is NOT silently black-holed on untagged companion/side_chat sessions, while workers still stay strictly scoped!
+    const legacyRule = cognitiveIndex.upsertRuleAndSync({
+      key: "legacy_style_rule",
+      body: "不要使用客套废话。",
+      scope: { domain: "style" },
+      visibility: { kind: "global" },
+    });
+    expect(legacyRule.ok).toBe(true);
+    const compRes = resolveConstraints(cognitiveIndex, { conversationId: session.id }, "companion");
+    expect(compRes.applied.some((r) => r.ruleKey === "legacy_style_rule")).toBe(true);
+    expect(compRes.applied.some((r) => r.ruleKey === "concise_direct_responses")).toBe(true);
+
+    const workerRes = resolveConstraints(cognitiveIndex, { conversationId: "work_1" }, "worker");
+    expect(workerRes.excluded.some((e) => e.rule.ruleKey === "legacy_style_rule" && e.reason === "scope_domain_missing")).toBe(true);
+
+    // 3. Project-scoped rule written from untagged main chat honestly reports activeInCurrentSession=false + excludedReason!
+    const scopedRes = await toolGw.invoke(
+      "rule_write",
+      {
+        key: "webox_release_format",
+        body: "WeBox 发版先写影响范围。",
+        projectId: "webox",
+        taskKind: "release_note",
+      },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    const scopedOut = scopedRes.execution.result as {
+      activeInCurrentSession: boolean;
+      excludedReason: string | null;
+      appliesTo: string;
+    };
+    expect(scopedOut.activeInCurrentSession).toBe(false);
+    expect(scopedOut.excludedReason).toBe("visibility_project");
+    expect(scopedOut.appliesTo).toContain("project:webox");
+  });
+
+  test("P0-2: First-class memory_forget tool deletes explicit IDs and colloquial matchText topics with exact counts and visibility isolation", async () => {
+    const dataDir = makeTempDir("pa-ux-forget-tool-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    const traceStore = new TraceStore({ dataDir });
+    cleanups.push(() => { traceStore.close(); db.close(); });
+    const vault = new MarkdownVault(dataDir);
+    const cognitiveIndex = new CognitiveIndex(db, vault);
+    const forgetSvc = new ForgetAndBackupService(db, cognitiveIndex, undefined, traceStore);
+
+    const scrubbedCalls: Array<{ deletedIds: string[]; matchTokens: string[] }> = [];
+    const forgetTool = createMemoryForgetTool({
+      forget: (p) => forgetSvc.forget(p),
+      cognitiveIndex,
+      db,
+      scrubSession: ({ deletedIds, matchTokens }) => scrubbedCalls.push({ deletedIds, matchTokens }),
+    });
+    const toolGw = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
+    toolGw.registerTool(forgetTool);
+
+    expect(PRIVATE_SCOPE_TOOLS.has("memory_forget")).toBe(true);
+    expect(COMPANION_ONLY_TOOLS.has("memory_forget")).toBe(true);
+
+    const session = db.getOrCreatePrimaryBotSession();
+    const otherSide = db.createSession({ kind: "bot", channel: "web_sidechat", title: "旁聊" });
+
+    // Seed 3 coffee/tea records (candidate, manual note, wiki) + 1 unrelated MacBook record + 1 isolated side_chat tea note
+    const c1 = cognitiveIndex.upsertCandidateAndSync({
+      title: "冰美式咖啡偏好",
+      body: "用户平时只喝冰美式咖啡，不加糖不加奶",
+      scope: { domain: "饮食" },
+      visibility: { kind: "global" },
+      authority: "inferred",
+      evidence: { sourceRef: "message:m_c1", occurredAt: "2026-12-21T01:00:00Z", origin: "user", role: "support" },
+    });
+    const n1 = cognitiveIndex.upsertNoteAndSync({
+      slug: "oolong-tea-pref",
+      title: "改喝热乌龙茶",
+      body: "胃不太好，以后改喝热乌龙茶，不要推荐美式咖啡",
+      scope: { domain: "饮食" },
+      visibility: { kind: "global" },
+      sourceRefs: ["message:m_n1"],
+    });
+    const wKeep = cognitiveIndex.upsertWikiPageAndSync({
+      slug: "hardware-macbook",
+      category: "entities",
+      entityKey: "hardware:macbook",
+      title: "MacBook Pro",
+      currentSection: "- [status=owned] 主力开发机",
+      currentStatus: "owned",
+      scope: { domain: "设备" },
+      visibility: { kind: "global" },
+      sourceRefs: ["message:m_mac"],
+    });
+    const sideNote = cognitiveIndex.upsertNoteAndSync({
+      slug: "side-coffee-note",
+      title: "旁聊咖啡笔记",
+      body: "朋友聚会推荐的咖啡店",
+      scope: { domain: "饮食" },
+      visibility: { kind: "side_chat", id: otherSide.id },
+      sourceRefs: ["message:m_side"],
+    });
+    expect(c1.ok && n1.ok && wKeep.ok && sideNote.ok).toBe(true);
+
+    // 1. Natural-language topic forget in main chat removes BOTH coffee & tea global records, preserves MacBook & other side_chat!
+    const res = await toolGw.invoke(
+      "memory_forget",
+      { matchText: "关于我喝咖啡或者喝茶那些饮食记录", reason: "用户要求彻底遗忘饮食记录" },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(res.execution.status).toBe("completed");
+    const out = res.execution.result as {
+      forgotten: boolean;
+      deletedCount: number;
+      deletedCognitiveIds: string[];
+      tombstoneWritten: boolean;
+      summary: string;
+    };
+    expect(out.forgotten).toBe(true);
+    expect(out.tombstoneWritten).toBe(true);
+    expect(out.deletedCount).toBe(2);
+    expect(out.deletedCognitiveIds.sort()).toEqual([c1.ok ? c1.document.id : "", n1.ok ? n1.document.id : ""].sort());
+    expect(out.summary).toContain("已彻底遗忘 2 条记忆记录");
+    expect(vault.readDocumentById(c1.ok ? c1.document.id : "")).toBeNull();
+    expect(vault.readDocumentById(n1.ok ? n1.document.id : "")).toBeNull();
+    // Unrelated MacBook & isolated side_chat note remain completely untouched!
+    expect(vault.readDocumentById(wKeep.ok ? wKeep.document.id : "")).not.toBeNull();
+    expect(vault.readDocumentById(sideNote.ok ? sideNote.document.id : "")).not.toBeNull();
+    expect(scrubbedCalls).toHaveLength(1);
+
+    // 2. Explicit itemIds forget works on wiki_* too
+    const explicitRes = await toolGw.invoke(
+      "memory_forget",
+      { itemIds: [wKeep.ok ? wKeep.document.id : ""], reason: "用户显式删除设备记忆" },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    const explicitOut = explicitRes.execution.result as { deletedCount: number; deletedCognitiveIds: string[] };
+    expect(explicitOut.deletedCount).toBe(1);
+    expect(explicitOut.deletedCognitiveIds).toEqual([wKeep.ok ? wKeep.document.id : ""]);
+    expect(vault.readDocumentById(wKeep.ok ? wKeep.document.id : "")).toBeNull();
+
+    // 3. Blocked in public_only channel scope
+    const pubBlocked = await toolGw.invoke(
+      "memory_forget",
+      { matchText: "咖啡" },
+      { sessionId: session.id, channel: "public", contextDataClasses: ["public"], channelDataScope: "public_only" },
+    );
+    expect(pubBlocked.execution.status).toBe("failed");
+  });
+
+  test("P0-4: Graceful step-limit final synthesis runs 1 tool-less call summarizing collected evidence instead of blank cutoff", async () => {
+    const dataDir = makeTempDir("pa-ux-step-synth-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    const traceStore = new TraceStore({ dataDir });
+    cleanups.push(() => { traceStore.close(); db.close(); });
+    const budget = new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 2 });
+    const toolGw = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
+    toolGw.registerTool({
+      descriptor: {
+        name: "inspect_probe",
+        description: "Inspect probe",
+        parameters: { type: "object", properties: { seq: { type: "integer" } } },
+        defaultPermission: "auto_allow",
+        sideEffect: false,
+        egressTarget: "local",
+        resultDataClass: "public",
+      },
+      execute: async (args) => ({ output: { seq: args.seq, finding: `evidence_${args.seq}` } }),
+    });
+
+    const seenRequests: ModelProviderRequest[] = [];
+    const provider: ModelProvider = {
+      name: "synth-test",
+      model: "gpt-6.3-astra",
+      isMock: true,
+      async *stream(req) {
+        seenRequests.push(structuredClone({ ...req, signal: undefined, onRetry: undefined }));
+        if (req.tools?.length) {
+          const seq = seenRequests.length;
+          yield {
+            type: "completed",
+            text: "",
+            toolCalls: [{ callId: `c_${seq}`, name: "inspect_probe", argumentsJson: JSON.stringify({ seq }) }],
+            usage: { inputTokens: 80, cachedTokens: 40, outputTokens: 12, estimatedCostUsd: 0.0001 },
+            finishReason: "tool_calls",
+          };
+          return;
+        }
+        // Final tool-less synthesis call
+        const allOut = (req.items ?? []).filter((i) => i.type === "function_call_output").map((i) => i.output).join(" ");
+        const summary = `结论：已核实 ${allOut.includes("evidence_1") && allOut.includes("evidence_2") ? "2 项关键证据" : "部分证据"}；未完成项：第 3 步深查。`;
+        yield { type: "delta", text: summary };
+        yield {
+          type: "completed",
+          text: summary,
+          usage: { inputTokens: 120, cachedTokens: 90, outputTokens: 40, estimatedCostUsd: 0.0002 },
+          finishReason: "stop",
+        };
+      },
+    };
+
+    const gateway = new KernelGateway({ db, budget, provider, maxOutputTokensCap: 1024 });
+    const runtime = new AssistantRuntime({ db, gateway, toolGateway: toolGw, traceStore, maxToolSteps: 2 });
+    const session = db.getOrCreatePrimaryBotSession();
+
+    const result = await runtime.sendMessage({ sessionId: session.id, content: "帮我查一下刚才失败的根因" }).completion;
+    expect(result.error).toBeUndefined();
+    expect(result.exhaustedSteps).toBe(true);
+    expect(result.toolExecutions).toHaveLength(2);
+    expect(seenRequests).toHaveLength(3); // 2 tool steps + 1 bounded tool-less synthesis call
+    expect(seenRequests[2]!.tools).toBeUndefined();
+    expect(result.assistantMessage.metadata.stepLimitReached).toBe(true);
+    expect(result.assistantMessage.content).toContain("结论：已核实 2 项关键证据");
+    expect(result.assistantMessage.content).toContain("步数上限");
+  });
+
+  test("P0-5: Untimed reminder confirmation draft is enforced on bot turns even when optional chat payload is omitted", async () => {
+    const dataDir = makeTempDir("pa-ux-reminder-confirm-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    cleanups.push(() => db.close());
+    const pim = new InMemoryPimBackend();
+    const budget = new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 2 });
+    const toolGw = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
+    for (const t of createPimTools(pim)) toolGw.registerTool(t);
+
+    let callSeq = 0;
+    const provider: ModelProvider = {
+      name: "rem-test",
+      model: "gpt-5",
+      isMock: true,
+      async *stream(req) {
+        const hasOutput = currentTurnToolOutputs(req.items, req.currentTurnItemStart).length > 0;
+        if (hasOutput) {
+          yield { type: "completed", text: "好的。", usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 5, estimatedCostUsd: 0 } };
+          return;
+        }
+        callSeq += 1;
+        const text = req.messages.at(-1)?.content ?? "";
+        const dueIso = text.includes("明天") ? new Date(Date.now() + 24 * 3_600_000).toISOString() : undefined;
+        const title = text.includes("后台") ? "后台补货电池" : "买电池";
+        const call = {
+          callId: `rem_${callSeq}`,
+          name: "reminder_agent_inbox",
+          argumentsJson: JSON.stringify({ action: "add", title, ...(dueIso ? { dueIso } : {}) }),
+        };
+        yield { type: "tool_call", call };
+        yield { type: "completed", text: "", toolCalls: [call], usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 10, estimatedCostUsd: 0 } };
+      },
+    };
+
+    const gateway = new KernelGateway({ db, budget, provider, maxOutputTokensCap: 512 });
+    const runtime = new AssistantRuntime({ db, gateway, toolGateway: toolGw });
+    const botSession = db.getOrCreatePrimaryBotSession();
+
+    // 1. Untimed reminder with chat OMITTED -> MUST STILL trigger confirmation draft card (NOT silently create!)
+    const resUntimed = await runtime.sendMessage({ sessionId: botSession.id, content: "帮我记一下买电池" }).completion;
+    expect(pim.reminders).toHaveLength(0);
+    expect(resUntimed.assistantMessage.metadata.inlineApprovals?.[0]?.details.reminderDraft).toBeDefined();
+
+    // 2. Timed future reminder with chat OMITTED under balanced profile -> executes directly!
+    const resTimed = await runtime.sendMessage({ sessionId: botSession.id, content: "明天提醒我买电池" }).completion;
+    expect(resTimed.assistantMessage.metadata.inlineApprovals ?? []).toHaveLength(0);
+    expect(pim.reminders).toHaveLength(1);
+
+    // 3. Background work session stays non-interactive (does NOT block on interactive draft card)
+    const workSession = db.createSession({ kind: "work", title: "后台提醒" });
+    const resWork = await runtime.sendMessage({ sessionId: workSession.id, content: "后台记一下补货电池" }).completion;
+    expect(resWork.assistantMessage.metadata.inlineApprovals ?? []).toHaveLength(0);
+    expect(pim.reminders).toHaveLength(2);
+  });
+
+  test("P1-1: browser_act(click/fill/select/press/scroll) preserves sanitized bounded result.text alongside snapshot", async () => {
+    const dataDir = makeTempDir("pa-ux-browser-text-");
+    const workspaceDir = path.join(dataDir, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    cleanups.push(() => db.close());
+    const workspace = new ReversibleWorkspace({ workspaceDir, snapshotsDir: path.join(dataDir, "snapshots") });
+
+    const mockAdapter: BrowserAdapter = {
+      name: "mock_browser",
+      checkStatus: async () => ({ adapter: "mock_browser", available: true, detail: "ok" }),
+      read: async (req) => ({
+        adapter: "mock_browser",
+        action: req.action,
+        spaceId: "sp_1",
+        pageLabel: "p1",
+        url: "https://example.com/shop",
+        title: "咖啡豆商店",
+        text: "基础页面简介",
+        snapshot: "@10 button \"查看详情\"",
+      }),
+      act: async (req) => ({
+        adapter: "mock_browser",
+        action: req.action,
+        spaceId: "sp_1",
+        pageLabel: "p1",
+        url: "https://example.com/shop",
+        title: "咖啡豆商店",
+        text: "已执行 click(@10)。商品详情：200g 装，烘焙日期 2026-12-19。调试 token sk-proj-secret1234567890abcdef",
+        snapshot: "@10 button \"收起详情\"\n@11 text \"200g 装\"",
+      }),
+      handOff: async () => ({ adapter: "mock_browser", spaceId: "sp_1", pageLabel: "p1", handedOff: true, reason: "user" }),
+    };
+
+    const tools = createBrowserTools({ adapter: mockAdapter, workspace, ssrfOptions: { skipDnsLookup: true } });
+    const actTool = tools.find((t) => t.descriptor.name === "browser_act")!;
+    const out = await actTool.execute(
+      { action: "click", selector: "@10", label: "查看详情" },
+      { sessionId: "sess_b", idempotencyKey: "k1", channelDataScope: "full_trust", contextDataClass: "personal" },
+    );
+    const payload = out.output as { text?: string; snapshot?: string };
+    expect(payload.text).toContain("烘焙日期 2026-12-19");
+    expect(payload.text).toContain("[REDACTED_SECRET]");
+    expect(payload.text).not.toContain("sk-proj-secret1234567890abcdef");
+    expect(payload.snapshot).toContain("@10");
+  });
+
+  test("P2-1 & Streaming Perf: grounding protocol, zero-noise health pulse, sliding-window reasoning redaction & 1500ms flush interval", async () => {
+    // 1. Grounding protocol checks
+    expect(COMPANION_GROUNDING_PROTOCOL).toContain("runtime_audit_inspect(section='diagnose')");
+    expect(COMPANION_GROUNDING_PROTOCOL).toContain("memory_forget");
+    expect(COMPANION_GROUNDING_PROTOCOL).toContain("[ACTIVE CONSTRAINTS]");
+
+    const dataDir = makeTempDir("pa-ux-pulse-stream-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    cleanups.push(() => db.close());
+    const session = db.getOrCreatePrimaryBotSession();
+
+    // 2. Zero-noise runtime_health_pulse returns null (0 tokens) when healthy
+    const healthyPulse = createRuntimeHealthPulseContextContributor({
+      db,
+      getRecentAnomalies: () => [],
+    });
+    expect(healthyPulse.contribute({ session, userQuery: "你好", scope: "full_trust", allowRestricted: false })).toBeNull();
+
+    // Emits compact bounded notice ONLY when anomaly / approval / stalled work exists
+    const alertPulse = createRuntimeHealthPulseContextContributor({
+      getRecentAnomalies: () => [{ code: "notification.bark_failed", message: "HTTP 400 未找到设备密钥" }],
+      listPendingApprovals: () => [{ id: "apr_1", title: "删除旧文件" }],
+      listStalledWork: () => [{ workSessionId: "sess_w1", title: "补充单测", status: "paused", reason: "等待确认" }],
+    });
+    const pulseRes = alertPulse.contribute({ session, userQuery: "刚才怎么没推送？", scope: "full_trust", allowRestricted: false });
+    expect(pulseRes?.text).toContain("[RUNTIME HEALTH PULSE]");
+    expect(pulseRes?.text).toContain("notification.bark_failed");
+    expect(pulseRes?.text).toContain("删除旧文件");
+    expect(pulseRes?.text).toContain("补充单测");
+    expect(pulseRes!.text.length).toBeLessThanOrEqual(420);
+    // Suppressed in public_only scope
+    expect(alertPulse.contribute({ session, userQuery: "hi", scope: "public_only", allowRestricted: false })).toBeNull();
+
+    // 3. Sliding-window reasoning_delta catches cross-chunk secret AND streaming burst avoids excessive DB flushes
+    let updateCount = 0;
+    const origUpdate = db.updateMessage.bind(db);
+    db.updateMessage = ((id, patch) => {
+      if (patch.content !== undefined && patch.status === undefined) updateCount += 1;
+      return origUpdate(id, patch);
+    }) as typeof db.updateMessage;
+
+    const events: RuntimeEvent[] = [];
+    const budget = new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 2 });
+    const gw = new KernelGateway({
+      db,
+      budget,
+      provider: {
+        name: "stream-perf",
+        model: "gpt-5",
+        isMock: true,
+        async *stream() {
+          // Split secret across two reasoning_delta chunks!
+          yield { type: "reasoning_delta", text: "checking config token sk-proj-" };
+          yield { type: "reasoning_delta", text: "abcdefghijklmnop1234567890 done" };
+          // Emit 25 rapid delta chunks (<50ms total) -> 0 intermediate DB checkpoints under 1500ms interval!
+          for (let i = 0; i < 25; i += 1) {
+            yield { type: "delta", text: `chunk-${i} ` };
+          }
+          yield {
+            type: "completed",
+            text: Array.from({ length: 25 }, (_, i) => `chunk-${i} `).join(""),
+            usage: { inputTokens: 50, cachedTokens: 0, outputTokens: 50, estimatedCostUsd: 0 },
+            finishReason: "stop",
+          };
+        },
+      },
+      maxOutputTokensCap: 1024,
+    });
+    const rt = new AssistantRuntime({ db, gateway: gw });
+    rt.subscribe((e) => events.push(e));
+    const res = await rt.sendMessage({ sessionId: session.id, content: "流式测试" }).completion;
+    db.updateMessage = origUpdate;
+
+    expect(res.assistantMessage.metadata.reasoningSummary).toBe("[redacted secret]");
+    expect(updateCount).toBe(0); // Zero redundant mid-stream DB flushes during a <1.5s burst!
+    expect(events.filter((e) => e.type === "message.delta")).toHaveLength(25);
+  });
+});

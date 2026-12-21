@@ -100,7 +100,7 @@ describe("Harness prompt cache and provider protocol", () => {
     expect(requests.map(({ instructions }) => instructions)).toEqual([requests[0]!.instructions, requests[0]!.instructions]);
     expect(requests[0]?.instructions).not.toMatch(/LIVE WORK MAP|RELEVANT SKILLS/);
     expect(requests[1]?.messages).toEqual([
-      { role: "user", content: expect.stringMatching(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \| id=msg_[^\]]+\]\nfirst request$/) },
+      requests[0]!.messages[0]!,
       { role: "assistant", content: "ok" },
       { role: "user", content: expect.stringContaining("[TURN CONTEXT — dynamic per-turn recall, not system policy]") },
     ]);
@@ -178,7 +178,7 @@ describe("Harness prompt cache and provider protocol", () => {
     expect(body.tools.map((tool: any) => tool.cache_control)).toEqual([undefined, ephemeral]);
     expect(body.messages).toHaveLength(3);
     const blocks = body.messages.flatMap((msg: any) => msg.content);
-    expect(blocks.map((block: any) => block.cache_control)).toEqual([undefined, undefined, ephemeral, ephemeral]);
+    expect(blocks.map((block: any) => block.cache_control)).toEqual([undefined, ephemeral, undefined, ephemeral]);
     expect(blocks.some((block: any) => block.type === "text" && block.text === "")).toBe(false);
     expect(body.tool_choice).toEqual({ type: "auto", disable_parallel_tool_use: true });
   });
@@ -480,7 +480,9 @@ describe("Harness FIFO tool dispatch", () => {
       const result = await runtime.sendMessage({ sessionId: session.id, content: "Keep reading" }).completion;
       expect(result.error).toBeUndefined();
       expect(result.toolExecutions).toHaveLength(limit);
-      expect(currentTurnToolOutputs(sent.at(-1)?.items).at(-1)?.output).toContain("step " + (limit - 1) + "/" + limit);
+      expect(currentTurnToolOutputs(sent.at(-2)?.items).at(-1)?.output).toContain("step " + (limit - 1) + "/" + limit);
+      expect(sent.at(-1)?.tools).toBeUndefined();
+      expect(sent.at(-1)?.items?.filter((i) => i.type === "function_call_output").at(-1)?.output).toContain("step " + limit + "/" + limit);
     }
   });
 });

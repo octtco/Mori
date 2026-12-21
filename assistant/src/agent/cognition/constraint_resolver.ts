@@ -64,6 +64,26 @@ export interface ConstraintResolution {
   excludedCount: number;
 }
 
+export const CONVERSATIONAL_GLOBAL_DOMAINS: ReadonlySet<string> = new Set([
+  "communication",
+  "chat",
+  "general",
+  "style",
+  "response",
+  "writing",
+  "conversation",
+  "reply",
+  "tone",
+  "format",
+  "沟通",
+  "聊天",
+  "通用",
+  "风格",
+  "回复",
+  "表达",
+  "写作",
+]);
+
 function normVal(v: string | null | undefined): string | null {
   if (typeof v !== "string") return null;
   const trimmed = v.trim().toLowerCase();
@@ -162,9 +182,18 @@ export function resolveConstraints(
       continue;
     }
     if (ruleDomain && !domain) {
-      excludedCount += 1;
-      excluded.push({ rule, reason: "scope_domain_missing" });
-      continue;
+      const isForegroundChat = audience === "companion" || audience === "side_chat";
+      const isGlobalChatRule = rule.visibility.kind === "global"
+        && (CONVERSATIONAL_GLOBAL_DOMAINS.has(ruleDomain) || (!ruleProject && !ruleTaskKind));
+      const isSideChatConversationalRule = rule.visibility.kind === "side_chat"
+        && CONVERSATIONAL_GLOBAL_DOMAINS.has(ruleDomain)
+        && !ruleProject
+        && !ruleTaskKind;
+      if (!isForegroundChat || (!isGlobalChatRule && !isSideChatConversationalRule)) {
+        excludedCount += 1;
+        excluded.push({ rule, reason: "scope_domain_missing" });
+        continue;
+      }
     }
     if (ruleAudience && ruleAudience !== audience) {
       excludedCount += 1;

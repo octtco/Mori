@@ -266,6 +266,14 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
       const start = main < 0 ? 0 : main;
       out.snapshot = limited(refs.length ? refs.slice(start).join("\n") : snapshot, Math.min(maxSnapshotChars, 1600));
     }
+    // P1-1: Interactive browser_act actions (click/fill/select/press/scroll/wait) preserve non-empty result.text
+    // as a bounded sanitized preview sharing OUTPUT_BUDGET with snapshot so click-revealed details are never lost.
+    if (!text && !paginate && typeof result.text === "string" && result.text.trim().length > 0) {
+      const actTextBudget = Math.min(2_000, Math.max(0, OUTPUT_BUDGET - JSON.stringify(out).length - 300));
+      if (actTextBudget >= 64) {
+        out.text = limited(result.text, actTextBudget);
+      }
+    }
     const raw = (text ? result.text : result.snapshot) ?? "";
     if (!raw && !paginate) return out;
     const full = sanitizeBrowserText(raw, 120_000);
@@ -273,7 +281,7 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
     let start = Math.min(full.length, Math.max(0, offset));
     if (start && /[\uDC00-\uDFFF]/.test(full.charAt(start))) start--;
     const cap = text ? Math.min(maxChars ?? maxExtractChars, preview ? 5000 : 7500) : Math.min(maxChars ?? maxSnapshotChars, maxSnapshotChars);
-    const remaining = OUTPUT_BUDGET - JSON.stringify(out).length - 150;
+    const remaining = Math.max(0, OUTPUT_BUDGET - JSON.stringify(out).length - 150);
     let chunk = fitJson(full.slice(start, start + cap), remaining);
     const hasMore = start + chunk.length < full.length;
     if (!text && hasMore) chunk = chunk.slice(0, -8).replace(/[\uD800-\uDBFF]$/, "");

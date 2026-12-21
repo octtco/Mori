@@ -102,10 +102,10 @@ export function currentTurnToolOutputs(items: ModelProviderRequest["items"], cur
 export function withTurnContext(
   content: string,
   context: string,
-  meta?: { snapshotAt?: string | Date; messageId?: string },
+  meta?: { snapshotAt?: string | Date; messageId?: string; includeSeconds?: boolean },
 ): string {
   if (!context) return content;
-  const snapshotTime = formatLocalTimestamp(meta?.snapshotAt ?? new Date(), { includeSeconds: true });
+  const snapshotTime = formatLocalTimestamp(meta?.snapshotAt ?? new Date(), { includeSeconds: meta?.includeSeconds ?? false });
   const safeContext = context
     .replaceAll(TURN_CONTEXT_END, "[/TURN CONTEXT ESCAPED]")
     .replaceAll("</harness_turn_context>", "</harness_turn_context_escaped>");
@@ -117,6 +117,20 @@ export function withTurnContext(
     "</harness_turn_context>",
   ].join("\n");
   return [TURN_CONTEXT_START, inner, TURN_CONTEXT_END, "", content].join("\n");
+}
+
+/** Extracts the complete `[TURN CONTEXT ...]\n...\n[/TURN CONTEXT]` envelope for verbatim cross-turn prefix replay. */
+export function extractTurnContextEnvelope(content: string): string | null {
+  const { harnessContext } = splitTurnContextEnvelope(content);
+  if (!harnessContext) return null;
+  return [TURN_CONTEXT_START, harnessContext, TURN_CONTEXT_END].join("\n");
+}
+
+/** Prepends a previously rendered `[TURN CONTEXT ...]\n...\n[/TURN CONTEXT]` envelope verbatim without modifying user text. */
+export function applyTurnContextEnvelope(content: string, envelope: string | null | undefined): string {
+  if (!envelope || !envelope.startsWith(`${TURN_CONTEXT_START}\n`) || !envelope.endsWith(TURN_CONTEXT_END)) return content;
+  if (content.startsWith(`${TURN_CONTEXT_START}\n`)) return content;
+  return `${envelope}\n\n${content}`;
 }
 
 export function splitTurnContextEnvelope(content: string): { harnessContext: string | null; userContent: string } {

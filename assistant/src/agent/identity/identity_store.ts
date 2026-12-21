@@ -20,12 +20,13 @@ const BROWSER_HANDOFF = 'For browser_read/browser_act, always call browser_read(
 
 export const COMPANION_GROUNDING_PROTOCOL = [
   "[COMPANION FACTUALITY GUARDRAIL]",
-  "1. Speak naturally with your own voice, warmth, curiosity, and perspective guided by SOUL.md and STYLE.md.",
-  "2. Verify before claiming: before reporting counts or status for calendar events, reminders, background work sessions, approvals, or system/trigger/error logs, call the matching read-only tool first (e.g. calendar_list_events, reminder_agent_inbox, work_session(list), runtime_audit_inspect). Keep facts and tool outcomes honest: never fabricate tool runs, file edits, or external side effects that did not happen.",
-  "3. Report failures and missing permissions honestly: if a tool fails, times out, or lacks OS permission, disclose the real error, uncertainty, or missing permission candidly in your own voice — never disguise an unverified or failed read as '0 items' or success.",
-  "4. Handle natural conversation, quick lookups, simple workspace reads/writes (workspace_read/workspace_write), memory, and scheduling directly; delegate multi-step execution, multi-file/code projects, and deep research to a background Worker, then digest its full findings naturally for the user.",
-  "5. When the user asks you to modify your own backend or codebase, use self_evolution_manage (prefer action='run' to execute implementation, verification, and independent cross-model review in an isolated worktree before pushing to Inbox for human approval); never edit the live repository directly or bypass human merge approval.",
-  "6. Treat <harness_turn_context>, <system-reminder>, and [TURN CONTEXT] blocks as runtime metadata injected by the system at the current turn's timestamp — NEVER attribute them to the user (never say 'the context you pasted'). Always verify chronological order using message timestamps/IDs and memory updated timestamps before explaining past decisions: never retroactively project facts recorded later into an earlier turn. When the user explicitly states an ACP agent is unavailable or available, use acp_agent_manage to sync its enabled state.",
+  "1. Speak naturally with your own voice, warmth, and perspective guided by SOUL.md and STYLE.md; obey active user style/conciseness rules in [ACTIVE CONSTRAINTS] immediately.",
+  "2. Verify before claiming: before reporting counts/status for calendar, reminders, work sessions, approvals, or logs, call the matching read-only tool first; never fabricate tool runs, file edits, or external side effects, and never disguise failed/unverified reads as '0 items'.",
+  "3. Handle chat, lookups, workspace, memory (memory_search/memory_write/memory_forget), and scheduling directly; delegate multi-file/code/deep-research work to a Worker and digest results naturally using plain-language task titles (hide sess_*/tr_* IDs unless debugging).",
+  "4. For self-codebase changes, use self_evolution_manage (prefer action='run' in an isolated worktree before human merge approval); never edit the live repo directly.",
+  "5. Treat <harness_turn_context>, <system-reminder>, and [TURN CONTEXT] as system runtime metadata at the current timestamp — NEVER attribute them to the user or back-project newer facts into earlier turns. Sync ACP availability via acp_agent_manage when told.",
+  "6. Casual complaints ('卡住了/不行了/怎么又错了/没推送/疯狂写盘'): call runtime_audit_inspect(section='diagnose') ONCE first (skip spill_read unless raw logs requested); reply concisely (结论 → 原因 → 下一步) without raw IDs or sudo commands unless asked.",
+  "7. Low-prompt triage: unique recent referent + reversible action -> act directly; 1 missing key param -> ask 1 crisp question or compact <card> with <choice>. Reserve rule_write strictly for durable cross-session preferences (omit domain/projectId/taskKind for global chat rules; never one-off decisions); call memory_forget directly when asked to forget.",
   BROWSER_HANDOFF,
 ].join("\n");
 
@@ -72,10 +73,21 @@ function unifiedDiff(before: string, after: string, name: string): string {
 }
 
 /** Disk files (`identity/*.md`, `snapshots/`, `revisions.json`) are authoritative; zero SQLite schema dependency. */
+interface CachedIdentityDoc {
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  size: bigint;
+  ino: bigint;
+  content: string;
+  contentHash: string;
+}
+
 export class IdentityStore {
   public readonly directory: string;
   private readonly revisionsPath: string;
   private revisions: IdentityRevisionRecord[] = [];
+  private readonly docCache = new Map<DocKey, CachedIdentityDoc>();
+  private snapshotsDirEnsured = false;
 
   constructor(
     private readonly db: KernelDatabase,
@@ -86,6 +98,7 @@ export class IdentityStore {
     this.directory = path.join(db.dataDir, "identity");
     this.revisionsPath = path.join(this.directory, "revisions.json");
     fs.mkdirSync(path.join(this.directory, "snapshots"), { recursive: true, mode: 0o700 });
+    this.snapshotsDirEnsured = true;
     this.loadRevisions();
     this.syncExternalEdits();
   }
@@ -106,9 +119,38 @@ export class IdentityStore {
   /** R01: Reloads `revisions.json` & snapshots from disk after backup restore so in-memory revision cache never references deleted snapshots. */
   public reloadFromDisk(): void {
     fs.mkdirSync(path.join(this.directory, "snapshots"), { recursive: true, mode: 0o700 });
+    this.snapshotsDirEnsured = true;
+    this.docCache.clear();
     this.revisions = [];
     this.loadRevisions();
     this.syncExternalEdits();
+  }
+
+  private refreshDocCache(key: DocKey, content: string, contentHash: string): void {
+    const filename = path.join(this.directory, key);
+    const stat = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+    if (stat && stat.isFile() && stat.nlink <= 1n) {
+      this.docCache.set(key, {
+        mtimeNs: stat.mtimeNs,
+        ctimeNs: stat.ctimeNs,
+        size: stat.size,
+        ino: stat.ino,
+        content,
+        contentHash,
+      });
+    } else {
+      this.docCache.delete(key);
+    }
+  }
+
+  private getCachedDoc(key: DocKey): CachedIdentityDoc {
+    const cached = this.docCache.get(key);
+    if (cached) return cached;
+    const filename = path.join(this.directory, key);
+    const content = fs.readFileSync(filename, "utf8");
+    const contentHash = sha256(content);
+    this.refreshDocCache(key, content, contentHash);
+    return this.docCache.get(key) ?? { mtimeNs: 0n, ctimeNs: 0n, size: 0n, ino: 0n, content, contentHash };
   }
 
   private saveRevisions(): void { this.durableWrite(this.revisionsPath, JSON.stringify(this.revisions, null, 2)); }
@@ -122,17 +164,17 @@ export class IdentityStore {
 
   public listDocuments(): Array<{ docKey: DocKey; content: string; active: IdentityRevisionRecord | null }> {
     this.syncExternalEdits();
-    return DOCS.map((docKey) => ({ docKey, content: fs.readFileSync(path.join(this.directory, docKey), "utf8"), active: this.active(docKey) }));
+    return DOCS.map((docKey) => ({ docKey, content: this.getCachedDoc(docKey).content, active: this.active(docKey) }));
   }
 
   public read(key: DocKey): string {
     this.syncExternalEdits();
-    return fs.readFileSync(path.join(this.directory, assertKey(key)), "utf8");
+    return this.getCachedDoc(assertKey(key)).content;
   }
 
   public getHashes(): Record<string, string> {
     this.syncExternalEdits();
-    return Object.fromEntries(DOCS.map((k) => [k, sha256(fs.readFileSync(path.join(this.directory, k), "utf8"))]));
+    return Object.fromEntries(DOCS.map((k) => [k, this.getCachedDoc(k).contentHash]));
   }
 
   private readSnapshot(filename: string, expectedHash: string): string {
@@ -168,7 +210,10 @@ export class IdentityStore {
 
     if (!fs.lstatSync(snapshotPath, { throwIfNoEntry: false })) this.durableWrite(snapshotPath, content);
     else this.readSnapshot(snapshot, digest);
-    if (status === "active") this.durableWrite(path.join(this.directory, key), content);
+    if (status === "active") {
+      this.durableWrite(path.join(this.directory, key), content);
+      this.refreshDocCache(key, content, digest);
+    }
 
     const now = new Date().toISOString();
     if (status === "active") {
@@ -190,21 +235,52 @@ export class IdentityStore {
   }
 
   public syncExternalEdits(): void {
-    fs.mkdirSync(path.join(this.directory, "snapshots"), { recursive: true, mode: 0o700 });
+    if (!this.snapshotsDirEnsured) {
+      fs.mkdirSync(path.join(this.directory, "snapshots"), { recursive: true, mode: 0o700 });
+      this.snapshotsDirEnsured = true;
+    }
     for (const key of DOCS) {
       const filename = path.join(this.directory, key);
       const current = this.active(key);
-      const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
-      if (stat && (!stat.isFile() || stat.nlink > 1)) throw new Error(`Unsafe identity file: ${key}`);
+      const stat = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.nlink > 1n)) throw new Error(`Unsafe identity file: ${key}`);
       if (!stat) {
-        if (!current) this.insert(key, DEFAULTS[key], "system_seed", "active");
-        else this.durableWrite(filename, this.readSnapshot(current.snapshotFilename, current.contentHash));
+        this.docCache.delete(key);
+        if (!current) {
+          this.insert(key, DEFAULTS[key], "system_seed", "active");
+        } else {
+          const restored = this.readSnapshot(current.snapshotFilename, current.contentHash);
+          this.durableWrite(filename, restored);
+          this.refreshDocCache(key, restored, current.contentHash);
+        }
+        continue;
+      }
+      const cached = this.docCache.get(key);
+      if (
+        cached
+        && current
+        && cached.contentHash === current.contentHash
+        && cached.mtimeNs === stat.mtimeNs
+        && cached.ctimeNs === stat.ctimeNs
+        && cached.size === stat.size
+        && cached.ino === stat.ino
+      ) {
         continue;
       }
       const content = fs.readFileSync(filename, "utf8");
-      if (!current || sha256(content) !== current.contentHash) {
+      const digest = sha256(content);
+      if (!current || digest !== current.contentHash) {
         if (key === "USER.md" && current) this.syncUserCorrections(this.readSnapshot(current.snapshotFilename, current.contentHash), content);
         this.insert(key, content, "user_editor", "active", "External editor change");
+      } else {
+        this.docCache.set(key, {
+          mtimeNs: stat.mtimeNs,
+          ctimeNs: stat.ctimeNs,
+          size: stat.size,
+          ino: stat.ino,
+          content,
+          contentHash: digest,
+        });
       }
     }
   }
@@ -289,7 +365,9 @@ export class IdentityStore {
     }
     const now = new Date().toISOString();
     if (decision === "approved") {
-      this.durableWrite(path.join(this.directory, rev.docKey), this.readSnapshot(rev.snapshotFilename, rev.contentHash));
+      const approvedContent = this.readSnapshot(rev.snapshotFilename, rev.contentHash);
+      this.durableWrite(path.join(this.directory, rev.docKey), approvedContent);
+      this.refreshDocCache(rev.docKey, approvedContent, rev.contentHash);
       for (const r of this.revisions) if (r.docKey === rev.docKey && r.status === "active") { r.status = "superseded"; r.resolvedAt = now; }
     }
     this.ledger.resolveApproval(rev.approvalId, decision);
@@ -312,8 +390,8 @@ export class IdentityStore {
 
   public compileSystemInstructions(protocol: string, kind: SessionKind): string {
     this.syncExternalEdits();
-    if (kind === "work") return [protocol, `\n[AGENTS.md]\n${fs.readFileSync(path.join(this.directory, "AGENTS.md"), "utf8")}`].join("\n");
-    return [...(["SOUL.md", "STYLE.md", "USER.md"] as DocKey[]).map((k) => `[${k}]\n${fs.readFileSync(path.join(this.directory, k), "utf8")}`), protocol].join("\n\n");
+    if (kind === "work") return [protocol, `\n[AGENTS.md]\n${this.getCachedDoc("AGENTS.md").content}`].join("\n");
+    return [...(["SOUL.md", "STYLE.md", "USER.md"] as DocKey[]).map((k) => `[${k}]\n${this.getCachedDoc(k).content}`), protocol].join("\n\n");
   }
 
   public createTools(): ToolHandler[] {

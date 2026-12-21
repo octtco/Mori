@@ -560,19 +560,23 @@ export class SegmentedContextStore {
     return null;
   }
 
-  public resolveRefs(sessionId: string): IndexedSessionTimeline {
-    const messages = this.db.listMessages(sessionId);
+  private buildTimelineFromMessages(messages: readonly MessageRecord[]): IndexedSessionTimeline {
+    const list = Array.isArray(messages) ? [...messages] : [];
     const refByMessageId = new Map<string, string>();
     const indexByMessageId = new Map<string, number>();
     const messageByRef = new Map<string, MessageRecord>();
-    for (let i = 0; i < messages.length; i += 1) {
-      const msg = messages[i]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const msg = list[i]!;
       const ref = formatMessageRef(i + 1);
       refByMessageId.set(msg.id, ref);
       indexByMessageId.set(msg.id, i);
       messageByRef.set(ref, msg);
     }
-    return { messages, refByMessageId, indexByMessageId, messageByRef };
+    return { messages: list, refByMessageId, indexByMessageId, messageByRef };
+  }
+
+  public resolveRefs(sessionId: string): IndexedSessionTimeline {
+    return this.buildTimelineFromMessages(this.db.listMessages(sessionId));
   }
 
   public listBlocks(sessionId: string, options?: { includeInactive?: boolean }): ContextCompressionBlock[] {
@@ -952,11 +956,59 @@ export class SegmentedContextStore {
   public projectMessages(
     sessionId: string,
     messages: readonly MessageRecord[],
-    options?: { includeRefTags?: boolean; allowRestricted?: boolean; protectedMessageIds?: readonly string[] },
+    options?: {
+      includeRefTags?: boolean;
+      allowRestricted?: boolean;
+      protectedMessageIds?: readonly string[];
+      /** Optional already-loaded anchored window messages; avoids full `db.listMessages()` scan unless a block spans before the window. */
+      windowMessages?: readonly MessageRecord[];
+    },
   ): ContextProjectionResult {
     const session = this.db.getSession(sessionId);
     const sessionRestricted = session?.dataClass === "restricted";
-    const timeline = this.resolveRefs(sessionId);
+    const estimatedRawTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+    const envelope = this.loadSegmentsEnvelope(sessionId);
+    const allowRestricted = options?.allowRestricted === true;
+    const protectedIdSet = new Set((options?.protectedMessageIds ?? []).filter(Boolean));
+    const inputIds = new Set(messages.map((m) => m.id));
+
+    const overlappingActiveBlocks = envelope.blocks.filter(
+      (block) =>
+        block.active
+        && !((sessionRestricted || block.dataClass === "restricted") && !allowRestricted)
+        && block.coveredMessageIds.some((id) => inputIds.has(id)),
+    );
+
+    // W2-2 Fast Path 1: zero overlapping active blocks and no canonical ref tags requested -> 0 full DB scans!
+    if (overlappingActiveBlocks.length === 0 && !options?.includeRefTags) {
+      const refByMessageId = new Map<string, string>();
+      for (let i = 0; i < messages.length; i += 1) {
+        refByMessageId.set(messages[i]!.id, formatMessageRef(i + 1));
+      }
+      return {
+        projectedMessages: [...messages],
+        activeBlocks: [],
+        hiddenMessageIds: new Set<string>(),
+        refByMessageId,
+        estimatedRawTokens,
+        estimatedProjectedTokens: estimatedRawTokens,
+      };
+    }
+
+    // W2-2 Fast Path 2: use already-loaded anchored window messages when all overlapping active blocks are
+    // contained completely within the window (only falling back to full DB scan if a block spans before the anchor
+    // or if global canonical ref tags are requested).
+    const candidateWindow = options?.windowMessages ?? messages;
+    const candidateIdSet = new Set(candidateWindow.map((m) => m.id));
+    const allOverlappingWithinWindow = overlappingActiveBlocks.every((block) =>
+      block.coveredMessageIds.every((id) => candidateIdSet.has(id)),
+    );
+    const windowHasCommittedUser = this.findLatestCommittedUserIndex(candidateWindow) >= 0;
+    const canUseWindowTimeline = !options?.includeRefTags && allOverlappingWithinWindow && windowHasCommittedUser;
+
+    const timeline = canUseWindowTimeline
+      ? this.buildTimelineFromMessages(candidateWindow)
+      : this.resolveRefs(sessionId);
     const refByMessageId = new Map<string, string>();
     for (let i = 0; i < messages.length; i += 1) {
       const msg = messages[i]!;
@@ -968,19 +1020,12 @@ export class SegmentedContextStore {
       }
     }
 
-    const estimatedRawTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
-    const envelope = this.loadSegmentsEnvelope(sessionId);
-    const allowRestricted = options?.allowRestricted === true;
-    const protectedIdSet = new Set((options?.protectedMessageIds ?? []).filter(Boolean));
     const effectiveTailStartIdx = this.computeProtectedTailStartIndex(timeline.messages);
 
-    const inputIds = new Set(messages.map((m) => m.id));
     const eligibleBlocks: ContextCompressionBlock[] = [];
     const blockByCoveredId = new Map<string, ContextCompressionBlock>();
 
-    for (const block of envelope.blocks) {
-      if (!block.active) continue;
-      if ((sessionRestricted || block.dataClass === "restricted") && !allowRestricted) continue;
+    for (const block of overlappingActiveBlocks) {
       if (!this.isBlockCurrentlyValid(block, timeline)) continue;
       const coversProtected = block.coveredMessageIds.some((id) => {
         if (protectedIdSet.has(id)) return true;
@@ -991,8 +1036,6 @@ export class SegmentedContextStore {
         return false;
       });
       if (coversProtected) continue;
-      const matchesInput = block.coveredMessageIds.some((id) => inputIds.has(id));
-      if (!matchesInput) continue;
       eligibleBlocks.push(block);
       for (const id of block.coveredMessageIds) {
         blockByCoveredId.set(id, block);

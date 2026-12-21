@@ -75,6 +75,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
   public readonly isMock = false;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private promptCacheKeySupported = true;
 
   constructor(private readonly options: OpenAIResponsesOptions) {
     this.model = options.model;
@@ -112,10 +113,11 @@ export class OpenAIResponsesProvider implements ModelProvider {
       : request.messages.flatMap((m) => serializeMessageItem(m));
 
     const cacheKey = request.promptCacheKey ?? request.sessionId;
+    const sendPromptCacheKey = Boolean(cacheKey && this.promptCacheKeySupported);
     const payload: Record<string, unknown> = {
       model: this.model, instructions: request.instructions, input: inputItems, max_output_tokens: request.maxOutputTokens,
       store: false, parallel_tool_calls: request.parallelToolCalls ?? true, stream: true,
-      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
+      ...(sendPromptCacheKey ? { prompt_cache_key: cacheKey } : {}),
     };
     if (request.reasoningEffort && !request.omitReasoningParameters) {
       if (request.reasoningEffort === "off") {
@@ -133,11 +135,24 @@ export class OpenAIResponsesProvider implements ModelProvider {
       payload.tools = request.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false }));
     }
 
-    const res = await this.fetchImpl(`${this.baseUrl}/responses`, {
+    const send = () => this.fetchImpl(`${this.baseUrl}/responses`, {
       method: "POST", body: JSON.stringify(payload), signal: request.signal,
       headers: { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json", ...(cacheKey ? { session_id: cacheKey } : {}) },
     });
-    if (!res.ok) throw await readProviderHttpError(this.name, res);
+    let res = await send();
+    if (!res.ok) {
+      const error = await readProviderHttpError(this.name, res);
+      if (res.status === 400 && sendPromptCacheKey && /prompt_cache_key/i.test(error.body)) {
+        request.signal?.throwIfAborted();
+        this.promptCacheKeySupported = false;
+        delete payload.prompt_cache_key;
+        request.onRetry?.({ attempt: 1, delayMs: 0, status: error.status, code: error.code ?? "prompt_cache_key_compat", errorName: error.name, providerRequestId: error.providerRequestId });
+        res = await send();
+        if (!res.ok) throw await readProviderHttpError(this.name, res);
+      } else {
+        throw error;
+      }
+    }
     if (!res.body) throw new StreamInterruptedError("OpenAI Responses returned an empty stream.");
     const { providerRequestId, responseHeaders } = extractProviderDiagnosticHeaders(res.headers);
 

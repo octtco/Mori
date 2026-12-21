@@ -12,6 +12,11 @@ export interface ChatCompletionsOptions extends ProviderRetryOptions {
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 const TOOL_CALL_FIELDS = new Set(["index", "id", "type", "function"]);
+const OPENAI_COMPAT_CACHE_MODEL_RE = /^(?:gpt-|o[134](?:[._-]|$)|chatgpt-)/i;
+
+function extractBaseModelName(model: string): string {
+  return model.includes("/") ? model.slice(model.lastIndexOf("/") + 1) : model;
+}
 
 function mergeVendorFields(prev: Record<string, unknown>, inc: Record<string, unknown>): Record<string, unknown> {
   const merged = { ...prev };
@@ -38,6 +43,7 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly pricing: NonNullable<ChatCompletionsOptions["pricing"]>;
+  private promptCacheKeySupported = true;
 
   constructor(private readonly options: ChatCompletionsOptions) {
     this.name = options.vendor ?? "openai";
@@ -49,15 +55,16 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
   }
 
   public stream(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
-    const compat = { includeUsage: true };
+    const compat = { includeUsage: true, promptCacheKey: this.promptCacheKeySupported };
     return streamWithRetry(() => this.streamAttempt(request, compat), retryOptions(this.options, request));
   }
 
-  private async *streamAttempt(request: ModelProviderRequest, compat: { includeUsage: boolean }): AsyncGenerator<ModelStreamChunk, void, unknown> {
+  private async *streamAttempt(request: ModelProviderRequest, compat: { includeUsage: boolean; promptCacheKey: boolean }): AsyncGenerator<ModelStreamChunk, void, unknown> {
     const messages: Array<Record<string, unknown>> = [{ role: "system", content: request.instructions }];
+    const baseModel = extractBaseModelName(this.model);
     const openRouter = this.name === "openrouter" || this.baseUrl.includes("openrouter.ai");
     const deepSeek = !openRouter && (this.name === "deepseek" || /deepseek-(?:reasoner|v3\.2|v4)/i.test(this.model));
-    const supportsDeveloperRole = this.name === "openai" && /^(?:o[134]|gpt-[56])(?:[._-]|$)/i.test(this.model);
+    const supportsDeveloperRole = this.name === "openai" && /^(?:o[134]|gpt-[56])(?:[._-]|$)/i.test(baseModel);
     const pushMessage = (msg: { role: "user" | "assistant"; content: string; images?: ModelProviderRequest["messages"][number]["images"] }) => {
       if (msg.role === "user") {
         const { harnessContext, userContent } = splitTurnContextEnvelope(msg.content);
@@ -105,14 +112,16 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     }
 
     const cacheKey = request.promptCacheKey ?? request.sessionId;
+    const isOpenAiCompatCacheTarget = this.name === "openai"
+      || (this.name === "custom_relay" && OPENAI_COMPAT_CACHE_MODEL_RE.test(baseModel));
+    const sendPromptCacheKey = Boolean(cacheKey && isOpenAiCompatCacheTarget && compat.promptCacheKey);
     const payload: Record<string, unknown> = {
       model: this.model, messages, stream: true,
-      [/^(?:o[134]|gpt-[56])(?:[._-]|$)/i.test(this.model) ? "max_completion_tokens" : "max_tokens"]: request.maxOutputTokens,
-      ...(this.name === "openai" && cacheKey ? { prompt_cache_key: cacheKey } : {}),
+      [/^(?:o[134]|gpt-[56])(?:[._-]|$)/i.test(baseModel) ? "max_completion_tokens" : "max_tokens"]: request.maxOutputTokens,
+      ...(sendPromptCacheKey ? { prompt_cache_key: cacheKey } : {}),
     };
     const effort = request.reasoningEffort;
     if (effort && !request.omitReasoningParameters) {
-      const baseModel = this.model.includes("/") ? this.model.slice(this.model.lastIndexOf("/") + 1) : this.model;
       if (openRouter) {
         payload.reasoning = { effort: effort === "off" ? "none" : effort };
       } else if (deepSeek) {
@@ -139,18 +148,44 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
 
     const send = () => this.fetchImpl(`${this.baseUrl}/chat/completions`, {
       method: "POST", body: JSON.stringify(payload), signal: request.signal,
-      headers: { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json", ...(cacheKey && openRouter ? { "x-session-id": cacheKey } : {}) },
+      headers: {
+        Authorization: `Bearer ${this.options.apiKey}`,
+        "Content-Type": "application/json",
+        ...(cacheKey && openRouter
+          ? { "x-session-id": cacheKey }
+          : (cacheKey && Object.hasOwn(payload, "prompt_cache_key") ? { session_id: cacheKey } : {})),
+      },
     });
     let res = await send();
-    if (!res.ok) {
+    for (let compatRetry = 0; !res.ok && compatRetry < 2; compatRetry += 1) {
       const error = await readProviderHttpError(this.name, res);
-      if (res.status !== 400 || !compat.includeUsage || !/stream_options/i.test(error.body)) throw error;
-      request.signal?.throwIfAborted();
-      compat.includeUsage = false; delete payload.stream_options;
-      request.onRetry?.({ attempt: 1, delayMs: 0, status: error.status, code: error.code ?? "stream_options_compat", errorName: error.name, providerRequestId: error.providerRequestId });
-      res = await send();
-      if (!res.ok) throw await readProviderHttpError(this.name, res);
+      if (res.status !== 400) throw error;
+      const rejectedCacheKey = compat.promptCacheKey
+        && Object.hasOwn(payload, "prompt_cache_key")
+        && (/prompt_cache_key/i.test(error.body)
+          || (this.name === "custom_relay"
+            && !/stream_options/i.test(error.body)
+            && /unknown[_ ]?param|unrecognized|extra[_ ]?forbidden|additional.?properties|unsupported[_ ]?param/i.test(error.body)));
+      if (rejectedCacheKey) {
+        request.signal?.throwIfAborted();
+        compat.promptCacheKey = false;
+        this.promptCacheKeySupported = false;
+        delete payload.prompt_cache_key;
+        request.onRetry?.({ attempt: compatRetry + 1, delayMs: 0, status: error.status, code: error.code ?? "prompt_cache_key_compat", errorName: error.name, providerRequestId: error.providerRequestId });
+        res = await send();
+        continue;
+      }
+      if (compat.includeUsage && /stream_options/i.test(error.body)) {
+        request.signal?.throwIfAborted();
+        compat.includeUsage = false;
+        delete payload.stream_options;
+        request.onRetry?.({ attempt: compatRetry + 1, delayMs: 0, status: error.status, code: error.code ?? "stream_options_compat", errorName: error.name, providerRequestId: error.providerRequestId });
+        res = await send();
+        continue;
+      }
+      throw error;
     }
+    if (!res.ok) throw await readProviderHttpError(this.name, res);
     if (!res.body) throw new StreamInterruptedError("Chat Completions returned an empty stream.");
     const { providerRequestId, responseHeaders } = extractProviderDiagnosticHeaders(res.headers);
 

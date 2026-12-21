@@ -150,7 +150,8 @@ test("replays native tool pairs and clears older outputs after Prompt Cache cool
   const calls = secondRequest.items!.filter((item) => item.type === "function_call");
   const outputs = secondRequest.items!.filter((item) => item.type === "function_call_output");
   expect(calls.map(({ name }) => name)).toEqual(["web_fetch", "web_fetch"]);
-  expect(calls[0]!.callId).toMatch(/^hist_[a-zA-Z0-9_-]{1,59}$/);
+  expect(calls[0]!.callId).toBe("fc_bad_id");
+  expect(calls[1]!.callId).toBe("first");
   expect(outputs[1]!.output).toBe(outputPreview);
 
   setResponse((request) => hasToolOutput(request) ? [] : [call("web_fetch", { url: nextUrl }, calls[0]!.callId)]);

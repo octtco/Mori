@@ -95,6 +95,7 @@ export function summarizeToolStart(toolName: string, args: Record<string, unknow
     case "web_fetch": return `抓取网页：${f("url").slice(0, 70)}`;
     case "memory_search": return `检索记忆：${f("query").slice(0, 60)}`;
     case "memory_write": return `写入长期记忆(${f("kind")})`;
+    case "memory_forget": return `遗忘记忆：${(f("matchText") || f("itemId") || "指定记录").slice(0, 60)}`;
     case "workspace_read":
     case "workspace_write": return `${toolName === "workspace_read" ? "读取" : "写入"}工作区：${f("path")}`;
     case "work_session": return f("action") === "spawn" ? `派发后台任务：${f("title").slice(0, 60)}` : `管理后台任务(${f("action") || "control"})：${f("workSessionId").slice(0, 24)}`;
@@ -321,7 +322,8 @@ export async function executeToolBatch(params: {
           return res;
         }
         emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
-        if (params.interactive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
+        const isInteractive = params.interactive ?? (session.kind === "bot");
+        if (isInteractive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
           const trustProfile = params.getTrustProfile?.() ?? DEFAULT_TRUST_PROFILE;
           const rawDueIso = typeof parsedArgs.dueIso === "string" ? parsedArgs.dueIso.trim() : "";
           const dueMs = rawDueIso ? Date.parse(rawDueIso) : NaN;

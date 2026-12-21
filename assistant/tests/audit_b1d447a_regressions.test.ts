@@ -677,7 +677,8 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       await sendHttpMessage(app, s, "我的键盘上有什么喜欢的图案？");
       expect(capturedPrompts.at(-1)).toContain("DOMAIN CANDIDATE OBSERVATIONS");
       await sendHttpMessage(app, s, "帮我写一个 keyboard event 监听函数");
-      expect(capturedPrompts.at(-1)).not.toContain("DOMAIN CANDIDATE OBSERVATIONS");
+      const codeTurnReq = JSON.parse(capturedPrompts.at(-1)!) as { messages: Array<{ content: string }> };
+      expect(codeTurnReq.messages.at(-1)?.content ?? "").not.toContain("DOMAIN CANDIDATE OBSERVATIONS");
 
       // 9. Deterministic code gates: hallucinated sourceMessageId rejected, mid-flight forget rejected, malformed real-model JSON retries cleanly!
       forceBadSourceId = true;
