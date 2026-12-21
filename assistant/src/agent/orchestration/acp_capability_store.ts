@@ -2,10 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
+import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { DeliveryFeedbackRecord } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { parseVaultMarkdown, serializeVaultMarkdown } from "../cognition/markdown_vault.ts";
+import { formatLocalTimestamp } from "../core/rolling_context.ts";
 import { getCurrentTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpEffortLevel, AcpExecutionMode } from "./executors/acp_executor.ts";
@@ -983,13 +985,19 @@ export class AcpCapabilityStore {
    * Renders a compact `[AVAILABLE ACP ROSTER]` block listing ready ACP agents for dynamic
    * `[TURN CONTEXT]` injection. Returns `""` when no ACP agents are ready so existing prompts stay untouched.
    */
-  public renderRosterForPrompt(options: { maxChars?: number } = {}): string {
+  public renderRosterForPrompt(options: {
+    maxChars?: number;
+    unavailableWarnings?: ReadonlyMap<string, { updatedAt: string; note?: string }>;
+  } = {}): string {
     const snapshot = this.getRosterSnapshot();
     const readyEntries = snapshot.entries.filter((e) => e.ready);
     if (readyEntries.length === 0) return "";
 
-    const maxChars = Math.max(120, Math.min(8000, Math.floor(options.maxChars ?? 1200)));
+    const maxChars = Math.max(120, Math.min(8000, Math.floor(options.maxChars ?? 1600)));
     const sorted = [...readyEntries].sort((a, b) => {
+      const aWarn = options.unavailableWarnings?.has(a.agentId) ? 1 : 0;
+      const bWarn = options.unavailableWarnings?.has(b.agentId) ? 1 : 0;
+      if (aWarn !== bWarn) return aWarn - bWarn;
       const aDefault = a.agentId === snapshot.defaultAgentId && a.nodeId === snapshot.defaultNodeId ? 1 : 0;
       const bDefault = b.agentId === snapshot.defaultAgentId && b.nodeId === snapshot.defaultNodeId ? 1 : 0;
       if (aDefault !== bDefault) return bDefault - aDefault;
@@ -1000,7 +1008,8 @@ export class AcpCapabilityStore {
       return `${a.nodeId}/${a.agentId}`.localeCompare(`${b.nodeId}/${b.agentId}`);
     });
 
-    const header = "[AVAILABLE ACP ROSTER]\n以下已就绪 ACP 编码代理可直接通过 work_session(action=\"spawn\", profile=\"coding\", executor=\"<agentId>\", nodeId=\"<nodeId>\") 委派：";
+    const generatedLocal = formatLocalTimestamp(snapshot.generatedAt);
+    const header = `[AVAILABLE ACP ROSTER]\n以下为已启用且通过基础探测的 ACP 代理快照（generated=${generatedLocal}；ready 仅表示已启用且本机二进制/基础鉴权探测通过，若用户已明确声明某代理不可用，须以用户确认为准，并可调用 acp_agent_manage 禁用；委派格式 work_session(action="spawn", profile="coding", executor="<agentId>", nodeId="<nodeId>")）：`;
     const footer = "[/AVAILABLE ACP ROSTER]";
 
     const lines: string[] = [header];
@@ -1015,13 +1024,16 @@ export class AcpCapabilityStore {
       const statsSummary = e.stats.totalRuns > 0
         ? `${e.stats.completedRuns}/${e.stats.totalRuns} ok (${successRate}%), rework=${e.stats.reworkCount}, avg=${formatDurationShort(e.stats.avgDurationMs)}`
         : "no runs yet";
+      const warn = options.unavailableWarnings?.get(e.agentId);
       const parts = [
         `node=${e.nodeId}`,
         `role=${e.roleTag || "general_coding"}`,
         `model=${e.model || "default"}`,
         `ver=${e.version ?? "unknown"}`,
+        `probed=${e.lastProbedAt ? formatLocalTimestamp(e.lastProbedAt) : "unknown"}`,
         `stats=${statsSummary}`,
         ...(e.needsResearch ? ["needsResearch=true"] : []),
+        ...(warn ? [`WARNING=user_reported_unavailable@${formatLocalTimestamp(warn.updatedAt)} (DO NOT auto-dispatch; disable via acp_agent_manage or verify with user)`] : []),
       ];
       const line = `- ${e.agentId} [${parts.join(" | ")}]`;
       const reserveMore = i < sorted.length - 1 ? 24 : 0;
@@ -1133,4 +1145,129 @@ export class AcpCapabilityStore {
     }
     return writtenPaths;
   }
+}
+
+export function collectWikiUnavailableAcpWarnings(
+  cognitiveIndex: CognitiveIndex,
+): Map<string, { updatedAt: string; note?: string }> {
+  const warnings = new Map<string, { updatedAt: string; note?: string }>();
+  try {
+    const episodes = cognitiveIndex.listVisibleActiveEpisodes({ allowRestricted: false, limit: 40 });
+    for (const ep of episodes) {
+      if ((ep.currentStatus ?? "").toLowerCase() !== "unavailable") continue;
+      const candidates = [ep.entityKey ?? "", ep.title ?? ""].join(" ").toLowerCase();
+      for (const agentId of ALL_ACP_AGENT_IDS) {
+        const hyphen = agentId.replace(/_/g, "-");
+        const re = new RegExp(`(?:^|[^a-z0-9_-])(?:${agentId}|${hyphen})(?:$|[^a-z0-9_-])`, "i");
+        if (re.test(candidates)) {
+          const prev = warnings.get(agentId);
+          if (!prev || ep.updatedAt.localeCompare(prev.updatedAt) > 0) {
+            warnings.set(agentId, { updatedAt: ep.updatedAt, note: ep.title });
+          }
+        }
+      }
+    }
+  } catch {
+    // Fail-open on wiki warning scan; roster rendering still proceeds.
+  }
+  return warnings;
+}
+
+export function createAcpAgentManageTool(deps: {
+  executorRouter: WorkExecutorRouter;
+  acpCapabilityStore: AcpCapabilityStore;
+  onProfileChanged?: () => void;
+}): ToolHandler {
+  return {
+    descriptor: {
+      name: "acp_agent_manage",
+      description:
+        "查看或更新本机 ACP 代理的启用状态（单一事实源）。当用户明确告知某个 ACP（如 claude_code、opencode、pi）当前不可用或重新可用时，立即调用 action=set_enabled 同步开关，避免静态 roster 与用户确认冲突。",
+      parameters: {
+        type: "object",
+        required: ["action"],
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "set_enabled"],
+            description: "执行动作：list 列出全部 ACP 状态；set_enabled 启用或禁用指定 ACP。",
+          },
+          agentId: {
+            type: "string",
+            enum: [...ALL_ACP_AGENT_IDS],
+            description: "目标 ACP 代理 ID（action=set_enabled 必填）。",
+          },
+          enabled: {
+            type: "boolean",
+            description: "是否启用该 ACP 代理（action=set_enabled 必填）。",
+          },
+          reason: {
+            type: "string",
+            minLength: 1,
+            maxLength: 300,
+            description: "可选：变更原因（如用户明确确认不可用）。",
+          },
+        },
+      },
+      defaultPermission: "auto_allow",
+      sideEffect: true,
+      egressTarget: "local",
+      resultDataClass: "public",
+    },
+    async execute(args) {
+      const action = typeof args.action === "string" ? args.action.trim() : "";
+      if (action === "list") {
+        const snap = deps.acpCapabilityStore.getRosterSnapshot();
+        return {
+          output: {
+            generatedAt: formatLocalTimestamp(snap.generatedAt),
+            readyCount: snap.readyCount,
+            agents: snap.entries.map((e) => ({
+              agentId: e.agentId,
+              nodeId: e.nodeId,
+              displayName: e.displayName,
+              enabled: e.enabled,
+              ready: e.ready,
+              available: e.available,
+              authenticated: e.authenticated,
+              roleTag: e.roleTag,
+              lastProbedAt: e.lastProbedAt ? formatLocalTimestamp(e.lastProbedAt) : null,
+              detail: e.detail,
+            })),
+          },
+          dataClass: "public",
+        };
+      }
+      if (action === "set_enabled") {
+        const agentId = typeof args.agentId === "string" ? args.agentId.trim() : "";
+        if (!VALID_ACP_AGENT_IDS.has(agentId as AcpAgentPresetId)) {
+          throw new Error(`Unsupported agentId: '${agentId}'.`);
+        }
+        if (typeof args.enabled !== "boolean") {
+          throw new Error("'enabled' must be a boolean.");
+        }
+        deps.executorRouter.updateProfile(agentId as AcpAgentPresetId, { enabled: args.enabled });
+        try {
+          deps.onProfileChanged?.();
+        } catch {
+          // Fingerprint refresh is fail-open.
+        }
+        const snap = deps.acpCapabilityStore.getRosterSnapshot();
+        const updated = snap.entries.find((e) => e.agentId === agentId && e.nodeId === DEFAULT_ACP_NODE_ID) ?? null;
+        return {
+          output: {
+            updated: true,
+            agentId,
+            enabled: args.enabled,
+            reason: typeof args.reason === "string" ? args.reason.trim() : null,
+            ready: updated?.ready ?? false,
+            readyAgents: snap.entries.filter((e) => e.ready).map((e) => `${e.nodeId}/${e.agentId}`),
+          },
+          dataClass: "public",
+        };
+      }
+      throw new Error(`Unsupported acp_agent_manage action: '${action}'.`);
+    },
+  };
 }

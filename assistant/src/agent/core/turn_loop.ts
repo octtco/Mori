@@ -24,8 +24,9 @@ import {
   selectContextHistoryWithDiagnostics, toolAllowedInSession, type ContextMessage,
 } from "./context_builder.ts";
 import {
-  checkpointItem, compactConversation, estimateTokens, isContextOverflowError, isTruncatedFinishReason, modelMessagesFromItems,
-  repairConversationItemEdges, resolveContextWindow, withTurnContext, type CompactionEvent,
+  checkpointItem, compactConversation, estimateTokens, formatUserMessageEnvelope, isContextOverflowError,
+  isTruncatedFinishReason, modelMessagesFromItems, repairConversationItemEdges, resolveContextWindow, withTurnContext,
+  type CompactionEvent,
 } from "./rolling_context.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
 import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock } from "./tool_executor.ts";
@@ -705,7 +706,10 @@ export class AssistantRuntime {
       }
     }
     if (currentItem?.type === "message") {
-      currentItem.content = withTurnContext(currentItem.content, dynamic.blocks.join("\n\n"));
+      currentItem.content = withTurnContext(currentItem.content, dynamic.blocks.join("\n\n"), {
+        snapshotAt: new Date(startedAt),
+        messageId: userMessage.id,
+      });
       currentItem.dataClass = resolveEffectiveDataClass([currentItem.dataClass, ...contextDataClasses]);
     }
     if (checkpoint) items.unshift(checkpointItem(checkpoint.summaryText, checkpoint.dataClass));
@@ -763,7 +767,10 @@ export class AssistantRuntime {
       if (stepText) items.push({ type: "message", role: "assistant", content: stepText, dataClass: responseDataClass, messageId: assistantMessage.id });
       const steerMessageIds = queue.map(({ message, images, allowRestrictedModelEgress: allowed }) => {
         drainedSteerMessages.push(message);
-        const item: ModelConversationItem = { type: "message", role: "user", content: message.content, dataClass: message.dataClass, messageId: message.id };
+        const steerContent = session.kind === "bot" && scope !== "public_only" && !message.metadata.systemContinuation
+          ? formatUserMessageEnvelope({ id: message.id, createdAt: message.createdAt, content: message.content })
+          : message.content;
+        const item: ModelConversationItem = { type: "message", role: "user", content: steerContent, dataClass: message.dataClass, messageId: message.id };
         items.push(item); itemMessageIds.set(item, message.id);
         if (images.length) imageAttachments.set(message.id, images);
         contextDataClasses.push(message.dataClass);

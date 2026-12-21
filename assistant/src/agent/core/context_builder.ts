@@ -12,7 +12,7 @@ import type {
 import type { ContextContributor } from "../extensions/types.ts";
 import { INLINE_CARDS_PROMPT_SECTION, projectAssistantContentForHistory } from "../cards/inline_cards_service.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
-import { estimateTokens, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+import { estimateTokens, formatLocalTimestamp, formatUserMessageEnvelope, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 import type { ContextWorkingState } from "./segmented_context.ts";
 
 // --- Image Attachment Storage & Validation ---
@@ -134,6 +134,7 @@ export const PRIVATE_SCOPE_TOOLS = new Set([
   "browser_act",
   "work_distill",
   "self_evolution_manage",
+  "acp_agent_manage",
   "compress_context",
   "working_state_update",
   "context_outline",
@@ -145,6 +146,7 @@ export const COMPANION_ONLY_TOOLS = new Set([
   "rule_write",
   "rule_revoke",
   "self_evolution_manage",
+  "acp_agent_manage",
   "compress_context",
   "working_state_update",
   "context_outline",
@@ -450,6 +452,7 @@ export function collectDynamicTurnContext(params: {
         tokenEstimate: estimateTokens(rosterBlock),
         dataClass: "public",
         included: true,
+        ...(!detectInlineSecretPattern([rosterBlock]) ? { publicPreview: rosterBlock.slice(0, 480) } : {}),
       });
     }
   }
@@ -471,6 +474,9 @@ export function collectDynamicTurnContext(params: {
             tokenEstimate: estimateTokens(extra.text),
             dataClass: extra.dataClass,
             included: true,
+            ...(extra.dataClass === "public" && !detectInlineSecretPattern([extra.text])
+              ? { publicPreview: extra.text.slice(0, 480) }
+              : {}),
           });
         } else {
           dynamicBlocks.push({
@@ -675,7 +681,7 @@ export function buildContextManifest(params: {
   };
 }
 
-function formatHistoryMessageContent(msg: ContextMessage): string {
+function formatHistoryMessageContent(msg: ContextMessage, options: { annotateUserMessages?: boolean } = {}): string {
   const meta = msg.metadata;
   const content = msg.role === "assistant" ? projectAssistantContentForHistory(msg.content) : msg.content;
   const source =
@@ -684,9 +690,20 @@ function formatHistoryMessageContent(msg: ContextMessage): string {
     : meta.sideChatDistillation != null ? "旁聊沉淀(sideChatDistillation)"
     : meta.factCard != null ? "系统事实卡片(factCard)"
     : null;
-  if (!source) return content;
+  if (!source) {
+    if (
+      options.annotateUserMessages
+      && msg.role === "user"
+      && !meta.compressedSegment
+      && !meta.systemContinuation
+      && content.trim().length > 0
+    ) {
+      return formatUserMessageEnvelope({ id: msg.id, createdAt: msg.createdAt, content });
+    }
+    return content;
+  }
 
-  const ts = msg.createdAt ? `${msg.createdAt.slice(0, 16).replace("T", " ")} UTC` : "unknown-time";
+  const ts = msg.createdAt ? formatLocalTimestamp(msg.createdAt) : "unknown-time";
   const notes: string[] = [];
   const card = meta.factCard as { title?: unknown; status?: unknown; items?: Array<{ label?: unknown; status?: unknown; detail?: unknown }> } | undefined;
   if (card && typeof card === "object") {
@@ -700,7 +717,7 @@ function formatHistoryMessageContent(msg: ContextMessage): string {
     }
   }
   const suffix = notes.length ? ` | ${notes.join(" | ")}` : "";
-  return `[系统记录 · ${ts} · 来源=${source}${suffix}]\n${content}`;
+  return `[系统记录 · ${ts} · id=${msg.id} · 来源=${source}${suffix}]\n${content}`;
 }
 
 export function buildConversationItems(params: {
@@ -751,7 +768,10 @@ export function buildConversationItems(params: {
         { type: "function_call_output", callId, output, dataClass },
       );
     }
-    if (msg.content !== "") items.push({ type: "message", role: msg.role, content: formatHistoryMessageContent(msg), dataClass: msg.dataClass, messageId: msg.id });
+    if (msg.content !== "") {
+      const annotateUserMessages = session.kind === "bot" && scope !== "public_only";
+      items.push({ type: "message", role: msg.role, content: formatHistoryMessageContent(msg, { annotateUserMessages }), dataClass: msg.dataClass, messageId: msg.id });
+    }
     for (let i = start; i < items.length; i += 1) itemMessageIds.set(items[i]!, msg.id);
   }
   return items;

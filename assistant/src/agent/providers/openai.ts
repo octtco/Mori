@@ -1,5 +1,5 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
-import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
+import { createToolCallIdMap, parseToolArguments, splitTurnContextEnvelope } from "../core/rolling_context.ts";
 import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamIdleTimeoutError, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 
 export interface OpenAIResponsesOptions extends ProviderRetryOptions {
@@ -88,16 +88,28 @@ export class OpenAIResponsesProvider implements ModelProvider {
 
   private async *streamAttempt(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
     const callId = createToolCallIdMap();
+    const serializeMessageItem = (msg: { role: "user" | "assistant"; content: string; images?: ModelProviderRequest["messages"][number]["images"] }): Array<Record<string, unknown>> => {
+      if (msg.role === "user") {
+        const { harnessContext, userContent } = splitTurnContextEnvelope(msg.content);
+        if (harnessContext) {
+          return [
+            { role: "developer", content: harnessContext },
+            { role: "user", content: messageContent({ ...msg, content: userContent }) },
+          ];
+        }
+      }
+      return [{ role: msg.role, content: messageContent(msg) }];
+    };
     const inputItems = request.items?.length
       ? request.items.flatMap((item): Array<Record<string, unknown>> => {
-          if (item.type === "message") return [{ role: item.role, content: messageContent(item) }];
+          if (item.type === "message") return serializeMessageItem(item);
           if (item.type === "function_call") {
             const reasoning = request.reasoningEffort === "off" || request.omitReasoningParameters ? [] : (item.providerContext?.openAIReasoning ?? []);
             return [...reasoning, { type: "function_call", call_id: callId(item.callId), name: item.name, arguments: parseToolArguments(item.argumentsJson) ? item.argumentsJson : "{}" }];
           }
           return [{ type: "function_call_output", call_id: callId(item.callId), output: item.output }];
         })
-      : request.messages.map((m) => ({ role: m.role, content: messageContent(m) }));
+      : request.messages.flatMap((m) => serializeMessageItem(m));
 
     const cacheKey = request.promptCacheKey ?? request.sessionId;
     const payload: Record<string, unknown> = {

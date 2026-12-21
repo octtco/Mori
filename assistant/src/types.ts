@@ -791,6 +791,7 @@ export interface ContextManifestDynamicBlock {
   dataClass: StoredDataClass;
   included: boolean;
   reason?: string;
+  publicPreview?: string;
 }
 
 export interface TraceBlobSourceRef {

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { AcpCapabilityStore } from "./agent/orchestration/acp_capability_store.ts";
+import {
+  AcpCapabilityStore, collectWikiUnavailableAcpWarnings, createAcpAgentManageTool,
+} from "./agent/orchestration/acp_capability_store.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
 import { DeviceNodeHub, type DeviceNodeHubOptions } from "./agent/orchestration/device_node_hub.ts";
 import { DreamingService, type DreamGitDiffSummary, type DreamRunResult } from "./agent/orchestration/dreaming_service.ts";
@@ -245,16 +247,22 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           };
         }
       }
-      const acpAgents: Record<string, { codingExecutor?: string; agentId: string; mode?: string; sandbox?: boolean; worktreeIsolation?: boolean; version?: string | null; protocol?: string | null }> = {};
+      const acpAgents: Record<string, { codingExecutor?: string; agentId: string; enabled?: boolean; nodeId?: string; roleTag?: string; mode?: string; sandbox?: boolean; worktreeIsolation?: boolean; version?: string | null; protocol?: string | null }> = {};
       if (executorRouterRef) {
         const execCfg = executorRouterRef.getSettings();
-        acpAgents[execCfg.acpAgentId] = {
-          codingExecutor: execCfg.codingExecutor,
-          agentId: execCfg.acpAgentId,
-          mode: execCfg.acpMode,
-          sandbox: execCfg.acpSandbox,
-          worktreeIsolation: execCfg.acpWorktreeIsolation,
-        };
+        for (const [agentId, profile] of Object.entries(execCfg.acpProfiles)) {
+          if (!profile.enabled && agentId !== execCfg.acpAgentId) continue;
+          acpAgents[agentId] = {
+            codingExecutor: execCfg.codingExecutor,
+            agentId,
+            enabled: profile.enabled,
+            nodeId: profile.nodeId,
+            roleTag: profile.roleTag,
+            mode: profile.mode,
+            sandbox: profile.sandbox,
+            worktreeIsolation: profile.worktreeIsolation,
+          };
+        }
       }
       return {
         schemaVersion: migrations,
@@ -588,7 +596,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   let acpCapabilityStoreRef: AcpCapabilityStore | null = null;
   let dreamingServiceRef: DreamingService | null = null;
-  const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt() ?? "");
+  const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt({
+    unavailableWarnings: collectWikiUnavailableAcpWarnings(cognitiveIndex),
+  }) ?? "");
   const deviceNodesContributor = createDeviceNodesContextContributor(deviceNodeHub);
   const workingStateContributor = createWorkingStateContextContributor(segmentedContext);
   const dreamNoticeContributor = createDreamNoticeContextContributor(
@@ -609,13 +619,13 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
     contextContributors: [
+      workingStateContributor,
+      deviceNodesContributor,
+      acpRosterContributor,
       constraintContributor,
       wikiRecallContributor,
-      retiredHistoryContributor,
       memoryContributor,
-      acpRosterContributor,
-      deviceNodesContributor,
-      workingStateContributor,
+      retiredHistoryContributor,
       ...(overrides.contextContributors ?? []),
       dreamNoticeContributor,
     ],
@@ -843,6 +853,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     reviewerRunner: overrides.autoEvolutionReviewerRunner ?? defaultAutoEvolutionReviewerRunner,
   });
   toolGateway.registerTool(createWorkDistillationTool(workDistillation));
+  toolGateway.registerTool(createAcpAgentManageTool({
+    executorRouter,
+    acpCapabilityStore,
+    onProfileChanged: () => traceStore.refreshFingerprint(),
+  }));
   toolGateway.registerTool(createSelfEvolutionTool(selfEvolution, {
     startDirectProposal: (input) => autoEvolutionRunner.startDirectProposal(input),
   }));

@@ -1,5 +1,5 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
-import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
+import { createToolCallIdMap, parseToolArguments, splitTurnContextEnvelope } from "../core/rolling_context.ts";
 import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 import { parseSseStream } from "./openai.ts";
 
@@ -57,6 +57,25 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     const messages: Array<Record<string, unknown>> = [{ role: "system", content: request.instructions }];
     const openRouter = this.name === "openrouter" || this.baseUrl.includes("openrouter.ai");
     const deepSeek = !openRouter && (this.name === "deepseek" || /deepseek-(?:reasoner|v3\.2|v4)/i.test(this.model));
+    const supportsDeveloperRole = this.name === "openai" && /^(?:o[134]|gpt-[56])(?:[._-]|$)/i.test(this.model);
+    const pushMessage = (msg: { role: "user" | "assistant"; content: string; images?: ModelProviderRequest["messages"][number]["images"] }) => {
+      if (msg.role === "user") {
+        const { harnessContext, userContent } = splitTurnContextEnvelope(msg.content);
+        if (harnessContext) {
+          if (supportsDeveloperRole) {
+            messages.push({ role: "developer", content: harnessContext });
+            messages.push({ role: "user", content: messageContent({ ...msg, content: userContent }) });
+          } else {
+            messages.push({
+              role: "user",
+              content: messageContent({ ...msg, content: `<system-reminder>\n${harnessContext}\n</system-reminder>\n\n${userContent}` }),
+            });
+          }
+          return;
+        }
+      }
+      messages.push({ role: msg.role, content: messageContent(msg) });
+    };
     if (request.items?.length) {
       const callId = createToolCallIdMap();
       let batch: Array<Record<string, unknown>> | undefined;
@@ -71,10 +90,13 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
         } else {
           if (item.type === "message" && !item.content && !item.images?.length) continue;
           batch = undefined;
-          messages.push(item.type === "message" ? { role: item.role, content: messageContent(item) } : { role: "tool", tool_call_id: callId(item.callId), content: item.output });
+          if (item.type === "message") pushMessage(item);
+          else messages.push({ role: "tool", tool_call_id: callId(item.callId), content: item.output });
         }
       }
-    } else messages.push(...request.messages.map((m) => ({ role: m.role, content: messageContent(m) })));
+    } else {
+      for (const m of request.messages) pushMessage(m);
+    }
 
     const cacheKey = request.promptCacheKey ?? request.sessionId;
     const payload: Record<string, unknown> = {

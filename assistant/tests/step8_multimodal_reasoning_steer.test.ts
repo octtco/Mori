@@ -310,7 +310,8 @@ describe("Stage 2 reasoning", () => {
     expect(result.assistantMessage.content).toBe("Finished");
     expect(http.payloads[1]?.messages[1].content[0]).toEqual({ type: "thinking", thinking: "Checking", signature });
     expect(http.payloads[1]?.messages[2].content).toMatchObject([
-      { type: "tool_result", tool_use_id: "read_1" }, { type: "text", text: "Adjust" },
+      { type: "tool_result", tool_use_id: "read_1" },
+      { type: "text", text: expect.stringMatching(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \| id=msg_[^\]]+\]\nAdjust$/) },
     ]);
     expect(JSON.stringify(db.listMessages(session.id))).not.toContain(signature);
   });
@@ -393,8 +394,8 @@ describe("Stage 2 steering and reconnect", () => {
     expect(requests).toHaveLength(2);
     expect(requests[1]?.items?.slice(-3)).toMatchObject([
       { type: "function_call_output", callId: "read", output: expect.stringContaining("tool result") },
-      { type: "message", role: "user", content: "Change direction", images: [wireImage] },
-      { type: "message", role: "user", content: "Keep answers short" },
+      { type: "message", role: "user", content: expect.stringMatching(/Change direction$/), images: [wireImage] },
+      { type: "message", role: "user", content: expect.stringMatching(/Keep answers short$/) },
     ]);
     const queuedIds = events.flatMap((event) => event.type === "turn.steered" ? [event.message.id] : []);
     expect(events).toContainEqual(expect.objectContaining({ type: "turn.steer_applied", steerMessageIds: queuedIds }));
@@ -424,7 +425,7 @@ describe("Stage 2 steering and reconnect", () => {
     await idle.completion;
     await runtime.waitForSessionIdle(session.id);
     expect(requests).toHaveLength(2);
-    expect(requests[1]?.messages.at(-1)?.content).toBe("Follow-up");
+    expect(requests[1]?.messages.at(-1)?.content).toMatch(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \| id=msg_[^\]]+\]\nFollow-up$/);
     expect(db.listMessages(session.id).filter(({ role }) => role === "user").map(({ content }) => content)).toEqual(["Start", "Follow-up"]);
     expect(runtime.getActiveTurnSnapshot(session.id)).toBeNull();
     expect((await (await request(routes + "/steer", { content: "Idle HTTP" })).json()).mode).toBe("started");
@@ -475,7 +476,8 @@ describe("Stage 2 steering and reconnect", () => {
       if (allowRestrictedModelEgress) {
         expect(result.error).toBeUndefined();
         expect(requests[1]?.messages.slice(-2)).toEqual([
-          { role: "assistant", content: "First response" }, { role: "user", content: "绝对私密" },
+          { role: "assistant", content: "First response" },
+          { role: "user", content: expect.stringMatching(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \| id=msg_[^\]]+\]\n绝对私密$/) },
         ]);
       } else {
         expect(result.assistantMessage.metadata.errorCode).toBe("EGRESS_BLOCKED");

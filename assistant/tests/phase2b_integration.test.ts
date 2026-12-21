@@ -513,7 +513,7 @@ describe("Phase 2B — End-to-End Turn Projection, Prompt Cache Invariance & Bud
       identityStore: identity,
       toolGateway,
       segmentedContext,
-      contextWindowTokens: 3_600,
+      contextWindowTokens: 3_900,
       compactionReserveTokens: 0,
     });
     const session = db.getOrCreatePrimaryBotSession();

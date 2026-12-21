@@ -9,6 +9,21 @@ import {
   type VaultWriteResult, normalizeScope, normalizeVisibility,
 } from "./markdown_vault.ts";
 
+function formatLocalTimestamp(isoOrDate: string | Date | null | undefined): string {
+  const date = isoOrDate instanceof Date
+    ? isoOrDate
+    : typeof isoOrDate === "string" && isoOrDate.trim()
+      ? new Date(isoOrDate)
+      : null;
+  if (!date || !Number.isFinite(date.getTime())) return "unknown-time";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absMin = Math.abs(offsetMin);
+  const tz = `${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} ${tz}`;
+}
+
 export function extractLexicalTerms(text: string): string[] {
   const lower = text.toLowerCase();
   const terms = new Set<string>();
@@ -24,7 +39,10 @@ export function extractLexicalTerms(text: string): string[] {
 
 const GENERIC_CANDIDATE_TERMS = new Set<string>([
   "喜欢", "比较", "用户", "偏好", "候选", "观察", "什么", "这个", "那个", "可以", "不要", "没有", "一个", "一下", "方面", "元素", "设计", "内容",
+  "之前", "现在", "就是", "还是", "不是", "应该", "问题", "怎么", "为什么", "我们", "你们", "自己", "刚才",
 ]);
+
+const RETROSPECTIVE_OR_DRAFT_CUE_RE = /(?:之前|早先|刚才|上面|前面|上次|旧版|原文|草稿|短稿|改一下|第一句|其他不变|保留原文|earlier|previous|draft|original|before)/i;
 
 type RowObj = Record<string, unknown>;
 const str = (v: unknown, fb = "") => (v == null ? fb : String(v));
@@ -883,26 +901,30 @@ export class CognitiveIndex {
     if (episodes.length > 0) {
       const blocks = episodes.map((e) => {
         const statusTag = e.currentStatus ? ` | currentStatus=${e.currentStatus}` : "";
+        const updatedTag = e.updatedAt ? ` | updatedAt=${formatLocalTimestamp(e.updatedAt)}` : "";
         const refsTag = e.sourceRefs.length ? ` | sources=${e.sourceRefs.join(",")}` : "";
-        return `### ${e.title || e.itemId} (${e.itemId}@v${e.version}${statusTag}${refsTag})\n${e.body}`;
+        return `### ${e.title || e.itemId} (${e.itemId}@v${e.version}${statusTag}${updatedTag}${refsTag})\n${e.body}`;
       });
-      sections.push(`[RECALLED WIKI & EPISODES]\n${blocks.join("\n\n")}\n[/RECALLED WIKI & EPISODES]`);
+      sections.push(`[RECALLED WIKI & EPISODES — 按 updatedAt/sources 对齐时间线，绝不把较晚记录的状态倒灌到更早回合]\n${blocks.join("\n\n")}\n[/RECALLED WIKI & EPISODES]`);
     }
     if (directoryRows.length > 0) {
       const dirLines = directoryRows.map((e) => {
         const dom = e.scope.domain ? `[${e.scope.domain}] ` : "";
-        const status = e.currentStatus ? ` (${e.currentStatus})` : "";
+        const status = e.currentStatus ? `status=${e.currentStatus}` : "";
+        const updated = e.updatedAt ? `updated=${formatLocalTimestamp(e.updatedAt)}` : "";
+        const src = e.sourceRefs.length ? `src=${e.sourceRefs.slice(0, 2).join(",")}` : "";
+        const metaTag = [status, updated, src].filter(Boolean).join(" | ");
         const summary = this.extractCurrentSummaryLine(e.body);
-        return `- ${dom}${e.title || e.itemId}${status}${summary ? `: ${summary}` : ""}`;
+        return `- ${dom}${e.title || e.itemId}${metaTag ? ` (${metaTag})` : ""}${summary ? `: ${summary}` : ""}`;
       });
-      sections.push(`[ACTIVE WIKI DIRECTORY — 当前可见的已确认实体与画像摘要；如需完整记录可调用 memory_search]\n${dirLines.join("\n")}\n[/ACTIVE WIKI DIRECTORY]`);
+      sections.push(`[ACTIVE WIKI DIRECTORY — 当前可见的已确认实体最新状态摘要（括号内为记录时间与来源，非历史快照；如需完整记录可调用 memory_search）]\n${dirLines.join("\n")}\n[/ACTIVE WIKI DIRECTORY]`);
     }
     if (notes.length > 0) {
-      sections.push(`[USER NOTES]\n${notes.map((n) => `- ${n.title || n.itemId}: ${n.body}`).join("\n")}\n[/USER NOTES]`);
+      sections.push(`[USER NOTES]\n${notes.map((n) => `- [${formatLocalTimestamp(n.updatedAt)}] ${n.title || n.itemId}: ${n.body}`).join("\n")}\n[/USER NOTES]`);
     }
     if (candidates.length > 0) {
       sections.push(
-        `[DOMAIN CANDIDATE OBSERVATIONS — 弱参考，绝不外推到无关领域]\n${candidates.map((c) => `- (${c.scope.domain ?? "domain"}) ${c.body}`).join("\n")}\n[/DOMAIN CANDIDATE OBSERVATIONS]`,
+        `[DOMAIN CANDIDATE OBSERVATIONS — 弱参考，绝不外推到无关领域]\n${candidates.map((c) => `- (${c.scope.domain ?? "domain"} | updated=${formatLocalTimestamp(c.updatedAt)}) ${c.body}`).join("\n")}\n[/DOMAIN CANDIDATE OBSERVATIONS]`,
       );
     }
 
@@ -1177,9 +1199,12 @@ export class CognitiveIndex {
 
     const matched: MessageRecord[] = [];
     const seenIds = new Set<string>();
-    const terms = extractLexicalTerms(params.query);
-    if (terms.length > 0) {
-      const termPlaceholders = terms.map(() => "?").join(", ");
+    const rawTerms = extractLexicalTerms(params.query);
+    const substantiveTerms = rawTerms.filter((t) => !GENERIC_CANDIDATE_TERMS.has(t));
+    const queryTerms = substantiveTerms.length > 0 ? substantiveTerms : rawTerms;
+    const minMatchCount = queryTerms.length >= 2 ? 2 : 1;
+    if (queryTerms.length > 0) {
+      const termPlaceholders = queryTerms.map(() => "?").join(", ");
       const hitRows = this.db.raw.query<{ source_id: string; match_count: number }, (string | number)[]>(
         `SELECT lt.source_id, COUNT(DISTINCT lt.term) AS match_count
          FROM lexical_terms lt
@@ -1192,9 +1217,10 @@ export class CognitiveIndex {
            AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
            AND (m.data_class != 'restricted' OR ? = 1)
          GROUP BY lt.source_id
+         HAVING COUNT(DISTINCT lt.term) >= ?
          ORDER BY match_count DESC, m.created_at DESC, m.rowid DESC
          LIMIT 12`
-      ).all(params.sessionId, ...terms, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0);
+      ).all(params.sessionId, ...queryTerms, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0, minMatchCount);
 
       for (const row of hitRows) {
         const msg = this.db.getMessage(row.source_id);
@@ -1206,29 +1232,32 @@ export class CognitiveIndex {
       }
     }
 
-    // Recent substantive retired assistant outputs (drafts / multi-line artifacts) right before the anchor.
-    const recentRows = this.db.raw.query<{ id: string }, (string | number)[]>(
-      `SELECT id FROM messages
-       WHERE session_id = ?
-         AND role = 'assistant'
-         AND status = 'committed'
-         AND (created_at < ? OR (created_at = ? AND rowid <= ?))
-         AND (metadata_json IS NULL OR metadata_json NOT LIKE '%"superseded":true%')
-         AND (data_class != 'restricted' OR ? = 1)
-       ORDER BY created_at DESC, rowid DESC
-       LIMIT 40`
-    ).all(params.sessionId, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0);
-
+    // Only pull older retired drafts when the current query matched earlier history OR explicitly cues an earlier draft/reference.
+    const includeRecentDrafts = matched.length > 0 || RETROSPECTIVE_OR_DRAFT_CUE_RE.test(params.query);
     const recentDrafts: MessageRecord[] = [];
-    for (const row of recentRows) {
-      if (seenIds.has(row.id)) continue;
-      const msg = this.db.getMessage(row.id);
-      if (!isEligibleRetired(msg)) continue;
-      const trimmed = msg.content.trim();
-      if (trimmed.length < 18) continue;
-      recentDrafts.push(msg);
-      seenIds.add(msg.id);
-      if (recentDrafts.length >= 4) break;
+    if (includeRecentDrafts) {
+      const recentRows = this.db.raw.query<{ id: string }, (string | number)[]>(
+        `SELECT id FROM messages
+         WHERE session_id = ?
+           AND role = 'assistant'
+           AND status = 'committed'
+           AND (created_at < ? OR (created_at = ? AND rowid <= ?))
+           AND (metadata_json IS NULL OR metadata_json NOT LIKE '%"superseded":true%')
+           AND (data_class != 'restricted' OR ? = 1)
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 40`
+      ).all(params.sessionId, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0);
+
+      for (const row of recentRows) {
+        if (seenIds.has(row.id)) continue;
+        const msg = this.db.getMessage(row.id);
+        if (!isEligibleRetired(msg)) continue;
+        const trimmed = msg.content.trim();
+        if (trimmed.length < 18) continue;
+        recentDrafts.push(msg);
+        seenIds.add(msg.id);
+        if (recentDrafts.length >= 4) break;
+      }
     }
 
     if (matched.length === 0 && recentDrafts.length === 0) {
@@ -1237,27 +1266,27 @@ export class CognitiveIndex {
 
     const lines: string[] = [];
     if (matched.length > 0) {
-      lines.push("与当前问题相关的较早消息：");
+      lines.push("与当前问题相关的较早历史消息（均早于上方对话窗口）：");
       for (const m of matched) {
         const trimmed = m.content.trim();
         const body = trimmed.length <= 600
           ? trimmed
           : `${trimmed.slice(0, 600)}… [共 ${trimmed.length} 字，请调用 conversation_history(action="read", messageId="${m.id}") 获取完整原文]`;
-        lines.push(`- [${m.id}] (${m.role}, ${m.createdAt.slice(0, 16)}): ${body}`);
+        lines.push(`- [${formatLocalTimestamp(m.createdAt)} | id=${m.id} | ${m.role}]: ${body}`);
       }
     }
     if (recentDrafts.length > 0) {
-      lines.push("近期滑出窗口的助手产出/草稿索引（如需逐字修改请调用 conversation_history(action=\"read\", messageId=...)）：");
+      lines.push("近期滑出窗口的助手产出/草稿索引（均早于上方对话窗口；如需逐字修改请调用 conversation_history(action=\"read\", messageId=...)）：");
       for (const d of recentDrafts) {
         const firstLine = d.content.trim().split(/\r?\n/)[0]?.slice(0, 100) ?? "";
-        lines.push(`- [${d.id}] (${d.createdAt.slice(0, 16)}, ${d.content.length}字): ${firstLine}`);
+        lines.push(`- [${formatLocalTimestamp(d.createdAt)} | id=${d.id} | ${d.content.length}字]: ${firstLine}`);
       }
     }
 
     return {
       matched,
       recentDrafts,
-      formattedText: `[EARLIER SESSION HISTORY & DRAFTS — 当前会话早先内容；若用户要求修改原文或“其他不变”，务必基于原文或调用 conversation_history 读取完整内容]\n${lines.join("\n")}\n[/EARLIER SESSION HISTORY & DRAFTS]`,
+      formattedText: `[EARLIER SESSION HISTORY & DRAFTS — 以下内容均发生于当前对话窗口之前（早于上方所有历史消息），请按时间戳区分先后；若用户要求修改原文或“其他不变”，务必基于原文或调用 conversation_history 读取完整内容]\n${lines.join("\n")}\n[/EARLIER SESSION HISTORY & DRAFTS]`,
     };
   }
 

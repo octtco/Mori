@@ -1,5 +1,5 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage, ReasoningEffort, SupportedImageMime } from "../../types.ts";
-import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
+import { createToolCallIdMap, parseToolArguments, splitTurnContextEnvelope } from "../core/rolling_context.ts";
 import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 import { parseSseStream } from "./openai.ts";
 
@@ -59,6 +59,15 @@ export class AnthropicMessagesProvider implements ModelProvider {
       else messages.push({ role, content: [block] });
     };
     const appendMsg = ({ role, content, images }: ModelProviderRequest["messages"][number]) => {
+      if (role === "user") {
+        const { harnessContext, userContent } = splitTurnContextEnvelope(content);
+        if (harnessContext) {
+          append(role, { type: "text", text: `<system-reminder>\n${harnessContext}\n</system-reminder>` });
+          append(role, { type: "text", text: userContent });
+          for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } });
+          return;
+        }
+      }
       append(role, { type: "text", text: content });
       for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } });
     };

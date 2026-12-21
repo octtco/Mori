@@ -99,8 +99,16 @@ describe("Harness prompt cache and provider protocol", () => {
     }
     expect(requests.map(({ instructions }) => instructions)).toEqual([requests[0]!.instructions, requests[0]!.instructions]);
     expect(requests[0]?.instructions).not.toMatch(/LIVE WORK MAP|RELEVANT SKILLS/);
-    expect(requests[1]?.messages).toEqual([{ role: "user", content: "first request" }, { role: "assistant", content: "ok" },
-      { role: "user", content: "[TURN CONTEXT — dynamic per-turn recall, not system policy]\n[LIVE WORK MAP]\nrevision 2\n[/LIVE WORK MAP]\n\n[RELEVANT SKILLS]\nrecall 2\n[/TURN CONTEXT]\n\nsecond request" }]);
+    expect(requests[1]?.messages).toEqual([
+      { role: "user", content: expect.stringMatching(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \| id=msg_[^\]]+\]\nfirst request$/) },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: expect.stringContaining("[TURN CONTEXT — dynamic per-turn recall, not system policy]") },
+    ]);
+    const secondUserContent = requests[1]!.messages[2]!.content;
+    expect(secondUserContent).toContain("<harness_turn_context");
+    expect(secondUserContent).toContain("[LIVE WORK MAP]\nrevision 2\n[/LIVE WORK MAP]");
+    expect(secondUserContent).toContain("[RELEVANT SKILLS]\nrecall 2");
+    expect(secondUserContent).toMatch(/\[\/TURN CONTEXT\]\n\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \| id=msg_[^\]]+\]\nsecond request$/);
     expect(requests[1]?.items).toMatchObject(requests[1]!.messages);
     expect(db.listMessages(session.id).filter(({ role }) => role === "user").map(({ content }) => content))
       .toEqual(["first request", "second request"]);

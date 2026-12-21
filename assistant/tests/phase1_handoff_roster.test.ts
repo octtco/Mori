@@ -617,10 +617,11 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
 
       const staticBaseline = buildStaticInstructions({ identityStore: identity, dataDir, sessionKind: "bot", scope: "full_trust" }).instructions;
 
-      // Turn 1: empty roster -> no [TURN CONTEXT] wrapper at all
+      // Turn 1: empty roster -> no [TURN CONTEXT] wrapper at all (only immutable user timestamp/id header)
       await runtime.sendMessage({ sessionId: botSession.id, content: "Hello" }).completion;
       expect(requests[0]!.instructions).toBe(staticBaseline);
-      expect(requests[0]!.messages.at(-1)!.content).toBe("Hello");
+      expect(requests[0]!.messages.at(-1)!.content).not.toContain("[TURN CONTEXT");
+      expect(requests[0]!.messages.at(-1)!.content).toMatch(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \| id=msg_[^\]]+\]\nHello$/);
 
       // Turn 2: non-empty roster -> injected strictly inside [TURN CONTEXT], static instructions unchanged!
       currentRoster = rosterText;

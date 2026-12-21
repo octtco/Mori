@@ -184,6 +184,8 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
           if (!deps.traceQueries) {
             out.trace = { available: false, reason: "Trace query service not initialized." };
           } else if (traceId) {
+            const historicalContextSummary = deps.traceQueries.getHistoricalContextSummary(traceId);
+            if (historicalContextSummary) out.historicalContextSummary = historicalContextSummary;
             out.traceTimeline = deps.traceQueries.getTimeline(traceId, { depth: 1, maxSpans: Math.min(limit * 4, 100), includePayloads: includePayload });
           } else {
             out.matchedTraces = deps.traceQueries.findTraces({

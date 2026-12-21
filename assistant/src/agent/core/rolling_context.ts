@@ -14,7 +14,45 @@ export const COMPACTION_PREFIX = "<summary>\n";
 export const COMPACTION_SUFFIX = "\n</summary>";
 const TURN_CONTEXT_START = "[TURN CONTEXT — dynamic per-turn recall, not system policy]";
 const TURN_CONTEXT_END = "[/TURN CONTEXT]";
+const USER_HEADER_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})? [+-]\d{2}:\d{2} \| id=[^\]]+\]\n/;
 const OPAQUE_FIELDS = new Set(["signature", "encrypted_content", "thought_signature", "providerContext"]);
+
+export function formatLocalTimestamp(
+  isoOrDate: string | Date | null | undefined,
+  options: { includeSeconds?: boolean } = {},
+): string {
+  const date = isoOrDate instanceof Date
+    ? isoOrDate
+    : typeof isoOrDate === "string" && isoOrDate.trim()
+      ? new Date(isoOrDate)
+      : null;
+  if (!date || !Number.isFinite(date.getTime())) return "unknown-time";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const year = date.getFullYear();
+  const month = pad(date.getMonth() + 1);
+  const day = pad(date.getDate());
+  const hour = pad(date.getHours());
+  const min = pad(date.getMinutes());
+  const sec = pad(date.getSeconds());
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absMin = Math.abs(offsetMin);
+  const tz = `${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
+  return options.includeSeconds
+    ? `${year}-${month}-${day} ${hour}:${min}:${sec} ${tz}`
+    : `${year}-${month}-${day} ${hour}:${min} ${tz}`;
+}
+
+export function formatUserMessageEnvelope(params: { id: string; createdAt?: string | null; content: string }): string {
+  const content = params.content;
+  if (!content || USER_HEADER_RE.test(content) || content.startsWith(`${TURN_CONTEXT_START}\n`)) return content;
+  const ts = formatLocalTimestamp(params.createdAt);
+  return `[${ts} | id=${params.id}]\n${content}`;
+}
+
+export function stripUserMessageHeader(content: string): string {
+  return content.replace(USER_HEADER_RE, "");
+}
 
 export const COMPACTION_SYSTEM_PROMPT = [
   "Summarize the supplied conversation for an assistant that will continue it.",
@@ -61,16 +99,40 @@ export function currentTurnToolOutputs(items: ModelProviderRequest["items"], cur
   return lastUser < 0 ? [] : items.slice(lastUser + 1).filter((item) => item.type === "function_call_output");
 }
 
-export function withTurnContext(content: string, context: string): string {
+export function withTurnContext(
+  content: string,
+  context: string,
+  meta?: { snapshotAt?: string | Date; messageId?: string },
+): string {
   if (!context) return content;
-  return [TURN_CONTEXT_START, context.replaceAll(TURN_CONTEXT_END, "[/TURN CONTEXT ESCAPED]"), TURN_CONTEXT_END, "", content].join("\n");
+  const snapshotTime = formatLocalTimestamp(meta?.snapshotAt ?? new Date(), { includeSeconds: true });
+  const safeContext = context
+    .replaceAll(TURN_CONTEXT_END, "[/TURN CONTEXT ESCAPED]")
+    .replaceAll("</harness_turn_context>", "</harness_turn_context_escaped>");
+  const msgAttr = meta?.messageId ? ` current_message_id="${meta.messageId}"` : "";
+  const inner = [
+    `<harness_turn_context snapshot_time="${snapshotTime}"${msgAttr} source="system_runtime">`,
+    `[System-injected runtime snapshot at ${snapshotTime}; NOT written or pasted by user; never back-project newer facts into earlier turns]`,
+    safeContext,
+    "</harness_turn_context>",
+  ].join("\n");
+  return [TURN_CONTEXT_START, inner, TURN_CONTEXT_END, "", content].join("\n");
+}
+
+export function splitTurnContextEnvelope(content: string): { harnessContext: string | null; userContent: string } {
+  if (!content.startsWith(TURN_CONTEXT_START + "\n")) {
+    return { harnessContext: null, userContent: content };
+  }
+  const end = "\n" + TURN_CONTEXT_END + "\n\n";
+  const index = content.indexOf(end, TURN_CONTEXT_START.length);
+  if (index < 0) return { harnessContext: null, userContent: content };
+  const harnessContext = content.slice(TURN_CONTEXT_START.length + 1, index);
+  const userContent = content.slice(index + end.length);
+  return { harnessContext, userContent };
 }
 
 export function stripTurnContext(content: string): string {
-  if (!content.startsWith(TURN_CONTEXT_START + "\n")) return content;
-  const end = "\n" + TURN_CONTEXT_END + "\n\n";
-  const index = content.indexOf(end, TURN_CONTEXT_START.length);
-  return index < 0 ? content : content.slice(index + end.length);
+  return stripUserMessageHeader(splitTurnContextEnvelope(content).userContent);
 }
 
 export function modelMessagesFromItems(items: readonly ModelConversationItem[]): ModelInputMessage[] {

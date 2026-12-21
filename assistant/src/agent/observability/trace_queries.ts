@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { AuditEventRecord } from "../../types.ts";
+import { formatLocalTimestamp } from "../core/rolling_context.ts";
 import type { TraceStore } from "./trace_store.ts";
 
 export interface TraceRunRow {
@@ -363,6 +364,73 @@ export class TraceQueryService {
       linkedTraces,
       auditEvents,
       truncatedSpans,
+    };
+  }
+
+  public getHistoricalContextSummary(traceId: string): {
+    traceId: string;
+    capturedAt: string;
+    capturedAtLocal: string;
+    stepIndex: number;
+    includedDynamicBlocks: Array<{ name: string; tokenEstimate: number; publicPreview?: string }>;
+    includedMemoryIds: string[];
+    includedRuleIds: string[];
+    historyMessageCount: number;
+    historyTailMessageIds: string[];
+    temporalBoundaryNote: string;
+  } | null {
+    const db = this.getDb();
+    if (!db) return null;
+    const row = db.query<{ blob_hash: string; created_at: string; tombstoned_at: string | null }, [string]>(
+      `SELECT b.blob_hash, b.created_at, b.tombstoned_at
+       FROM trace_blob_refs r
+       JOIN trace_blobs b ON b.blob_hash = r.blob_hash
+       JOIN trace_spans s ON s.span_id = r.span_id
+       WHERE s.trace_id = ? AND b.kind = 'context_manifest'
+       ORDER BY s.event_seq ASC
+       LIMIT 1`,
+    ).get(traceId);
+    if (!row || row.tombstoned_at != null) return null;
+    const raw = this.store.readBlobPayload(row.blob_hash) as { data?: Record<string, unknown> } | Record<string, unknown> | null;
+    const manifest = (raw && typeof raw === "object" && "data" in raw && raw.data && typeof raw.data === "object"
+      ? raw.data
+      : raw) as Record<string, unknown> | null;
+    if (!manifest) return null;
+    const dynamicBlocks = Array.isArray(manifest.dynamicBlocks)
+      ? (manifest.dynamicBlocks as Array<{ name?: unknown; included?: unknown; tokenEstimate?: unknown; publicPreview?: unknown }>)
+          .filter((b) => b?.included === true && typeof b.name === "string")
+          .map((b) => ({
+            name: String(b.name),
+            tokenEstimate: Number(b.tokenEstimate ?? 0),
+            ...(typeof b.publicPreview === "string" && b.publicPreview.trim() ? { publicPreview: b.publicPreview } : {}),
+          }))
+      : [];
+    const includedMemoryIds = Array.isArray(manifest.memoryCandidates)
+      ? (manifest.memoryCandidates as Array<{ id?: unknown; decision?: unknown }>)
+          .filter((c) => c?.decision === "included" && typeof c.id === "string")
+          .map((c) => String(c.id))
+      : [];
+    const includedRuleIds = Array.isArray(manifest.rules)
+      ? (manifest.rules as Array<{ id?: unknown; decision?: unknown }>)
+          .filter((r) => (r?.decision === "applied" || r?.decision === "candidate") && typeof r.id === "string")
+          .map((r) => String(r.id))
+      : [];
+    const historyObj = manifest.history && typeof manifest.history === "object"
+      ? (manifest.history as { messageIds?: unknown })
+      : null;
+    const historyIds = Array.isArray(historyObj?.messageIds) ? historyObj.messageIds.map(String) : [];
+    const capturedAtLocal = formatLocalTimestamp(row.created_at, { includeSeconds: true });
+    return {
+      traceId,
+      capturedAt: row.created_at,
+      capturedAtLocal,
+      stepIndex: Number(manifest.stepIndex ?? 1),
+      includedDynamicBlocks: dynamicBlocks,
+      includedMemoryIds,
+      includedRuleIds,
+      historyMessageCount: historyIds.length,
+      historyTailMessageIds: historyIds.slice(-8),
+      temporalBoundaryNote: `以上为历史回合 ${traceId} 在 ${capturedAtLocal} 实际注入模型的上下文清单；任何未列在 includedMemoryIds 中、或记录时间晚于 ${capturedAtLocal} 的记忆与状态，在该历史决策时刻均不存在，严禁与当前回合的 <harness_turn_context> 混淆。`,
     };
   }
 
