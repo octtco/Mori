@@ -79,19 +79,44 @@ export class ObjectRegistryService {
       : this.findByKindAndKey(params.kind, params.stableKey);
 
     if (existing) {
+      const nextCurrentPath = params.currentPath !== undefined && params.currentPath !== null
+        ? params.currentPath
+        : existing.currentPath;
+      const nextInodeKey = params.inodeKey !== undefined && params.inodeKey !== null
+        ? params.inodeKey
+        : existing.inodeKey;
+      const nextContentHash = params.contentHash !== undefined && params.contentHash !== null
+        ? params.contentHash
+        : existing.contentHash;
+      const nextTitle = params.title && params.title !== "" ? params.title : existing.title;
+      const unchanged = existing.stableKey === params.stableKey
+        && existing.currentPath === nextCurrentPath
+        && existing.inodeKey === nextInodeKey
+        && existing.contentHash === nextContentHash
+        && existing.title === nextTitle;
+      if (unchanged) {
+        return existing;
+      }
       this.db.raw.query(
-        "UPDATE object_registry SET stable_key = ?, current_path = COALESCE(?, current_path), inode_key = COALESCE(?, inode_key), content_hash = COALESCE(?, content_hash), title = CASE WHEN ? != '' THEN ? ELSE title END, updated_at = ? WHERE object_id = ?"
+        "UPDATE object_registry SET stable_key = ?, current_path = ?, inode_key = ?, content_hash = ?, title = ?, updated_at = ? WHERE object_id = ?"
       ).run(
         params.stableKey,
-        params.currentPath ?? null,
-        params.inodeKey ?? null,
-        params.contentHash ?? null,
-        params.title ?? "",
-        params.title ?? "",
+        nextCurrentPath,
+        nextInodeKey,
+        nextContentHash,
+        nextTitle,
         now,
         existing.objectId,
       );
-      return this.getObject(existing.objectId)!;
+      return {
+        ...existing,
+        stableKey: params.stableKey,
+        currentPath: nextCurrentPath,
+        inodeKey: nextInodeKey,
+        contentHash: nextContentHash,
+        title: nextTitle,
+        updatedAt: now,
+      };
     }
 
     const objectId = params.objectId?.trim() || (params.kind === "file"
@@ -146,52 +171,87 @@ export class ObjectRegistryService {
     }
 
     const claimedIds = new Set<string>();
-    this.db.raw.transaction(() => {
-      for (const file of files) {
-        let matched: ObjectRegistryRecord | undefined = byPath.get(file.path);
+    const toUpdate: Array<{ objectId: string; file: WorkspaceFileScanInput; prev: ObjectRegistryRecord }> = [];
+    const toInsert: Array<{ objectId: string; file: WorkspaceFileScanInput }> = [];
 
-        if (!matched && file.inodeKey) {
-          const byInode = missingByInode.get(file.inodeKey);
-          if (byInode && !claimedIds.has(byInode.objectId)) matched = byInode;
-        }
+    for (const file of files) {
+      let matched: ObjectRegistryRecord | undefined = byPath.get(file.path);
 
-        if (!matched && file.contentHash) {
-          const candidates = (missingByHash.get(file.contentHash) ?? []).filter((c) => !claimedIds.has(c.objectId));
-          if (candidates.length === 1) matched = candidates[0];
-        }
-
-        if (matched) {
-          claimedIds.add(matched.objectId);
-          this.db.raw.query(
-            "UPDATE object_registry SET stable_key = ?, current_path = ?, inode_key = ?, content_hash = ?, title = ?, updated_at = ? WHERE object_id = ?"
-          ).run(file.path, file.path, file.inodeKey ?? null, file.contentHash ?? null, file.basename, now, matched.objectId);
-          result.set(file.path, {
-            ...matched,
-            stableKey: file.path,
-            currentPath: file.path,
-            inodeKey: file.inodeKey ?? null,
-            contentHash: file.contentHash ?? null,
-            title: file.basename,
-            updatedAt: now,
-          });
-        } else {
-          const objectId = `obj_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-          this.db.raw.query(
-            "INSERT INTO object_registry (object_id, kind, stable_key, current_path, inode_key, content_hash, title, updated_at) VALUES (?, 'file', ?, ?, ?, ?, ?, ?)"
-          ).run(objectId, file.path, file.path, file.inodeKey ?? null, file.contentHash ?? null, file.basename, now);
-          result.set(file.path, {
-            objectId,
-            kind: "file",
-            stableKey: file.path,
-            currentPath: file.path,
-            inodeKey: file.inodeKey ?? null,
-            contentHash: file.contentHash ?? null,
-            title: file.basename,
-            updatedAt: now,
-          });
-        }
+      if (!matched && file.inodeKey) {
+        const byInode = missingByInode.get(file.inodeKey);
+        if (byInode && !claimedIds.has(byInode.objectId)) matched = byInode;
       }
-    })();
+
+      if (!matched && file.contentHash) {
+        const candidates = (missingByHash.get(file.contentHash) ?? []).filter((c) => !claimedIds.has(c.objectId));
+        if (candidates.length === 1) matched = candidates[0];
+      }
+
+      const nextInode = file.inodeKey ?? null;
+      const nextHash = file.contentHash ?? null;
+
+      if (matched) {
+        claimedIds.add(matched.objectId);
+        const unchanged = matched.stableKey === file.path
+          && matched.currentPath === file.path
+          && (matched.inodeKey ?? null) === nextInode
+          && (matched.contentHash ?? null) === nextHash
+          && matched.title === file.basename;
+        if (unchanged) {
+          result.set(file.path, matched);
+        } else {
+          toUpdate.push({ objectId: matched.objectId, file, prev: matched });
+        }
+      } else {
+        const objectId = `obj_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+        toInsert.push({ objectId, file });
+      }
+    }
+
+    // Zero SQLite writes (and zero write transactions) when every file matches its persisted metadata!
+    if (toUpdate.length > 0 || toInsert.length > 0) {
+      this.db.raw.transaction(() => {
+        if (toUpdate.length > 0) {
+          const updateStmt = this.db.raw.query(
+            "UPDATE object_registry SET stable_key = ?, current_path = ?, inode_key = ?, content_hash = ?, title = ?, updated_at = ? WHERE object_id = ?",
+          );
+          for (const { objectId, file, prev } of toUpdate) {
+            const nextInode = file.inodeKey ?? null;
+            const nextHash = file.contentHash ?? null;
+            updateStmt.run(file.path, file.path, nextInode, nextHash, file.basename, now, objectId);
+            result.set(file.path, {
+              ...prev,
+              stableKey: file.path,
+              currentPath: file.path,
+              inodeKey: nextInode,
+              contentHash: nextHash,
+              title: file.basename,
+              updatedAt: now,
+            });
+          }
+        }
+        if (toInsert.length > 0) {
+          const insertStmt = this.db.raw.query(
+            "INSERT INTO object_registry (object_id, kind, stable_key, current_path, inode_key, content_hash, title, updated_at) VALUES (?, 'file', ?, ?, ?, ?, ?, ?)",
+          );
+          for (const { objectId, file } of toInsert) {
+            const nextInode = file.inodeKey ?? null;
+            const nextHash = file.contentHash ?? null;
+            insertStmt.run(objectId, file.path, file.path, nextInode, nextHash, file.basename, now);
+            result.set(file.path, {
+              objectId,
+              kind: "file",
+              stableKey: file.path,
+              currentPath: file.path,
+              inodeKey: nextInode,
+              contentHash: nextHash,
+              title: file.basename,
+              updatedAt: now,
+            });
+          }
+        }
+      })();
+    }
 
     return result;
   }

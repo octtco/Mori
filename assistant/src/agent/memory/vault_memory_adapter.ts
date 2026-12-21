@@ -4,7 +4,10 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { ChannelDataScope, CognitiveVisibility, ContextManifestMemoryCandidate, SessionRecord, StoredDataClass } from "../../types.ts";
+import type {
+  ChannelDataScope, CognitiveIndexRecord, CognitiveVisibility, ContextManifestMemoryCandidate, SessionRecord,
+  StoredDataClass,
+} from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { normalizeVisibility, type VaultDocument } from "../cognition/markdown_vault.ts";
 import { formatLocalTimestamp } from "../core/rolling_context.ts";
@@ -154,6 +157,49 @@ function docToMemoryRecord(doc: VaultDocument, db: KernelDatabase): MemoryRecord
   };
 }
 
+function indexRecordToMemoryRecord(item: CognitiveIndexRecord, db: KernelDatabase): MemoryRecord | null {
+  if (item.kind !== "note") return null;
+  const domain = item.scope.domain ?? "";
+  if (!domain.startsWith("memory:")) return null;
+  const rawKind = domain.slice("memory:".length) as MemoryKind;
+  const kind: MemoryKind = VALID_MEMORY_KINDS.has(rawKind) ? rawKind : "fact";
+  const dataClass: StoredDataClass = item.classification === "public" || item.classification === "restricted"
+    ? item.classification
+    : "personal";
+  const status: MemoryRecord["status"] = item.state === "active"
+    ? "active"
+    : item.state === "superseded"
+      ? "corrected"
+      : "retired";
+
+  // Guard legacy notes previously written as global whose sourceRef points to an unshared side-chat session.
+  let visibility = normalizeVisibility(item.visibility);
+  if (visibility.kind === "global") {
+    for (const ref of item.sourceRefs) {
+      if (ref.startsWith("session:")) {
+        const sid = ref.slice("session:".length);
+        if (db.getSession(sid)?.channel === "web_sidechat") {
+          visibility = { kind: "side_chat", id: sid };
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    id: item.itemId,
+    kind,
+    content: item.body,
+    scope: item.scope.memoryScope ?? null,
+    status,
+    dataClass,
+    visibility,
+    sourceRefs: item.sourceRefs,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  };
+}
+
 function sameVisibility(a?: CognitiveVisibility, b?: CognitiveVisibility): boolean {
   const na = normalizeVisibility(a);
   const nb = normalizeVisibility(b);
@@ -220,13 +266,12 @@ export class VaultMemoryModule implements MemoryModule {
     durableWriteJson(this.correctionsPath, this.corrections);
   }
 
-  private listVaultMemories(): MemoryRecord[] {
+  private listVaultMemories(activeOnly = false): MemoryRecord[] {
     const out: MemoryRecord[] = [];
-    for (const doc of this.cognitiveIndex.vault.scanAll()) {
-      const rec = docToMemoryRecord(doc, this.db);
+    for (const item of this.cognitiveIndex.listMemoryNotes({ activeOnly })) {
+      const rec = indexRecordToMemoryRecord(item, this.db);
       if (rec) out.push(rec);
     }
-    out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return out;
   }
 
@@ -336,7 +381,7 @@ export class VaultMemoryModule implements MemoryModule {
     if (revoked) return { memory: null, blockedReason: `Blocked resurrection of revoked claim (${revoked.id}).` };
 
     const visibility = normalizeVisibility(input.visibility ?? { kind: "global" });
-    const active = this.listVaultMemories();
+    const active = this.listVaultMemories(true);
     const norm = normalizeText(content);
     const existing = active.find((m) => m.status === "active" && sameVisibility(m.visibility, visibility) && normalizeText(m.content) === norm);
     if (existing) return { memory: existing };
@@ -357,7 +402,7 @@ export class VaultMemoryModule implements MemoryModule {
       classification: dataClass,
     });
     if (!write.ok) return { memory: null, blockedReason: write.reason };
-    this.cognitiveIndex.syncFromVault();
+    this.cognitiveIndex.upsertDocument(write.document, { internalWrite: true });
     const rec = docToMemoryRecord(write.document, this.db);
     return { memory: rec };
   }
@@ -393,7 +438,7 @@ export class VaultMemoryModule implements MemoryModule {
     const projectId = options.projectId !== undefined ? options.projectId : (sess?.projectId ?? null);
     const includeSideChats = options.includeSideChats ?? (!options.sessionId);
     const includeProjectScoped = !options.sessionId && options.projectId === undefined;
-    return this.listVaultMemories()
+    return this.listVaultMemories(true)
       .filter((m) =>
         m.status === "active"
         && (!options.kinds?.length || options.kinds.includes(m.kind))
@@ -429,7 +474,7 @@ export class VaultMemoryModule implements MemoryModule {
     const projectId = params.session.projectId ?? null;
     const visCtx = { sessionId: params.session.id, projectId, isSideChat, includeSideChats: false, includeProjectScoped: false };
 
-    const allVault = this.listVaultMemories();
+    const allVault = this.listVaultMemories(true);
     const rawTokens = tokenize(params.userQuery);
     const substantiveTokens = rawTokens.filter((t) => !GENERIC_VAULT_TOKENS.has(t));
     const tokens = substantiveTokens.length > 0 ? substantiveTokens : rawTokens;

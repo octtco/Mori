@@ -96,11 +96,16 @@ function isDocumentUnchangedInIndex(
  */
 export class CognitiveIndex {
   private failNextUpsertError: string | null = null;
+  private verifiedCompleteRowId = 0;
+  private verifiedCursorState: string | null = null;
 
   constructor(
     private readonly db: KernelDatabase,
     public readonly vault: MarkdownVault,
-  ) {}
+  ) {
+    // Composite covering index for fast kind+state+recency scans (e.g. episodes, memory notes, rules); exact 14 tables untouched.
+    this.db.raw.exec("CREATE INDEX IF NOT EXISTS idx_cognitive_index_kind_state ON cognitive_index(kind, state, updated_at DESC)");
+  }
 
   /** Test fault-injection hook for R08 (MD atomic write succeeds, SQLite index update fails). */
   public injectNextIndexFailure(message: string): void {
@@ -370,6 +375,17 @@ export class CognitiveIndex {
    * - Performs ZERO SQLite write transactions when all vault documents already match the derived index.
    */
   public syncFromVault(): { synced: number; pausedDeleted: number; malformed: number; written: number } {
+    return this.syncFromVaultAndListDocs().sync;
+  }
+
+  /**
+   * Reconciles `memory/**\/*.md` into SQLite derived tables in ONE vault scan and returns both the scanned
+   * documents and sync stats (avoids duplicate `vault.scanAll()` on `GET /api/cognitive/docs`).
+   */
+  public syncFromVaultAndListDocs(): {
+    docs: VaultDocument[];
+    sync: { synced: number; pausedDeleted: number; malformed: number; written: number };
+  } {
     const docs = this.vault.scanAll();
     const existingById = new Map(this.listItems().map((item) => [item.itemId, item]));
     const seenIds = new Set<string>();
@@ -413,7 +429,7 @@ export class CognitiveIndex {
 
     const written = toRemoveIds.size + docsToWrite.length + toPauseDeletedIds.length;
     if (written === 0) {
-      return { synced, pausedDeleted: 0, malformed, written: 0 };
+      return { docs, sync: { synced, pausedDeleted: 0, malformed, written: 0 } };
     }
 
     const now = new Date().toISOString();
@@ -438,7 +454,7 @@ export class CognitiveIndex {
       }
     })();
 
-    return { synced, pausedDeleted: toPauseDeletedIds.length, malformed, written };
+    return { docs, sync: { synced, pausedDeleted: toPauseDeletedIds.length, malformed, written } };
   }
 
   /** Drops and rebuilds all derived cognitive index rows solely from disk Markdown files. */
@@ -515,8 +531,33 @@ export class CognitiveIndex {
     return indexed;
   }
 
+  /**
+   * Lists VaultMemory notes (`kind = 'note'` with `scope.domain LIKE 'memory:%'`) directly from SQLite
+   * `cognitive_index` instead of rescanning the entire MarkdownVault on every turn.
+   */
+  public listMemoryNotes(options: { activeOnly?: boolean } = {}): CognitiveIndexRecord[] {
+    const stateClause = options.activeOnly ? "AND state = 'active'" : "";
+    const rows = this.db.raw.query<RowObj, []>(
+      `SELECT * FROM cognitive_index
+       WHERE kind = 'note'
+         ${stateClause}
+         AND COALESCE(json_extract(scope_json, '$.domain'), '') LIKE 'memory:%'
+       ORDER BY updated_at DESC, item_id ASC`,
+    ).all();
+    const out: CognitiveIndexRecord[] = [];
+    for (const r of rows) {
+      const item = this.mapRow(r);
+      if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) {
+        continue;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
   public removeMessageIndex(messageId: string): void {
     this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'message' AND source_id = ?").run(messageId);
+    this.verifiedCompleteRowId = 0;
   }
 
   /**
@@ -528,6 +569,8 @@ export class CognitiveIndex {
     if (options.reset) {
       this.db.deleteState("message_lexical_backfill_cursor");
       this.db.deleteState("message_lexical_backfill_complete");
+      this.verifiedCompleteRowId = 0;
+      this.verifiedCursorState = null;
     }
     const rawCursor = Number(this.db.getState("message_lexical_backfill_cursor") ?? "0");
     const cursor = Number.isFinite(rawCursor) && rawCursor > 0 ? Math.floor(rawCursor) : 0;
@@ -567,30 +610,99 @@ export class CognitiveIndex {
     this.db.setState("message_lexical_backfill_cursor", String(lastRowId));
     const done = rows.length < batchSize;
     this.db.setState("message_lexical_backfill_complete", done ? "true" : "false");
+    if (done) {
+      this.verifiedCompleteRowId = Math.max(this.verifiedCompleteRowId, lastRowId);
+      this.verifiedCursorState = String(lastRowId);
+    }
     return { indexed, done, cursorRowId: lastRowId };
   }
 
   /**
    * Verifies that historical message backfill completed AND no committed non-restricted messages
-   * are missing from `lexical_terms` (so search never drops unindexed legacy messages!).
+   * with extractable lexical terms are missing from `lexical_terms`.
+   * Skips punctuation/emoji-only messages (e.g. `"……"`) that legitimately produce 0 lexical terms
+   * and advances an in-memory rowid watermark so repeated checks stay O(1) with 0 disk writes.
    */
   public isMessageIndexComplete(): boolean {
     if (this.db.getState("message_lexical_backfill_complete") !== "true") return false;
-    const missing = this.db.raw.query<{ id: string }, []>(
-      `SELECT m.id FROM messages m
-       WHERE m.status IN ('committed', 'interrupted')
-         AND m.data_class != 'restricted'
-         AND LENGTH(TRIM(m.content)) >= 2
-         AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
-         AND NOT EXISTS (SELECT 1 FROM lexical_terms lt WHERE lt.source_kind = 'message' AND lt.source_id = m.id)
-       LIMIT 1`
+    const rawCursor = this.db.getState("message_lexical_backfill_cursor") ?? "0";
+    if (this.verifiedCursorState !== rawCursor) {
+      this.verifiedCompleteRowId = 0;
+      this.verifiedCursorState = rawCursor;
+    }
+
+    const maxRow = this.db.raw.query<{ max_id: number }, []>(
+      "SELECT COALESCE(MAX(rowid), 0) AS max_id FROM messages",
     ).get();
-    return !missing;
+    const maxMessageRowId = Number(maxRow?.max_id ?? 0);
+    if (this.verifiedCompleteRowId >= maxMessageRowId) {
+      return true;
+    }
+
+    let scanAfter = this.verifiedCompleteRowId;
+    while (scanAfter < maxMessageRowId) {
+      const missingBatch = this.db.raw.query<{ rowid: number; content: string }, [number]>(
+        `SELECT m.rowid, m.content FROM messages m
+         WHERE m.rowid > ?
+           AND m.status IN ('committed', 'interrupted')
+           AND m.data_class != 'restricted'
+           AND LENGTH(TRIM(m.content)) >= 2
+           AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
+           AND NOT EXISTS (SELECT 1 FROM lexical_terms lt WHERE lt.source_kind = 'message' AND lt.source_id = m.id)
+         ORDER BY m.rowid ASC
+         LIMIT 50`,
+      ).all(scanAfter);
+
+      if (missingBatch.length === 0) {
+        this.verifiedCompleteRowId = maxMessageRowId;
+        return true;
+      }
+
+      for (const row of missingBatch) {
+        if (extractLexicalTerms(row.content).length > 0) {
+          return false;
+        }
+        scanAfter = row.rowid;
+      }
+      if (missingBatch.length < 50) {
+        this.verifiedCompleteRowId = maxMessageRowId;
+        return true;
+      }
+    }
+
+    this.verifiedCompleteRowId = maxMessageRowId;
+    return true;
+  }
+
+  private mapMessageRow(r: RowObj): MessageRecord {
+    let metadata: Record<string, unknown> = {};
+    if (typeof r.metadata_json === "string" && r.metadata_json) {
+      try {
+        const parsed = JSON.parse(r.metadata_json);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          metadata = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore malformed message metadata JSON.
+      }
+    }
+    return {
+      id: str(r.id),
+      sessionId: str(r.session_id),
+      role: str(r.role) as MessageRecord["role"],
+      content: str(r.content),
+      status: str(r.status) as MessageRecord["status"],
+      dataClass: str(r.data_class, "personal") as StoredDataClass,
+      metadata,
+      createdAt: str(r.created_at),
+      updatedAt: str(r.updated_at),
+    };
   }
 
   /**
    * D01: Indexed short-token / 2-gram Chinese message search (`星轨` across 100k messages).
-   * Counts exact total matches via SQL index BEFORE applying bounded first-page window — never scans all rows in JS!
+   * Uses `GROUP BY +lt.source_id` so SQLite drives via `idx_lexical_term_session` instead of scanning
+   * `idx_lexical_source`, and computes exact totalMatches + hydrated messages in a single query (0 N+1).
    */
   public searchMessagesIndexed(params: {
     sessionId: string;
@@ -613,48 +725,34 @@ export class CognitiveIndex {
     // #09: Post-verify contiguous case-insensitive substring match via SQLite INSTR on the indexed candidate set,
     // ensuring exact parity between totalMatches, pagination, and unindexed fallback while keeping D01 indexed speed!
     const instrClauses = rawTokens.map(() => "INSTR(LOWER(m.content), ?) > 0").join(" AND ");
-    const candidateCte = `
-      WITH candidates AS (
-        SELECT lt.source_id, MAX(lt.created_at) AS max_created_at
-        FROM lexical_terms lt
-        WHERE lt.source_kind = 'message'
-          AND lt.session_id IN (${sessPlaceholders})
-          AND lt.term IN (${termPlaceholders})
-        GROUP BY lt.source_id
-        HAVING COUNT(DISTINCT lt.term) = ?
-      )
-    `;
-    const baseWhere = `
-      m.status IN ('committed', 'interrupted')
-      AND m.data_class != 'restricted'
-      AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
-      AND ${instrClauses}
-    `;
-
-    const countRow = this.db.raw.query<{ total: number }, (string | number)[]>(
-      `${candidateCte}
-       SELECT COUNT(*) AS total
+    const rows = this.db.raw.query<RowObj & { total_matches: number }, (string | number)[]>(
+      `WITH candidates AS (
+         SELECT lt.source_id
+         FROM lexical_terms lt
+         WHERE lt.source_kind = 'message'
+           AND lt.session_id IN (${sessPlaceholders})
+           AND lt.term IN (${termPlaceholders})
+         GROUP BY +lt.source_id
+         HAVING COUNT(DISTINCT lt.term) = ?
+       )
+       SELECT m.id, m.session_id, m.role, m.content, m.status, m.data_class, m.metadata_json, m.created_at, m.updated_at,
+              COUNT(*) OVER() AS total_matches
        FROM candidates c
        JOIN messages m ON m.id = c.source_id
-       WHERE ${baseWhere}`
-    ).get(...sessionIds, ...terms, terms.length, ...rawTokens);
-    const totalMatches = Number(countRow?.total ?? 0);
-    if (totalMatches === 0) return { totalMatches: 0, messages: [] };
-
-    const idRows = this.db.raw.query<{ source_id: string }, (string | number)[]>(
-      `${candidateCte}
-       SELECT c.source_id
-       FROM candidates c
-       JOIN messages m ON m.id = c.source_id
-       WHERE ${baseWhere}
+       WHERE m.status IN ('committed', 'interrupted')
+         AND m.data_class != 'restricted'
+         AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
+         AND ${instrClauses}
        ORDER BY m.created_at DESC, m.rowid DESC
-       LIMIT ?`
+       LIMIT ?`,
     ).all(...sessionIds, ...terms, terms.length, ...rawTokens, limit);
 
+    if (rows.length === 0) return { totalMatches: 0, messages: [] };
+    const totalMatches = Number(rows[0]!.total_matches ?? rows.length);
     const messages: MessageRecord[] = [];
-    for (const row of idRows) {
-      const msg = this.db.getMessage(row.source_id);
-      if (msg && msg.metadata.superseded !== true && msg.dataClass !== "restricted") {
+    for (const row of rows) {
+      const msg = this.mapMessageRow(row);
+      if (msg.metadata.superseded !== true && msg.dataClass !== "restricted") {
         messages.push(msg);
       }
     }
@@ -768,13 +866,17 @@ export class CognitiveIndex {
           );
           if (domain && candDomain && !explicitDomainMatch) { pushSuppressed("candidate_domain_mismatch"); continue; }
           const contentTerms = new Set(extractLexicalTerms(`${item.title} ${item.body}`));
+          const titleTerms = new Set(extractLexicalTerms(item.title));
+          const domainTerms = new Set(extractLexicalTerms(item.scope.domain ?? ""));
           const substantiveMatches = terms.filter((t) => contentTerms.has(t) && !GENERIC_CANDIDATE_TERMS.has(t));
+          const hasTitleOrDomainHit = substantiveMatches.some((t) => titleTerms.has(t) || domainTerms.has(t));
           const allowed = explicitDomainMatch
             ? substantiveMatches.length >= 1
-            : substantiveMatches.length >= 2 || (substantiveMatches.length === 1 && terms.length <= 2);
+            : substantiveMatches.length >= 2
+              || (substantiveMatches.length === 1 && (terms.length <= 2 || hasTitleOrDomainHit));
           if (!allowed) { pushSuppressed("candidate_low_overlap"); continue; }
-          // Skip candidates that have counterexamples on disk
-          const fullDoc = this.vault.readDocumentById(item.itemId);
+          // Skip candidates that have counterexamples on disk (O(1) path-hinted lookup)
+          const fullDoc = this.vault.readDocumentById(item.itemId, item.filePath);
           if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) { pushSuppressed("candidate_has_counterexample"); continue; }
         }
 
@@ -1048,7 +1150,7 @@ export class CognitiveIndex {
       if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) return false;
       if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) return false;
       if (item.kind === "candidate") {
-        const fullDoc = this.vault.readDocumentById(item.itemId);
+        const fullDoc = this.vault.readDocumentById(item.itemId, item.filePath);
         if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) return false;
       }
       if (domain) {
@@ -1205,8 +1307,9 @@ export class CognitiveIndex {
     const minMatchCount = queryTerms.length >= 2 ? 2 : 1;
     if (queryTerms.length > 0) {
       const termPlaceholders = queryTerms.map(() => "?").join(", ");
-      const hitRows = this.db.raw.query<{ source_id: string; match_count: number }, (string | number)[]>(
-        `SELECT lt.source_id, COUNT(DISTINCT lt.term) AS match_count
+      const hitRows = this.db.raw.query<RowObj & { match_count: number }, (string | number)[]>(
+        `SELECT m.id, m.session_id, m.role, m.content, m.status, m.data_class, m.metadata_json, m.created_at, m.updated_at,
+                COUNT(DISTINCT lt.term) AS match_count
          FROM lexical_terms lt
          JOIN messages m ON m.id = lt.source_id
          WHERE lt.source_kind = 'message'
@@ -1216,14 +1319,14 @@ export class CognitiveIndex {
            AND m.status IN ('committed', 'interrupted')
            AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
            AND (m.data_class != 'restricted' OR ? = 1)
-         GROUP BY lt.source_id
+         GROUP BY +lt.source_id
          HAVING COUNT(DISTINCT lt.term) >= ?
          ORDER BY match_count DESC, m.created_at DESC, m.rowid DESC
          LIMIT 12`
       ).all(params.sessionId, ...queryTerms, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0, minMatchCount);
 
       for (const row of hitRows) {
-        const msg = this.db.getMessage(row.source_id);
+        const msg = this.mapMessageRow(row);
         if (!isEligibleRetired(msg)) continue;
         if (msg.content.trim().length < 8) continue;
         matched.push(msg);
@@ -1236,8 +1339,9 @@ export class CognitiveIndex {
     const includeRecentDrafts = matched.length > 0 || RETROSPECTIVE_OR_DRAFT_CUE_RE.test(params.query);
     const recentDrafts: MessageRecord[] = [];
     if (includeRecentDrafts) {
-      const recentRows = this.db.raw.query<{ id: string }, (string | number)[]>(
-        `SELECT id FROM messages
+      const recentRows = this.db.raw.query<RowObj, (string | number)[]>(
+        `SELECT id, session_id, role, content, status, data_class, metadata_json, created_at, updated_at
+         FROM messages
          WHERE session_id = ?
            AND role = 'assistant'
            AND status = 'committed'
@@ -1249,8 +1353,8 @@ export class CognitiveIndex {
       ).all(params.sessionId, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0);
 
       for (const row of recentRows) {
-        if (seenIds.has(row.id)) continue;
-        const msg = this.db.getMessage(row.id);
+        const msg = this.mapMessageRow(row);
+        if (seenIds.has(msg.id)) continue;
         if (!isEligibleRetired(msg)) continue;
         const trimmed = msg.content.trim();
         if (trimmed.length < 18) continue;

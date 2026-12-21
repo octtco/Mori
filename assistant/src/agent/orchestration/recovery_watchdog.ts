@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -42,13 +41,67 @@ export class RecoveryWatchdog {
     private readonly traceStore?: TraceStore,
     private readonly worktreesBaseDir?: string,
     private readonly worktreeGraceMs = 3_600_000,
+    private readonly pausedWorktreeGraceMs = 7 * 24 * 3_600_000,
   ) {}
 
-  private cleanupStaleTerminalWorktrees(nowMs: number): number {
+  private collectActiveSelfEvolutionProtection(): { sessionIds: Set<string>; worktreePaths: Set<string> } {
+    const sessionIds = new Set<string>();
+    const worktreePaths = new Set<string>();
+    const raw = this.db.getState("self_evolution_proposals_v1");
+    if (!raw) return { sessionIds, worktreePaths };
+    const terminalStatuses = new Set(["applied", "rejected", "rolled_back", "cancelled", "completed", "failed"]);
+    try {
+      const parsed = JSON.parse(raw) as { proposals?: Array<Record<string, unknown>> };
+      for (const proposal of parsed.proposals ?? []) {
+        if (!proposal || typeof proposal !== "object") continue;
+        const status = typeof proposal.status === "string" ? proposal.status.toLowerCase() : "";
+        if (terminalStatuses.has(status)) continue;
+        if (typeof proposal.workSessionId === "string" && proposal.workSessionId.trim()) {
+          sessionIds.add(proposal.workSessionId.trim());
+        }
+        if (typeof proposal.worktreePath === "string" && proposal.worktreePath.trim()) {
+          worktreePaths.add(path.resolve(proposal.worktreePath.trim()));
+        }
+      }
+    } catch {
+      // Malformed proposal state is fail-open.
+    }
+    return { sessionIds, worktreePaths };
+  }
+
+  private async runGitWorktreePruneAsync(repoRoot: string): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const proc = Bun.spawn(["git", "-C", repoRoot, "worktree", "prune"], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await Promise.race([
+        proc.exited,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            try { proc.kill("SIGKILL"); } catch { /* process already exited */ }
+            resolve();
+          }, 5_000);
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      // Best-effort git worktree prune.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async cleanupStaleTerminalWorktrees(nowMs: number): Promise<number> {
     if (!this.worktreesBaseDir || !fs.existsSync(this.worktreesBaseDir)) return 0;
     const baseDir = path.resolve(this.worktreesBaseDir);
     let cleaned = 0;
     const pruneRoots = new Set<string>();
+    let pendingApprovalSessionIds: Set<string> | null = null;
+    let evoProtection: { sessionIds: Set<string>; worktreePaths: Set<string> } | null = null;
+
     try {
       for (const entry of fs.readdirSync(baseDir, { withFileTypes: true })) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
@@ -56,15 +109,42 @@ export class RecoveryWatchdog {
         // Directory naming convention from AcpExecutor: `<workSessionId>-<attemptId>`
         const match = /^(sess_[a-zA-Z0-9]+)-/.exec(entry.name);
         const sessionId = match?.[1] ?? null;
+        let isStalePaused = false;
         if (sessionId) {
           if (this.workSessions.isRunning(sessionId)) continue;
           const sess = this.db.getSession(sessionId);
-          // Only prune worktrees whose session is missing or terminal (`completed` / `cancelled`)
-          if (sess && sess.status !== "completed" && sess.status !== "cancelled") continue;
+          if (sess) {
+            if (sess.status === "paused") {
+              isStalePaused = true;
+            } else if (sess.status !== "completed" && sess.status !== "cancelled") {
+              continue;
+            }
+          }
         }
         try {
           const stat = fs.statSync(full);
-          if (nowMs - stat.mtimeMs < this.worktreeGraceMs) continue;
+          const ageMs = nowMs - stat.mtimeMs;
+          const requiredGraceMs = isStalePaused ? this.pausedWorktreeGraceMs : this.worktreeGraceMs;
+          if (ageMs < requiredGraceMs) continue;
+
+          if (isStalePaused && sessionId) {
+            if (!pendingApprovalSessionIds) {
+              pendingApprovalSessionIds = new Set(
+                this.toolGateway.ledger
+                  .listApprovals("pending")
+                  .map((a) => a.sessionId)
+                  .filter((id): id is string => Boolean(id)),
+              );
+            }
+            if (pendingApprovalSessionIds.has(sessionId)) continue;
+            if (!evoProtection) {
+              evoProtection = this.collectActiveSelfEvolutionProtection();
+            }
+            if (evoProtection.sessionIds.has(sessionId) || evoProtection.worktreePaths.has(path.resolve(full))) {
+              continue;
+            }
+          }
+
           // If this worktree belongs to a git repo, record its parent git dir so we can run `git worktree prune` afterward
           const gitFile = path.join(full, ".git");
           if (fs.existsSync(gitFile) && fs.lstatSync(gitFile).isFile()) {
@@ -78,14 +158,25 @@ export class RecoveryWatchdog {
           }
           fs.rmSync(full, { recursive: true, force: true });
           cleaned += 1;
-        } catch { /* ignore transient fs errors */ }
+          if (isStalePaused && sessionId) {
+            this.db.appendAuditEvent({
+              eventType: "watchdog.stale_paused_worktree_cleaned",
+              actor: "system",
+              sessionId,
+              dataClass: "public",
+              payload: { sessionId, worktreePath: full, ageMs: Math.round(ageMs) },
+            });
+          }
+        } catch {
+          // Ignore transient fs errors on individual worktree entries.
+        }
       }
       for (const repoRoot of pruneRoots) {
-        try {
-          spawnSync("git", ["-C", repoRoot, "worktree", "prune"], { stdio: "ignore", timeout: 5000 });
-        } catch { /* best-effort prune */ }
+        await this.runGitWorktreePruneAsync(repoRoot);
       }
-    } catch { /* fail-open */ }
+    } catch {
+      // Fail-open when worktrees base dir cannot be read.
+    }
     return cleaned;
   }
 
@@ -142,8 +233,8 @@ export class RecoveryWatchdog {
       await this.toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
     }
 
-    // Sweep stale worktree directories left behind by terminal/completed work sessions
-    const staleWorktreesCleaned = this.cleanupStaleTerminalWorktrees(nowMs);
+    // Sweep stale worktree directories left behind by terminal or long-abandoned paused work sessions
+    const staleWorktreesCleaned = await this.cleanupStaleTerminalWorktrees(nowMs);
 
     const report: WatchdogSweepReport = {
       vaultSynced: sync.synced,

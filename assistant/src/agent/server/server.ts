@@ -49,10 +49,39 @@ function isAuthorized(req: Request, url: URL, expectedToken?: string): boolean {
   return (auth.startsWith("Bearer ") && auth.slice(7).trim() === token) || url.searchParams.get("token")?.trim() === token;
 }
 
+const GZIP_MIN_BYTES = 4096;
+
+/** Compresses large (`>= 4 KB`) JSON HTTP responses with gzip when the client advertises `Accept-Encoding: gzip`, preserving ETag/trace headers cleanly. */
+export async function maybeCompressResponse(req: Request, res: Response): Promise<Response> {
+  if (req.method === "HEAD" || res.status === 204 || res.status === 304) return res;
+  if (res.headers.has("Content-Encoding")) return res;
+  const acceptEncoding = req.headers.get("Accept-Encoding") ?? "";
+  if (!/\bgzip\b/i.test(acceptEncoding)) return res;
+  const contentType = (res.headers.get("Content-Type") ?? "").toLowerCase();
+  if (!contentType.includes("application/json")) return res;
+
+  const rawBytes = new Uint8Array(await res.arrayBuffer());
+  if (rawBytes.byteLength < GZIP_MIN_BYTES) {
+    return new Response(rawBytes, { status: res.status, statusText: res.statusText, headers: res.headers });
+  }
+  const compressed = Bun.gzipSync(rawBytes);
+  const headers = new Headers(res.headers);
+  headers.set("Content-Encoding", "gzip");
+  headers.set("Content-Length", String(compressed.byteLength));
+  const existingVary = headers.get("Vary");
+  if (!existingVary) {
+    headers.set("Vary", "Accept-Encoding");
+  } else if (!/\baccept-encoding\b/i.test(existingVary)) {
+    headers.set("Vary", `${existingVary}, Accept-Encoding`);
+  }
+  return new Response(compressed, { status: res.status, statusText: res.statusText, headers });
+}
+
 export function createAssistantServer(options: AssistantServerOptions): RunningAssistantServer {
   const sockets = new Set<ServerWebSocket<WsUiClientData>>();
   const nodeSockets = new Set<ServerWebSocket<WsDeviceNodeData>>();
   const unsubscribe = options.deps.runtime.subscribeEnveloped((event) => {
+    if (sockets.size === 0) return;
     const payload = JSON.stringify(event);
     for (const ws of sockets) {
       try { ws.send(payload); } catch { sockets.delete(ws); }
@@ -131,7 +160,8 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         if (!isAuthorized(req, url, options.apiToken)) return Response.json({ error: "Unauthorized" }, { status: 401 });
         // Approval waits for the browser command (up to 60s), not just for an inbox update.
         if (req.method === "POST" && /^\/api\/inbox\/[^/]+\/approve$/.test(url.pathname)) bunServer.timeout(req, 80);
-        return handleApiRequest(req, url, options.deps);
+        const res = await handleApiRequest(req, url, options.deps);
+        return maybeCompressResponse(req, res);
       }
       return new Response("Not Found", { status: 404 });
     },
@@ -185,7 +215,8 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             }
           }
         }
-        if (options.deps.traceStore) {
+        // Gate ws_connect traces to error/gap events only so normal healthy UI connects incur 0 WAL writes.
+        if (gapDetected && options.deps.traceStore) {
           const wsTraceId = newTraceId();
           const wsSpanId = newSpanId();
           const at = new Date().toISOString();
@@ -195,10 +226,10 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             traceId: wsTraceId,
             kind: "ws_connect",
             name: "ws.open",
-            status: gapDetected ? "error" : "ok",
+            status: "error",
             startedAt: at,
             endedAt: at,
-            errorCode: gapDetected ? "ws.cursor_evicted" : null,
+            errorCode: "ws.cursor_evicted",
             summary: {
               connectionId: clientWs.data.connectionId,
               deviceId: clientWs.data.device.deviceId,
@@ -206,10 +237,10 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
               clientVersion: clientWs.data.device.clientVersion ?? null,
               afterEventSeq: clientWs.data.afterEventSeq ?? null,
               latestEventSeq,
-              gapDetected,
+              gapDetected: true,
             },
           });
-          options.deps.traceStore.finishRun(wsTraceId, gapDetected ? "error" : "ok");
+          options.deps.traceStore.finishRun(wsTraceId, "error");
         }
       },
       message(ws, msg) {
@@ -237,7 +268,33 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
           );
           return;
         }
-        sockets.delete(ws as ServerWebSocket<WsUiClientData>);
+        const clientWs = ws as ServerWebSocket<WsUiClientData>;
+        sockets.delete(clientWs);
+        // Record ws_connect trace on abnormal disconnects only (normal 1000/1001 closes incur 0 SQLite writes).
+        if (code !== 1000 && code !== 1001 && options.deps.traceStore) {
+          const wsTraceId = newTraceId();
+          const wsSpanId = newSpanId();
+          const at = new Date().toISOString();
+          options.deps.traceStore.startRun({ traceId: wsTraceId, rootKind: "ws_connect", startedAt: at });
+          options.deps.traceStore.startSpan({
+            spanId: wsSpanId,
+            traceId: wsTraceId,
+            kind: "ws_connect",
+            name: "ws.close_abnormal",
+            status: "error",
+            startedAt: at,
+            endedAt: at,
+            errorCode: "ws.abnormal_close",
+            summary: {
+              connectionId: clientWs.data.connectionId,
+              deviceId: clientWs.data.device.deviceId,
+              platform: clientWs.data.device.platform,
+              code,
+              reason: reason ? reason.slice(0, 200) : null,
+            },
+          });
+          options.deps.traceStore.finishRun(wsTraceId, "error");
+        }
       },
     },
   });

@@ -447,7 +447,8 @@ describe("Core Agent Hardening Regressions", () => {
 
     const status = probeAcpAgentStatus({ agentId: "codex" }, env);
     expect(status.available).toBe(true);
-    expect(status.authenticated).toBe(true);
+    expect(status.authenticated).toBe(false);
+    expect(status.authStatus).toBe("unverified_binary_only");
     expect(status.detail).toContain("已检测到二进制");
     expect(status.detail).toContain("未验证登录态/额度");
     expect(status.detail).not.toContain("已就绪");

@@ -358,9 +358,16 @@ function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string,
 }
 
 function chatResponse(deps: ApiRouterDeps, session: SessionRecord, params: URLSearchParams) {
+  const receiptCache = new Map<string, ApprovalRequestRecord>();
   const hydrate = (messages: import("../../types.ts").MessageRecord[]) => {
     for (const m of messages) if (m.metadata.inlineApprovals?.length) {
-      m.metadata.inlineApprovals = m.metadata.inlineApprovals.map(a => reminderReceipt(deps.toolGateway, a));
+      m.metadata.inlineApprovals = m.metadata.inlineApprovals.map((a) => {
+        const cached = receiptCache.get(a.id);
+        if (cached) return cached;
+        const hydrated = reminderReceipt(deps.toolGateway, a);
+        receiptCache.set(a.id, hydrated);
+        return hydrated;
+      });
     }
   };
   const active = deps.runtime.isSessionActive(session.id), activeTurn = deps.runtime.getActiveTurnSnapshot(session.id);
@@ -886,7 +893,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       userMessage: res.userMessage,
       answerText: res.answerText,
       traceId: res.traceId,
-    }, 202);
+    }, 202, res.traceId ? { "X-Trace-Id": res.traceId, "X-Mori-Trace-Id": res.traceId } : undefined);
   }
 
   const search = /^\/api\/sessions\/([^/]+)\/messages\/search$/.exec(p);
@@ -951,7 +958,14 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (clientMutationId) {
         const existing = deps.db.findMessageByClientMutationId(sessionId, clientMutationId);
         if (existing) {
-          return json({ accepted: true, deduplicated: true, session, userMessage: existing }, 200);
+          const existingTraceId = typeof existing.metadata?.traceId === "string" && isValidTraceId(existing.metadata.traceId)
+            ? existing.metadata.traceId
+            : undefined;
+          return json(
+            { accepted: true, deduplicated: true, session, userMessage: existing, ...(existingTraceId ? { traceId: existingTraceId } : {}) },
+            200,
+            existingTraceId ? { "X-Trace-Id": existingTraceId, "X-Mori-Trace-Id": existingTraceId } : undefined,
+          );
         }
       }
       const images = [];
@@ -969,22 +983,69 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (scan instanceof Response) return scan;
       // V1.3 §3.1 / C09 / R05: 0ms deterministic control fast-path BEFORE steerSession / queueTurn.
       if (!images.length && deps.orchestrator) {
+        const fastStartedAt = new Date().toISOString();
         const fast = await deps.orchestrator.tryHandleControlFastPath(sessionId, content, {
           ...(requestDevice ? { originDevice: requestDevice } : {}),
           ...(clientMutationId ? { clientMutationId } : {}),
         });
         if (fast.handled) {
+          let userMsg = fast.userMessage;
+          let assistantMsg = fast.assistantMessage;
+          if (deps.traceStore) {
+            const fastSpanId = newSpanId();
+            const fastEndedAt = new Date().toISOString();
+            deps.traceStore.startRun({
+              traceId: requestTraceId,
+              rootKind: "user_turn",
+              clientRequestId: clientRequestId ?? null,
+              sessionId,
+              taskId: fast.targetTaskId ?? null,
+              startedAt: fastStartedAt,
+            });
+            deps.traceStore.startSpan({
+              spanId: fastSpanId,
+              traceId: requestTraceId,
+              kind: "turn",
+              name: "turn.control_fast_path",
+              status: "ok",
+              sessionId,
+              messageId: assistantMsg?.id ?? userMsg?.id ?? null,
+              taskId: fast.targetTaskId ?? null,
+              startedAt: fastStartedAt,
+              endedAt: fastEndedAt,
+              summary: {
+                fastPath: true,
+                action: fast.action ?? null,
+                targetTaskId: fast.targetTaskId ?? null,
+                revokedApprovalCount: fast.revokedApprovalIds?.length ?? 0,
+              },
+            });
+            if (userMsg?.id) {
+              userMsg = deps.db.updateMessage(userMsg.id, { metadata: { ...userMsg.metadata, traceId: requestTraceId } });
+              deps.traceStore.addRef(requestTraceId, fastSpanId, "message", userMsg.id);
+            }
+            if (assistantMsg?.id) {
+              assistantMsg = deps.db.updateMessage(assistantMsg.id, { metadata: { ...assistantMsg.metadata, traceId: requestTraceId } });
+              deps.traceStore.addRef(requestTraceId, fastSpanId, "message", assistantMsg.id);
+            }
+            deps.traceStore.finishRun(requestTraceId, "ok");
+            deps.traceStore.flush();
+          }
           return json({
             accepted: true,
             fastPath: true,
+            traceId: requestTraceId,
             action: fast.action,
             session: fast.session,
-            userMessage: fast.userMessage,
-            assistantMessage: fast.assistantMessage,
+            userMessage: userMsg,
+            assistantMessage: assistantMsg,
             revokedApprovalIds: fast.revokedApprovalIds,
             targetTaskId: fast.targetTaskId,
             verifiedStates: fast.verifiedStates,
-          }, url.searchParams.get("sync") === "true" ? 200 : 202);
+          }, url.searchParams.get("sync") === "true" ? 200 : 202, {
+            "X-Trace-Id": requestTraceId,
+            "X-Mori-Trace-Id": requestTraceId,
+          });
         }
       }
       const input: SendMessageInput = {
@@ -1294,7 +1355,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const s = url.searchParams.get("status");
     const valid = s === "pending" || s === "approved" || s === "rejected" || s === "resolved" ? s : undefined;
     const approvals = deps.toolGateway.ledger.listApprovals(valid);
-    if (!valid) {
+    // Avoid duplicate SQLite query when unfiltered listApprovals (LIMIT 100) already returned all rows.
+    if (!valid && approvals.length >= 100) {
       const seen = new Set(approvals.map(a => a.id));
       for (const a of deps.toolGateway.ledger.listApprovals("pending")) if (!seen.has(a.id)) approvals.push(a);
     }
@@ -1381,7 +1443,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       deps.traceStore?.finishRun(requestTraceId, status);
       deps.traceStore?.flush();
     };
-    return runWithTraceContext({ traceId: requestTraceId, spanId: apprSpanId, rootKind: "approval_resolution", clientRequestId }, async () => {
+    const approvalRes = await runWithTraceContext({ traceId: requestTraceId, spanId: apprSpanId, rootKind: "approval_resolution", clientRequestId }, async () => {
     if (requestDevice) {
       deps.toolGateway.ledger.updateApprovalDetails(id, { ...pending.details, resolvedByDevice: requestDevice });
       deps.db.appendAuditEvent({
@@ -1561,6 +1623,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     finalizeApprovalTrace("ok", { executionStatus: outcome.execution.status });
     return json({ outcome });
     });
+    return withTraceHeaders(approvalRes, requestTraceId);
   }
 
   if (deps.routines) {
@@ -1583,6 +1646,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       profile?: string; executor?: string; acpAgentId?: string; cwd?: string; hardBudget?: boolean;
       projectId?: string; taskKind?: string;
       handoffFromWorkSessionId?: string; nodeId?: string; nodePolicy?: string;
+      allowedPaths?: string[]; forbiddenPaths?: string[];
       allowRestrictedModelEgress?: boolean;
     }>(req);
     if (!b.title?.trim() || !b.goal?.trim()) return err("`title` and `goal` are required.");
@@ -1613,6 +1677,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       handoffFromWorkSessionId,
       nodeId: typeof b.nodeId === "string" ? b.nodeId : undefined,
       nodePolicy: typeof b.nodePolicy === "string" ? (b.nodePolicy as NodeExecutionPolicy) : undefined,
+      allowedPaths: Array.isArray(b.allowedPaths) ? b.allowedPaths.filter((x): x is string => typeof x === "string") : undefined,
+      forbiddenPaths: Array.isArray(b.forbiddenPaths) ? b.forbiddenPaths.filter((x): x is string => typeof x === "string") : undefined,
       callerScope: deps.gateway.getChannelDataScope("companion"),
       allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
     });
@@ -1720,7 +1786,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         });
         deps.traceStore?.finishRun(requestTraceId, "ok");
         deps.traceStore?.flush();
-        return json({ result });
+        return json({ result }, 200, { "X-Trace-Id": requestTraceId, "X-Mori-Trace-Id": requestTraceId });
       } catch (e) {
         deps.traceStore?.finishSpan({
           spanId: ctrlSpanId,
@@ -2035,10 +2101,10 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 
   // --- Phase 1.5 1C Cognitive Vault Docs, Conflict Resolution & Durable Right-Rail Prefs ---
   if (deps.cognitiveIndex && p === "/api/cognitive/docs" && m === "GET") {
-    deps.cognitiveIndex.syncFromVault();
+    const { docs: scannedDocs } = deps.cognitiveIndex.syncFromVaultAndListDocs();
     const kindFilter = url.searchParams.get("kind")?.trim();
     const vault = deps.cognitiveIndex.vault;
-    const docs = vault.scanAll()
+    const docs = scannedDocs
       .filter((d) => !kindFilter || d.kind === kindFilter)
       .map((d) => ({
         id: d.id, version: d.version, kind: d.kind, key: d.key, entityKey: d.entityKey,
@@ -2079,7 +2145,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       }
       return err(res.reason, 400);
     }
-    deps.cognitiveIndex.syncFromVault();
+    deps.cognitiveIndex.upsertDocument(res.document, { internalWrite: true });
     return json({
       document: {
         ...res.document,
@@ -2114,14 +2180,19 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   // --- Phase 2 Unified ACP External Coding Agent Executors ---
   if (deps.executorRouter) {
     if (p === "/api/settings/executors" && m === "GET") {
-      return json(deps.executorRouter.getSnapshot());
+      const forceRefresh = url.searchParams.get("refresh") === "true"
+        || url.searchParams.get("refresh") === "1"
+        || url.searchParams.get("force") === "1";
+      const includeAllStatuses = url.searchParams.get("includeAllStatuses") === "true"
+        || url.searchParams.get("includeAllStatuses") === "1";
+      return json(await deps.executorRouter.getSnapshotAsync({ includeAllStatuses, forceRefresh }));
     }
     if (p === "/api/settings/executors" && m === "PUT") {
       const patch = await readJson<Record<string, unknown>>(req);
       if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
         return err("Executor settings payload must be a JSON object.", 400);
       }
-      return json(deps.executorRouter.updateSettings(patch));
+      return json(await deps.executorRouter.updateSettingsAsync(patch));
     }
     const profileM = /^\/api\/settings\/executors\/profiles\/([^/]+)$/.exec(p);
     if (profileM && m === "PUT") {
@@ -2133,14 +2204,14 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
         return err("Profile update payload must be a JSON object.", 400);
       }
-      return json(deps.executorRouter.updateProfile(agentId as AcpAgentPresetId, patch));
+      return json(await deps.executorRouter.updateProfileAsync(agentId as AcpAgentPresetId, patch));
     }
     if ((p === "/api/settings/executors/acp/probe" || p === "/api/settings/executors/agy/probe") && m === "POST") {
       const body = await readJson<{ agentId?: string }>(req).catch(() => ({ agentId: undefined }));
       const agentId = body?.agentId && VALID_ACP_AGENT_IDS.has(body.agentId as AcpAgentPresetId)
         ? (body.agentId as AcpAgentPresetId)
         : undefined;
-      const acpStatus = deps.executorRouter.probeStatus(agentId);
+      const acpStatus = await deps.executorRouter.probeStatusAsync(agentId, { forceRefresh: true });
       return json({ acpStatus });
     }
   }
@@ -2153,7 +2224,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const body = req.headers.get("content-length") === "0"
       ? {}
       : await readJson<{ writeWiki?: boolean }>(req).catch(() => ({ writeWiki: false }));
-    return json(deps.acpCapabilityStore.refreshStatuses({ writeWiki: body?.writeWiki === true }));
+    return json(await deps.acpCapabilityStore.refreshStatusesAsync({ writeWiki: body?.writeWiki === true, forceRefresh: true }));
   }
 
   // --- Phase 2A: Offline Dreaming & Self-Evolution Control Plane ---
@@ -2521,20 +2592,72 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   return null;
 }
 
+const HTTP_SLOW_TRACE_THRESHOLD_MS = 500;
+
 export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response> {
   // Always generate server-side traceId; never trust client-supplied X-Trace-Id as primary key.
   const requestTraceId = newTraceId();
   const requestSpanId = newSpanId();
   const clientRequestId = extractClientRequestId(req);
+  const method = req.method.toUpperCase();
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+
+  const finalizeResponse = (res: Response, caughtErrorMessage?: string): Response => {
+    const existingTraceId = res.headers.get("X-Trace-Id");
+    if (existingTraceId) {
+      return withTraceHeaders(res, existingTraceId);
+    }
+    const durationMs = Math.max(0, Date.now() - startedAtMs);
+    const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    const isError = res.status >= 400;
+    const isSlow = durationMs >= HTTP_SLOW_TRACE_THRESHOLD_MS;
+    // Gate http_request traces to mutating routes, errors (>=400), or slow requests (>=500ms).
+    // Fast healthy reads emit 0 SQLite writes and never advertise phantom trace IDs missing from trace_runs.
+    if (deps.traceStore && (isMutating || isError || isSlow)) {
+      const endedAt = new Date().toISOString();
+      const status = isError ? "error" : "ok";
+      deps.traceStore.startRun({
+        traceId: requestTraceId,
+        rootKind: "http_request",
+        clientRequestId: clientRequestId ?? null,
+        startedAt,
+      });
+      deps.traceStore.startSpan({
+        spanId: requestSpanId,
+        traceId: requestTraceId,
+        kind: "http_request",
+        name: `${method} ${url.pathname}`,
+        status,
+        startedAt,
+        endedAt,
+        errorCode: isError ? `http_${res.status}` : null,
+        summary: {
+          method,
+          path: url.pathname,
+          status: res.status,
+          durationMs,
+          ...(isSlow ? { slow: true } : {}),
+          ...(caughtErrorMessage ? { error: caughtErrorMessage.slice(0, 240) } : {}),
+        },
+        priority: isError ? "critical" : "low",
+      });
+      deps.traceStore.finishRun(requestTraceId, status);
+      return withTraceHeaders(res, requestTraceId);
+    }
+    return res;
+  };
+
   return runWithTraceContext({ traceId: requestTraceId, spanId: requestSpanId, rootKind: "http_request", clientRequestId }, async () => {
     try {
       const res = (await handleCoreAndCapabilityRoutes(req, url, deps, requestTraceId))
         ?? (await handleMuseRoutes(req, url, deps))
         ?? err(`Unknown API route: ${req.method} ${url.pathname}`, 404);
-      return withTraceHeaders(res, requestTraceId);
+      return finalizeResponse(res);
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : String(error);
-      return withTraceHeaders(err(redactSecretString(rawMessage).value, 400), requestTraceId);
+      const safeMessage = redactSecretString(rawMessage).value;
+      return finalizeResponse(err(safeMessage, 400), safeMessage);
     }
   });
 }

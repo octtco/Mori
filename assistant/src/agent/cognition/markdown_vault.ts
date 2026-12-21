@@ -448,6 +448,32 @@ export class MarkdownVault {
   public readonly revocationsPath: string;
 
   private readonly syncOptions: MarkdownVaultSyncOptions;
+  private revocationsCache: {
+    exists: boolean;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    size: bigint;
+    ino: bigint;
+    list: RevocationTombstone[];
+    byItemId: Map<string, RevocationTombstone>;
+    sourceTombstoneByRef: Map<string, RevocationTombstone>;
+    itemDerivedTombstoneByRef: Map<string, RevocationTombstone>;
+  } | null = null;
+  private readonly fileCache = new Map<string, {
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    size: bigint;
+    ino: bigint;
+    doc: VaultDocument;
+  }>();
+  private readonly idToPath = new Map<string, string>();
+  private readonly dirListCache = new Map<string, {
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    ino: bigint;
+    files: string[];
+    subdirs: string[];
+  }>();
 
   constructor(public readonly dataDir: string, syncOptions: MarkdownVaultSyncOptions = {}) {
     this.syncOptions = syncOptions;
@@ -500,14 +526,71 @@ export class MarkdownVault {
     return path.join(this.rulesDir, `${safeId}.md`);
   }
 
-  public readRevocations(): RevocationTombstone[] {
-    if (!fs.existsSync(this.revocationsPath)) return [];
-    const out: RevocationTombstone[] = [];
+  private loadRevocationsCached() {
+    const st = fs.statSync(this.revocationsPath, { bigint: true, throwIfNoEntry: false });
+    if (!st) {
+      if (this.revocationsCache && !this.revocationsCache.exists) return this.revocationsCache;
+      this.revocationsCache = {
+        exists: false,
+        mtimeNs: 0n,
+        ctimeNs: 0n,
+        size: 0n,
+        ino: 0n,
+        list: [],
+        byItemId: new Map(),
+        sourceTombstoneByRef: new Map(),
+        itemDerivedTombstoneByRef: new Map(),
+      };
+      return this.revocationsCache;
+    }
+    if (
+      this.revocationsCache
+      && this.revocationsCache.exists
+      && this.revocationsCache.mtimeNs === st.mtimeNs
+      && this.revocationsCache.ctimeNs === st.ctimeNs
+      && this.revocationsCache.size === st.size
+      && this.revocationsCache.ino === st.ino
+    ) {
+      return this.revocationsCache;
+    }
+
+    const list: RevocationTombstone[] = [];
+    const byItemId = new Map<string, RevocationTombstone>();
+    const sourceTombstoneByRef = new Map<string, RevocationTombstone>();
+    const itemDerivedTombstoneByRef = new Map<string, RevocationTombstone>();
     for (const line of fs.readFileSync(this.revocationsPath, "utf8").split(/\r?\n/)) {
       if (!line.trim()) continue;
-      try { out.push(JSON.parse(line) as RevocationTombstone); } catch { /* skip partial tail */ }
+      try {
+        const t = JSON.parse(line) as RevocationTombstone;
+        list.push(t);
+        if (t.itemId && !byItemId.has(t.itemId)) byItemId.set(t.itemId, t);
+        const kind: "item" | "source" = t.scopeKind ?? (t.itemId.startsWith("source:") ? "source" : "item");
+        const targetMap = kind === "source" ? sourceTombstoneByRef : itemDerivedTombstoneByRef;
+        for (const r of t.sourceRefs ?? []) {
+          if (r && !r.startsWith("session:") && !targetMap.has(r)) {
+            targetMap.set(r, t);
+          }
+        }
+      } catch {
+        // Skip partial/malformed trailing line in revocations.jsonl.
+      }
     }
-    return out;
+    this.revocationsCache = {
+      exists: true,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      size: st.size,
+      ino: st.ino,
+      list,
+      byItemId,
+      sourceTombstoneByRef,
+      itemDerivedTombstoneByRef,
+    };
+    return this.revocationsCache;
+  }
+
+  public readRevocations(): RevocationTombstone[] {
+    return [...this.loadRevocationsCached().list];
   }
 
   public isRevoked(params: {
@@ -517,20 +600,26 @@ export class MarkdownVault {
     /** Only true for async `learning_outbox` replay checks (A10), NEVER for sibling documents or new explicit writes. */
     matchItemDerivedSources?: boolean;
   }): RevocationTombstone | null {
-    const tombstones = this.readRevocations();
-    const refSet = new Set((params.sourceRefs ?? []).filter((r) => Boolean(r) && !r.startsWith("session:")));
-    for (const t of tombstones) {
-      const kind: "item" | "source" = t.scopeKind ?? (t.itemId.startsWith("source:") ? "source" : "item");
-      if (params.itemId && t.itemId === params.itemId) return t;
-      if (kind === "source") {
-        // Source-level tombstones revoke items/jobs tied to that specific non-session sourceRef.
-        if (refSet.size > 0 && t.sourceRefs.some((r) => !r.startsWith("session:") && refSet.has(r))) return t;
-      } else {
-        if (params.itemId && params.contentHash && t.itemId === params.itemId && t.contentHash === params.contentHash) return t;
-        // A10: Prevent stale queued background learning jobs from re-deriving a revoked rule from the same message sourceRef
-        // WITHOUT ever revoking sibling items or blocking explicit user writes.
-        if (params.matchItemDerivedSources === true && !params.itemId && refSet.size > 0) {
-          if (t.sourceRefs.some((r) => !r.startsWith("session:") && refSet.has(r))) return t;
+    const cache = this.loadRevocationsCached();
+    if (cache.list.length === 0) return null;
+    if (params.itemId) {
+      const hit = cache.byItemId.get(params.itemId);
+      if (hit) return hit;
+    }
+    const refs = params.sourceRefs;
+    if (refs && refs.length > 0) {
+      for (const r of refs) {
+        if (!r || r.startsWith("session:")) continue;
+        const sourceHit = cache.sourceTombstoneByRef.get(r);
+        if (sourceHit) return sourceHit;
+      }
+      // A10: Prevent stale queued background learning jobs from re-deriving a revoked rule from the same message sourceRef
+      // WITHOUT ever revoking sibling items or blocking explicit user writes.
+      if (params.matchItemDerivedSources === true && !params.itemId) {
+        for (const r of refs) {
+          if (!r || r.startsWith("session:")) continue;
+          const derivedHit = cache.itemDerivedTombstoneByRef.get(r);
+          if (derivedHit) return derivedHit;
         }
       }
     }
@@ -547,6 +636,7 @@ export class MarkdownVault {
       fs.closeSync(fd);
     }
     fsyncDirectory(this.metaDir);
+    this.revocationsCache = null;
   }
 
   private saveItemSnapshot(itemId: string, version: number, rawContent: string): void {
@@ -571,48 +661,177 @@ export class MarkdownVault {
       .sort((a, b) => a.version - b.version);
   }
 
-  private walkMarkdownFiles(dir: string): string[] {
-    if (!fs.existsSync(dir)) return [];
-    const results: string[] = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        results.push(...this.walkMarkdownFiles(full));
-      } else if (entry.isFile() && entry.name.endsWith(".md") && !/\.conflict\.[^/]+\.md$/.test(entry.name)) {
-        results.push(full);
+  private applyPhysicalIsolationGuard(doc: VaultDocument, filePath: string): VaultDocument {
+    // Physical directory isolation guard: side_chats/<id>/ files can never escalate to global/project visibility.
+    const rel = path.relative(this.memoryDir, filePath).split(path.sep);
+    if (rel[0] === "side_chats" && doc.state !== "malformed") {
+      const expectedSideId = rel[1] && rel.length >= 3 ? rel[1] : null;
+      if (doc.visibility.kind !== "side_chat" || (expectedSideId && doc.visibility.id && sanitizeSegment(doc.visibility.id) !== expectedSideId)) {
+        return {
+          ...doc,
+          state: "paused_external_edit",
+          diagnostic: "Side-chat file visibility does not match its physical side_chats directory; paused pending confirmation.",
+        };
       }
     }
-    return results.sort();
+    return doc;
+  }
+
+  private invalidateDirChain(dirPath: string): void {
+    let cur = path.resolve(dirPath);
+    const root = path.resolve(this.memoryDir);
+    while (cur === root || cur.startsWith(`${root}${path.sep}`)) {
+      this.dirListCache.delete(cur);
+      if (cur === root) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+
+  private recordWrittenFile(filePath: string, doc?: VaultDocument): void {
+    this.invalidateDirChain(path.dirname(filePath));
+    const prev = this.fileCache.get(filePath);
+    this.fileCache.delete(filePath);
+    if (prev && doc && prev.doc.id !== doc.id && this.idToPath.get(prev.doc.id) === filePath) {
+      this.idToPath.delete(prev.doc.id);
+    }
+    if (doc) {
+      const guarded = this.applyPhysicalIsolationGuard(doc, filePath);
+      this.idToPath.set(guarded.id, filePath);
+      const st = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+      if (st && st.isFile() && !st.isSymbolicLink()) {
+        this.fileCache.set(filePath, {
+          mtimeNs: st.mtimeNs,
+          ctimeNs: st.ctimeNs,
+          size: st.size,
+          ino: st.ino,
+          doc: guarded,
+        });
+      }
+    }
+  }
+
+  private recordDeletedFile(filePath: string, itemId?: string): void {
+    this.invalidateDirChain(path.dirname(filePath));
+    const prev = this.fileCache.get(filePath);
+    this.fileCache.delete(filePath);
+    const id = itemId ?? prev?.doc.id;
+    if (id && this.idToPath.get(id) === filePath) {
+      this.idToPath.delete(id);
+    }
+  }
+
+  private readDocumentAtPath(filePath: string): VaultDocument | null {
+    const st = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile()) {
+      this.recordDeletedFile(filePath);
+      return null;
+    }
+    const cached = this.fileCache.get(filePath);
+    if (
+      cached
+      && cached.mtimeNs === st.mtimeNs
+      && cached.ctimeNs === st.ctimeNs
+      && cached.size === st.size
+      && cached.ino === st.ino
+    ) {
+      this.idToPath.set(cached.doc.id, filePath);
+      return cached.doc;
+    }
+    let raw: string;
+    try {
+      raw = fs.readFileSync(filePath, "utf8");
+    } catch {
+      this.recordDeletedFile(filePath);
+      return null;
+    }
+    const parsed = this.applyPhysicalIsolationGuard(parseVaultMarkdown(raw, filePath), filePath);
+    if (cached && cached.doc.id !== parsed.id && this.idToPath.get(cached.doc.id) === filePath) {
+      this.idToPath.delete(cached.doc.id);
+    }
+    this.fileCache.set(filePath, {
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      size: st.size,
+      ino: st.ino,
+      doc: parsed,
+    });
+    this.idToPath.set(parsed.id, filePath);
+    return parsed;
+  }
+
+  private walkMarkdownFiles(dir: string): string[] {
+    const st = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+      this.dirListCache.delete(dir);
+      return [];
+    }
+    let entry = this.dirListCache.get(dir);
+    if (!entry || entry.mtimeNs !== st.mtimeNs || entry.ctimeNs !== st.ctimeNs || entry.ino !== st.ino) {
+      const files: string[] = [];
+      const subdirs: string[] = [];
+      for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (dirent.isSymbolicLink()) continue;
+        const full = path.join(dir, dirent.name);
+        if (dirent.isDirectory()) {
+          subdirs.push(full);
+        } else if (dirent.isFile() && dirent.name.endsWith(".md") && !/\.conflict\.[^/]+\.md$/.test(dirent.name)) {
+          files.push(full);
+        }
+      }
+      files.sort();
+      subdirs.sort();
+      entry = { mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, files, subdirs };
+      this.dirListCache.set(dir, entry);
+    }
+
+    const results: string[] = [...entry.files];
+    for (const sub of entry.subdirs) {
+      results.push(...this.walkMarkdownFiles(sub));
+    }
+    return results.length > 1 ? results.sort() : results;
   }
 
   public scanAll(): VaultDocument[] {
     const roots = [this.rulesDir, this.sideChatsDir, this.wikiDir, this.notesDir, this.candidatesDir, this.skillsDir];
     const docs: VaultDocument[] = [];
+    const seenPaths = new Set<string>();
     for (const root of roots) {
       for (const filePath of this.walkMarkdownFiles(root)) {
-        const raw = fs.readFileSync(filePath, "utf8");
-        const doc = parseVaultMarkdown(raw, filePath);
-        // Physical directory isolation guard: side_chats/<id>/ files can never escalate to global/project visibility.
-        const rel = path.relative(this.memoryDir, filePath).split(path.sep);
-        if (rel[0] === "side_chats" && doc.state !== "malformed") {
-          const expectedSideId = rel[1] && rel.length >= 3 ? rel[1] : null;
-          if (doc.visibility.kind !== "side_chat" || (expectedSideId && doc.visibility.id && sanitizeSegment(doc.visibility.id) !== expectedSideId)) {
-            docs.push({
-              ...doc,
-              state: "paused_external_edit",
-              diagnostic: "Side-chat file visibility does not match its physical side_chats directory; paused pending confirmation.",
-            });
-            continue;
-          }
+        seenPaths.add(filePath);
+        const doc = this.readDocumentAtPath(filePath);
+        if (doc) docs.push(doc);
+      }
+    }
+    // Prune deleted paths from caches so memory stays bounded.
+    for (const cachedPath of Array.from(this.fileCache.keys())) {
+      if (!seenPaths.has(cachedPath)) {
+        const oldDoc = this.fileCache.get(cachedPath)?.doc;
+        this.fileCache.delete(cachedPath);
+        if (oldDoc && this.idToPath.get(oldDoc.id) === cachedPath) {
+          this.idToPath.delete(oldDoc.id);
         }
-        docs.push(doc);
       }
     }
     return docs;
   }
 
-  public readDocumentById(itemId: string): VaultDocument | null {
+  public readDocumentById(itemId: string, filePathHint?: string): VaultDocument | null {
+    const normalizedHint = filePathHint?.trim();
+    if (normalizedHint) {
+      const resolvedHint = path.resolve(normalizedHint);
+      if (resolvedHint.startsWith(`${this.memoryDir}${path.sep}`)) {
+        const hintedDoc = this.readDocumentAtPath(resolvedHint);
+        if (hintedDoc && hintedDoc.id === itemId) return hintedDoc;
+      }
+    }
+    const indexedPath = this.idToPath.get(itemId);
+    if (indexedPath) {
+      const cachedDoc = this.readDocumentAtPath(indexedPath);
+      if (cachedDoc && cachedDoc.id === itemId) return cachedDoc;
+      this.idToPath.delete(itemId);
+    }
     return this.scanAll().find((d) => d.id === itemId) ?? null;
   }
 
@@ -708,6 +927,7 @@ export class MarkdownVault {
       const serialized = serializeVaultMarkdown(nextDoc);
       atomicWriteFile(existing.filePath, serialized);
       const writtenDoc: VaultDocument = { ...nextDoc, filePath: existing.filePath, contentHash: sha256(serialized), diagnostic: null };
+      this.recordWrittenFile(existing.filePath, writtenDoc);
       this.emitMutation({ action: "upsert", docId: writtenDoc.id, kind: writtenDoc.kind, version: writtenDoc.version, state: writtenDoc.state, contentHash: writtenDoc.contentHash, unchanged: false, sourceRefs: writtenDoc.sourceRefs });
       return {
         ok: true,
@@ -729,6 +949,7 @@ export class MarkdownVault {
     const serialized = serializeVaultMarkdown(createdDoc);
     atomicWriteFile(filePath, serialized);
     const writtenCreated: VaultDocument = { ...createdDoc, filePath, contentHash: sha256(serialized), diagnostic: null };
+    this.recordWrittenFile(filePath, writtenCreated);
     this.emitMutation({ action: "upsert", docId: writtenCreated.id, kind: writtenCreated.kind, version: writtenCreated.version, state: writtenCreated.state, contentHash: writtenCreated.contentHash, unchanged: false, sourceRefs: writtenCreated.sourceRefs });
     return {
       ok: true,
@@ -832,6 +1053,7 @@ export class MarkdownVault {
     const serialized = serializeVaultMarkdown(stamped);
     atomicWriteFile(filePath, serialized);
     const written: VaultDocument = { ...stamped, filePath, contentHash: sha256(serialized), diagnostic: null };
+    this.recordWrittenFile(filePath, written);
     this.emitMutation({ action: "upsert", docId: written.id, kind: written.kind, version: written.version, state: written.state, contentHash: written.contentHash, unchanged: false, sourceRefs: written.sourceRefs });
     return {
       ok: true,
@@ -1453,6 +1675,7 @@ export class MarkdownVault {
     };
     this.appendRevocation(tombstone);
     try { if (fs.existsSync(existing.filePath)) fs.unlinkSync(existing.filePath); } catch { /* already gone */ }
+    this.recordDeletedFile(existing.filePath, existing.id);
     const snapDir = path.join(this.historyDir, sanitizeSegment(existing.id));
     if (fs.existsSync(snapDir)) fs.rmSync(snapDir, { recursive: true, force: true });
     this.emitMutation({ action: "revoke", docId: existing.id, kind: existing.kind, version: existing.version, contentHash: existing.contentHash, sourceRefs: existing.sourceRefs, reason });
@@ -1478,6 +1701,7 @@ export class MarkdownVault {
 
     if (remainingRefs.length === 0 || doc.kind !== "episode") {
       try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
+      this.recordDeletedFile(doc.filePath, doc.id);
       if (fs.existsSync(snapDir)) {
         purgedSnapshots += fs.readdirSync(snapDir).length;
         fs.rmSync(snapDir, { recursive: true, force: true });
@@ -1508,6 +1732,7 @@ export class MarkdownVault {
       nextLastEventAt = promotedDate;
     } else if (nextCurrent.length === 0 && nextHistory.length === 0) {
       try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
+      this.recordDeletedFile(doc.filePath, doc.id);
       if (fs.existsSync(snapDir)) {
         purgedSnapshots += fs.readdirSync(snapDir).length;
         fs.rmSync(snapDir, { recursive: true, force: true });
@@ -1530,7 +1755,9 @@ export class MarkdownVault {
       supersedes: `${doc.id}@${doc.version}`,
       updatedAt: new Date().toISOString(),
     }, doc.contentHash);
-    atomicWriteFile(doc.filePath, serializeVaultMarkdown(nextDoc));
+    const serializedRewritten = serializeVaultMarkdown(nextDoc);
+    atomicWriteFile(doc.filePath, serializedRewritten);
+    this.recordWrittenFile(doc.filePath, { ...nextDoc, filePath: doc.filePath, contentHash: sha256(serializedRewritten), diagnostic: null });
 
     if (fs.existsSync(snapDir)) {
       for (const f of fs.readdirSync(snapDir)) {
@@ -1625,6 +1852,7 @@ export class MarkdownVault {
     for (const doc of this.scanAll()) {
       if (revokedItemIds.has(doc.id)) {
         try { if (fs.existsSync(doc.filePath)) { fs.unlinkSync(doc.filePath); scrubbedFiles += 1; } } catch { /* ignore */ }
+        this.recordDeletedFile(doc.filePath, doc.id);
         const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
         if (fs.existsSync(snapDir)) {
           scrubbedSnapshots += fs.readdirSync(snapDir).length;
@@ -1708,6 +1936,7 @@ export class MarkdownVault {
     const local = this.readDocumentById(parsed.id) ?? (fs.existsSync(targetPath) ? parseVaultMarkdown(fs.readFileSync(targetPath, "utf8"), targetPath) : null);
     if (!local) {
       atomicWriteFile(targetPath, remoteRaw);
+      this.recordWrittenFile(targetPath, parsed);
       return { status: "imported", filePath: targetPath };
     }
     if (local.contentHash === remoteHash) {
@@ -1740,6 +1969,7 @@ export class MarkdownVault {
       const diskRaw = fs.existsSync(local.filePath) ? fs.readFileSync(local.filePath, "utf8") : null;
       if (diskRaw !== null) this.saveItemSnapshot(local.id, local.version, diskRaw);
       atomicWriteFile(local.filePath, remoteRaw);
+      this.recordWrittenFile(local.filePath, { ...parsed, filePath: local.filePath });
       return { status: "fast_forward", filePath: local.filePath };
     }
 
@@ -1894,7 +2124,9 @@ export class MarkdownVault {
       }
       atomicWriteFile(baseFull, conflictRaw);
       fs.unlinkSync(conflictFull);
-      return { ok: true, resolvedDoc: parseVaultMarkdown(conflictRaw, baseFull) };
+      const resolved = parseVaultMarkdown(conflictRaw, baseFull);
+      this.recordWrittenFile(baseFull, resolved);
+      return { ok: true, resolvedDoc: resolved };
     }
 
     // save_merged

@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import type { BudgetCapMode, ExecutorCapabilities, NodeExecutionPolicy, WorkHandoffContext } from "../../../types.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
+import { getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
+import type { TraceStore } from "../../observability/trace_store.ts";
 import type { DeviceNodeHub } from "../device_node_hub.ts";
 import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId } from "./acp_registry.ts";
 
@@ -26,6 +28,7 @@ export interface RemoteTaskExecutionResult extends TaskExecutionResult {
 export interface RemoteNodeExecutorOptions {
   defaultTimeoutMs?: number;
   steerTimeoutMs?: number;
+  traceStore?: TraceStore;
 }
 
 interface ParsedRemoteTaskSpec {
@@ -184,8 +187,61 @@ export class RemoteNodeExecutor implements TaskExecutor {
     }
 
     const workSessionId = request.workSession.id;
+    const taskRevision = request.workSession.taskRevision ?? 1;
     const taskId = `rtask_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     this.activeTaskBySession.set(workSessionId, { taskId, nodeId: route.targetNodeId });
+
+    const traceStore = this.options.traceStore;
+    const activeTrace = getCurrentTraceContext();
+    let traceId = activeTrace?.traceId ?? null;
+    const parentSpanId = activeTrace?.spanId ?? null;
+    let ownsRun = false;
+    if (traceStore && !traceId) {
+      traceId = traceStore.startRun({
+        rootKind: "user_turn",
+        sessionId: workSessionId,
+        taskId: workSessionId,
+        taskRevision,
+      }).traceId;
+      ownsRun = true;
+    }
+    const remoteSpanId = traceStore && traceId ? newSpanId() : null;
+    if (traceStore && traceId && remoteSpanId) {
+      traceStore.startSpan({
+        spanId: remoteSpanId,
+        traceId,
+        parentSpanId,
+        kind: "remote_acp_dispatch",
+        name: `remote.acp.dispatch.${route.targetNodeId}`,
+        status: "running",
+        sessionId: workSessionId,
+        taskId: workSessionId,
+        taskRevision,
+        attemptId: request.attemptId ?? null,
+        summary: {
+          remoteTaskId: taskId,
+          nodeId: route.targetNodeId,
+          agentId: resolvedAgentId ?? null,
+          nodePolicy,
+          hasHandoffContext: Boolean(request.handoffContext ?? spec.handoffContext),
+        },
+      });
+    }
+    const finishRemoteSpan = (
+      status: "ok" | "error" | "aborted",
+      errorCode: string | null,
+      summaryPatch: Record<string, unknown>,
+    ) => {
+      if (!traceStore || !traceId || !remoteSpanId) return;
+      traceStore.finishSpan({
+        spanId: remoteSpanId,
+        traceId,
+        status,
+        errorCode,
+        summaryPatch,
+      });
+      if (ownsRun) traceStore.finishRun(traceId, status);
+    };
 
     try {
       const outcome = await this.hub.dispatchTask(
@@ -221,6 +277,14 @@ export class RemoteNodeExecutor implements TaskExecutor {
       );
 
       if (outcome.disconnected) {
+        const errMsg = outcome.error || `Remote node '${route.targetNodeId}' disconnected mid-task.`;
+        finishRemoteSpan("aborted", "remote_node_disconnected", {
+          remoteTaskId: taskId,
+          nodeId: route.targetNodeId,
+          agentId: outcome.agentId ?? resolvedAgentId ?? null,
+          disconnected: true,
+          error: errMsg.slice(0, 300),
+        });
         return {
           outputText: outcome.outputText || "",
           toolExecutions: [],
@@ -229,9 +293,23 @@ export class RemoteNodeExecutor implements TaskExecutor {
           waitingForNodeId: route.targetNodeId,
           nodeId: route.targetNodeId,
           agentId: outcome.agentId ?? resolvedAgentId ?? null,
-          error: outcome.error || `Remote node '${route.targetNodeId}' disconnected mid-task.`,
+          error: errMsg,
         };
       }
+
+      const spanStatus: "ok" | "error" | "aborted" = outcome.error
+        ? "error"
+        : outcome.aborted
+          ? "aborted"
+          : "ok";
+      finishRemoteSpan(spanStatus, outcome.error ? "remote_acp_error" : null, {
+        remoteTaskId: taskId,
+        nodeId: outcome.nodeId,
+        agentId: outcome.agentId ?? resolvedAgentId ?? null,
+        stopReason: outcome.stopReason ?? null,
+        changedFilesCount: outcome.changedFiles?.length ?? 0,
+        error: outcome.error ? outcome.error.slice(0, 300) : null,
+      });
 
       return {
         outputText: outcome.outputText,
@@ -249,6 +327,15 @@ export class RemoteNodeExecutor implements TaskExecutor {
         ...(outcome.diffSummary !== undefined ? { diffSummary: outcome.diffSummary } : {}),
         ...(outcome.externalUsage !== undefined ? { externalUsage: outcome.externalUsage } : {}),
       };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      finishRemoteSpan("error", "remote_acp_exception", {
+        remoteTaskId: taskId,
+        nodeId: route.targetNodeId,
+        agentId: resolvedAgentId ?? null,
+        error: msg.slice(0, 300),
+      });
+      throw err;
     } finally {
       const current = this.activeTaskBySession.get(workSessionId);
       if (current?.taskId === taskId) {

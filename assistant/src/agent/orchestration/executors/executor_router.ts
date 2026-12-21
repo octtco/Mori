@@ -4,13 +4,31 @@ import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "..
 import type { DeviceNodeHub } from "../device_node_hub.ts";
 import { AcpExecutor, type AcpEffortLevel, type AcpExecutionMode } from "./acp_executor.ts";
 import {
-  ALL_ACP_AGENT_IDS, createDefaultAcpAgentProfile, createDefaultAcpProfiles, DEFAULT_ACP_NODE_ID,
-  detectSensitiveAcpArgs, listAcpAgentPresets, parseArgsString, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
-  type AcpAgentPresetId, type AcpAgentPresetMeta, type AcpAgentProfile, type AcpAgentStatus,
+  ALL_ACP_AGENT_IDS, clearAcpProbeCache, createDefaultAcpAgentProfile, createDefaultAcpProfiles,
+  DEFAULT_ACP_NODE_ID, DEFAULT_ACP_PROBE_CACHE_TTL_MS, detectSensitiveAcpArgs, getAcpAgentPreset, listAcpAgentPresets,
+  parseArgsString, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
+  type AcpAgentPresetId, type AcpAgentPresetMeta, type AcpAgentProfile, type AcpAgentStatus, type AcpAuthStatus,
 } from "./acp_registry.ts";
 import { RemoteNodeExecutor } from "./remote_node_executor.ts";
 
 export type CodingExecutorId = "internal" | "acp";
+export type AcpAgentHealthState = "healthy" | "degraded" | "circuit_open";
+
+export interface AcpAgentRoutingHealth {
+  nodeId: string;
+  agentId: AcpAgentPresetId;
+  enabled: boolean;
+  available: boolean;
+  authenticated: boolean;
+  authStatus: AcpAuthStatus;
+  ready: boolean;
+  health: AcpAgentHealthState;
+  consecutiveFailures: number;
+  lastError: string | null;
+  wikiUnavailable?: boolean;
+  totalRuns: number;
+  completedRuns: number;
+}
 
 export interface ExternalExecutorSettings {
   codingExecutor: CodingExecutorId;
@@ -318,7 +336,11 @@ export class WorkExecutorRouter implements TaskExecutor {
   };
 
   private readonly activeBySession = new Map<string, TaskExecutor>();
-  private readonly cachedStatuses = new Map<AcpAgentPresetId, AcpAgentStatus>();
+  private readonly cachedStatuses = new Map<AcpAgentPresetId, { status: AcpAgentStatus; cachedAtMs: number }>();
+  private readonly statusCacheTtlMs: number;
+  private backgroundRefreshPromise: Promise<void> | null = null;
+  private capabilityResolver?: () => ReadonlyMap<string, AcpAgentRoutingHealth>;
+  private readonly onSettingsChangedListeners: Array<() => void> = [];
   private readonly defaultCodingExecutor: CodingExecutorId;
   private readonly deviceNodeHub?: DeviceNodeHub;
   public readonly remoteNodeExecutor?: RemoteNodeExecutor;
@@ -327,12 +349,115 @@ export class WorkExecutorRouter implements TaskExecutor {
     private readonly db: KernelDatabase,
     private readonly internalExecutor: TaskExecutor,
     public readonly acpExecutor: AcpExecutor,
-    options: { defaultCodingExecutor?: CodingExecutorId; deviceNodeHub?: DeviceNodeHub } = {},
+    options: { defaultCodingExecutor?: CodingExecutorId; deviceNodeHub?: DeviceNodeHub; statusCacheTtlMs?: number } = {},
   ) {
     this.defaultCodingExecutor = options.defaultCodingExecutor ?? "internal";
     this.deviceNodeHub = options.deviceNodeHub;
-    this.remoteNodeExecutor = options.deviceNodeHub ? new RemoteNodeExecutor(options.deviceNodeHub) : undefined;
+    this.statusCacheTtlMs = Math.max(1_000, options.statusCacheTtlMs ?? DEFAULT_ACP_PROBE_CACHE_TTL_MS);
+    this.remoteNodeExecutor = options.deviceNodeHub
+      ? new RemoteNodeExecutor(options.deviceNodeHub, { traceStore: this.acpExecutor.getTraceStore() })
+      : undefined;
     this.syncAcpConfig();
+  }
+
+  public setCapabilityResolver(resolver: () => ReadonlyMap<string, AcpAgentRoutingHealth>): void {
+    this.capabilityResolver = resolver;
+  }
+
+  public setOnSettingsChanged(listener: () => void): void {
+    this.onSettingsChangedListeners.push(listener);
+  }
+
+  private notifySettingsChanged(): void {
+    for (const listener of this.onSettingsChangedListeners) {
+      try {
+        listener();
+      } catch {
+        // Cache invalidation listeners are fail-open.
+      }
+    }
+  }
+
+  public invalidateStatusCache(agentId?: AcpAgentPresetId): void {
+    if (agentId) {
+      this.cachedStatuses.delete(agentId);
+      clearAcpProbeCache(agentId);
+    } else {
+      this.cachedStatuses.clear();
+      clearAcpProbeCache();
+    }
+  }
+
+  private storeCachedStatus(agentId: AcpAgentPresetId, status: AcpAgentStatus, nowMs = Date.now()): void {
+    this.cachedStatuses.set(agentId, { status, cachedAtMs: nowMs });
+  }
+
+  private getFreshCachedStatus(agentId: AcpAgentPresetId, nowMs = Date.now()): AcpAgentStatus | null {
+    const entry = this.cachedStatuses.get(agentId);
+    if (!entry) return null;
+    if (nowMs - entry.cachedAtMs >= this.statusCacheTtlMs) return null;
+    return entry.status;
+  }
+
+  private getAnyCachedStatus(agentId: AcpAgentPresetId): AcpAgentStatus | null {
+    return this.cachedStatuses.get(agentId)?.status ?? null;
+  }
+
+  private seedStatusesFromPersistedCards(
+    settings: ExternalExecutorSettings,
+  ): Record<AcpAgentPresetId, AcpAgentStatus> | null {
+    const raw = this.db.getState("acp_capability_cards_v1");
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { cards?: Record<string, Record<string, unknown>> };
+      const cards = parsed.cards;
+      if (!cards || typeof cards !== "object") return null;
+      const out = {} as Record<AcpAgentPresetId, AcpAgentStatus>;
+      let matched = 0;
+      for (const id of ALL_ACP_AGENT_IDS) {
+        const profile = settings.acpProfiles[id];
+        const nodeId = (profile?.nodeId ?? "").trim() || DEFAULT_ACP_NODE_ID;
+        const card = cards[`${nodeId}::${id}`] ?? cards[`${DEFAULT_ACP_NODE_ID}::${id}`];
+        if (!card || typeof card !== "object") return null;
+        const available = Boolean(card.available);
+        const authenticated = Boolean(card.authenticated);
+        const rawAuth = card.authStatus;
+        const authStatus: AcpAuthStatus = rawAuth === "verified" || rawAuth === "unverified_binary_only" || rawAuth === "unauthenticated"
+          ? rawAuth
+          : (authenticated ? "verified" : "unauthenticated");
+        const preset = getAcpAgentPreset(id);
+        out[id] = {
+          agentId: id,
+          displayName: preset.displayName,
+          protocol: preset.protocol,
+          available,
+          authenticated,
+          authStatus,
+          binaryPath: typeof card.binaryPath === "string" ? card.binaryPath : null,
+          version: typeof card.version === "string" ? card.version : null,
+          commandPreview: typeof card.commandPreview === "string" ? card.commandPreview : "",
+          detail: typeof card.detail === "string" ? card.detail : "",
+          installCommand: preset.installCommand,
+        };
+        matched += 1;
+      }
+      return matched === ALL_ACP_AGENT_IDS.length ? out : null;
+    } catch {
+      // Ignore corrupt persisted capability cards during cold-start cache seed.
+      return null;
+    }
+  }
+
+  private triggerBackgroundRefresh(): void {
+    if (this.backgroundRefreshPromise) return;
+    this.backgroundRefreshPromise = this.probeAllStatusesAsync({ forceRefresh: true })
+      .then(() => undefined)
+      .catch(() => {
+        // Background status refresh is best-effort.
+      })
+      .finally(() => {
+        this.backgroundRefreshPromise = null;
+      });
   }
 
   public get budgetCapMode(): BudgetCapMode {
@@ -361,7 +486,10 @@ export class WorkExecutorRouter implements TaskExecutor {
     return { ...settings.acpProfiles[agentId] };
   }
 
-  public updateProfile(agentId: AcpAgentPresetId, patch: Partial<AcpAgentProfile>): ExecutorSettingsSnapshot {
+  private applyProfileUpdate(agentId: AcpAgentPresetId, patch: Partial<AcpAgentProfile>): {
+    next: ExternalExecutorSettings;
+    updatedProfile: AcpAgentProfile;
+  } {
     if (!VALID_ACP_AGENT_IDS.has(agentId)) {
       throw new Error(`Unsupported acpAgentId: ${String(agentId)}`);
     }
@@ -381,8 +509,8 @@ export class WorkExecutorRouter implements TaskExecutor {
     });
     this.db.setState(STATE_KEY, JSON.stringify(next));
     this.syncAcpConfig(next);
-    const probed = this.acpExecutor.checkStatus(agentId);
-    this.cachedStatuses.set(agentId, probed);
+    this.invalidateStatusCache(agentId);
+    this.notifySettingsChanged();
     this.db.appendAuditEvent({
       eventType: "settings.acp_profile_updated",
       actor: "user",
@@ -400,13 +528,28 @@ export class WorkExecutorRouter implements TaskExecutor {
         timeoutSec: updatedProfile.timeoutSec,
       },
     });
+    return { next, updatedProfile };
+  }
+
+  public updateProfile(agentId: AcpAgentPresetId, patch: Partial<AcpAgentProfile>): ExecutorSettingsSnapshot {
+    this.applyProfileUpdate(agentId, patch);
+    const probed = this.acpExecutor.checkStatus(agentId);
+    this.storeCachedStatus(agentId, probed);
     return this.getSnapshot();
   }
 
-  public updateSettings(patch: Record<string, unknown>): ExecutorSettingsSnapshot {
+  public async updateProfileAsync(agentId: AcpAgentPresetId, patch: Partial<AcpAgentProfile>): Promise<ExecutorSettingsSnapshot> {
+    this.applyProfileUpdate(agentId, patch);
+    await this.probeStatusAsync(agentId, { forceRefresh: true });
+    return this.getSnapshotAsync();
+  }
+
+  private applySettingsUpdate(patch: Record<string, unknown>): ExternalExecutorSettings {
     const next = sanitizeSettings(patch, this.getSettings());
     this.db.setState(STATE_KEY, JSON.stringify(next));
     this.syncAcpConfig(next);
+    this.invalidateStatusCache();
+    this.notifySettingsChanged();
     this.db.appendAuditEvent({
       eventType: "settings.executors_updated",
       actor: "user",
@@ -423,7 +566,17 @@ export class WorkExecutorRouter implements TaskExecutor {
         acpIdleTtlSec: next.acpIdleTtlSec,
       },
     });
+    return next;
+  }
+
+  public updateSettings(patch: Record<string, unknown>): ExecutorSettingsSnapshot {
+    this.applySettingsUpdate(patch);
     return this.getSnapshot();
+  }
+
+  public async updateSettingsAsync(patch: Record<string, unknown>): Promise<ExecutorSettingsSnapshot> {
+    this.applySettingsUpdate(patch);
+    return this.getSnapshotAsync({ forceRefresh: true });
   }
 
   private syncAcpConfig(settings = this.getSettings()): void {
@@ -447,7 +600,26 @@ export class WorkExecutorRouter implements TaskExecutor {
     this.syncAcpConfig(settings);
     const targetId = agentId ?? settings.acpAgentId;
     const status = this.acpExecutor.checkStatus(targetId);
-    this.cachedStatuses.set(targetId, status);
+    this.storeCachedStatus(targetId, status);
+    return status;
+  }
+
+  public async probeStatusAsync(
+    agentId?: AcpAgentPresetId,
+    options: { forceRefresh?: boolean } = {},
+  ): Promise<AcpAgentStatus> {
+    const settings = this.getSettings();
+    this.syncAcpConfig(settings);
+    const targetId = agentId ?? settings.acpAgentId;
+    if (!options.forceRefresh) {
+      const fresh = this.getFreshCachedStatus(targetId);
+      if (fresh) return fresh;
+    }
+    const status = await this.acpExecutor.checkStatusAsync(targetId, {
+      forceRefresh: options.forceRefresh,
+      cacheTtlMs: this.statusCacheTtlMs,
+    });
+    this.storeCachedStatus(targetId, status);
     return status;
   }
 
@@ -455,39 +627,54 @@ export class WorkExecutorRouter implements TaskExecutor {
     const settings = this.getSettings();
     this.syncAcpConfig(settings);
     const out = {} as Record<AcpAgentPresetId, AcpAgentStatus>;
+    const nowMs = Date.now();
     for (const id of ALL_ACP_AGENT_IDS) {
       const status = this.acpExecutor.checkStatus(id);
-      this.cachedStatuses.set(id, status);
+      this.storeCachedStatus(id, status, nowMs);
       out[id] = status;
     }
     return out;
   }
 
-  private getCachedAllStatuses(): Record<AcpAgentPresetId, AcpAgentStatus> | undefined {
+  public async probeAllStatusesAsync(
+    options: { forceRefresh?: boolean } = {},
+  ): Promise<Record<AcpAgentPresetId, AcpAgentStatus>> {
+    const settings = this.getSettings();
+    this.syncAcpConfig(settings);
+    if (!options.forceRefresh) {
+      const freshAll = this.getCachedAllStatuses(true);
+      if (freshAll) return freshAll;
+    }
+    const statuses = await this.acpExecutor.checkAllStatusesAsync({
+      forceRefresh: options.forceRefresh,
+      cacheTtlMs: this.statusCacheTtlMs,
+    });
+    const nowMs = Date.now();
     for (const id of ALL_ACP_AGENT_IDS) {
-      if (!this.cachedStatuses.has(id)) return undefined;
+      this.storeCachedStatus(id, statuses[id], nowMs);
+    }
+    return statuses;
+  }
+
+  private getCachedAllStatuses(requireFresh = false): Record<AcpAgentPresetId, AcpAgentStatus> | undefined {
+    const nowMs = Date.now();
+    for (const id of ALL_ACP_AGENT_IDS) {
+      const entry = this.cachedStatuses.get(id);
+      if (!entry) return undefined;
+      if (requireFresh && nowMs - entry.cachedAtMs >= this.statusCacheTtlMs) return undefined;
     }
     const out = {} as Record<AcpAgentPresetId, AcpAgentStatus>;
     for (const id of ALL_ACP_AGENT_IDS) {
-      out[id] = this.cachedStatuses.get(id)!;
+      out[id] = this.cachedStatuses.get(id)!.status;
     }
     return out;
   }
 
-  public getSnapshot(options: { includeAllStatuses?: boolean } = {}): ExecutorSettingsSnapshot {
-    const settings = this.getSettings();
-    this.syncAcpConfig(settings);
-    const acpStatuses = options.includeAllStatuses
-      ? this.probeAllStatuses()
-      : (() => {
-          const activeStatus = this.acpExecutor.checkStatus(settings.acpAgentId);
-          this.cachedStatuses.set(settings.acpAgentId, activeStatus);
-          return this.getCachedAllStatuses();
-        })();
-    const acpStatus = acpStatuses
-      ? acpStatuses[settings.acpAgentId]
-      : this.cachedStatuses.get(settings.acpAgentId) ?? this.acpExecutor.checkStatus(settings.acpAgentId);
-
+  private buildSnapshot(
+    settings: ExternalExecutorSettings,
+    acpStatus: AcpAgentStatus,
+    acpStatuses?: Record<AcpAgentPresetId, AcpAgentStatus>,
+  ): ExecutorSettingsSnapshot {
     return {
       settings,
       acpStatus,
@@ -510,6 +697,79 @@ export class WorkExecutorRouter implements TaskExecutor {
     };
   }
 
+  public getSnapshot(options: { includeAllStatuses?: boolean } = {}): ExecutorSettingsSnapshot {
+    const settings = this.getSettings();
+    this.syncAcpConfig(settings);
+    const acpStatuses = options.includeAllStatuses
+      ? this.probeAllStatuses()
+      : (() => {
+          const activeStatus = this.acpExecutor.checkStatus(settings.acpAgentId);
+          this.storeCachedStatus(settings.acpAgentId, activeStatus);
+          return this.getCachedAllStatuses(false);
+        })();
+    const acpStatus = acpStatuses
+      ? acpStatuses[settings.acpAgentId]
+      : this.getAnyCachedStatus(settings.acpAgentId) ?? this.acpExecutor.checkStatus(settings.acpAgentId);
+    return this.buildSnapshot(settings, acpStatus, acpStatuses);
+  }
+
+  /**
+   * Non-blocking snapshot getter for HTTP/background paths:
+   * - Fresh 60s TTL cache returns immediately (`< 1ms`).
+   * - Expired cache (or persisted capability cards on cold start) returns immediately and refreshes asynchronously in background.
+   * - Cold start without persisted cards awaits async `Bun.spawn` probing and populates the 60s cache.
+   */
+  public async getSnapshotAsync(
+    options: { includeAllStatuses?: boolean; forceRefresh?: boolean } = {},
+  ): Promise<ExecutorSettingsSnapshot> {
+    const settings = this.getSettings();
+    this.syncAcpConfig(settings);
+
+    if (options.includeAllStatuses) {
+      if (!options.forceRefresh) {
+        const freshAll = this.getCachedAllStatuses(true);
+        if (freshAll) {
+          return this.buildSnapshot(settings, freshAll[settings.acpAgentId], freshAll);
+        }
+        const staleAll = this.getCachedAllStatuses(false);
+        if (staleAll) {
+          this.triggerBackgroundRefresh();
+          return this.buildSnapshot(settings, staleAll[settings.acpAgentId], staleAll);
+        }
+        const seeded = this.seedStatusesFromPersistedCards(settings);
+        if (seeded) {
+          const staleStamp = Date.now() - this.statusCacheTtlMs;
+          for (const id of ALL_ACP_AGENT_IDS) {
+            this.storeCachedStatus(id, seeded[id], staleStamp);
+          }
+          this.triggerBackgroundRefresh();
+          return this.buildSnapshot(settings, seeded[settings.acpAgentId], seeded);
+        }
+      }
+      const probedAll = await this.probeAllStatusesAsync({ forceRefresh: options.forceRefresh });
+      return this.buildSnapshot(settings, probedAll[settings.acpAgentId], probedAll);
+    }
+
+    let activeStatus: AcpAgentStatus;
+    if (!options.forceRefresh) {
+      const freshActive = this.getFreshCachedStatus(settings.acpAgentId);
+      if (freshActive) {
+        activeStatus = freshActive;
+      } else {
+        const staleActive = this.getAnyCachedStatus(settings.acpAgentId);
+        if (staleActive) {
+          activeStatus = staleActive;
+          this.triggerBackgroundRefresh();
+        } else {
+          activeStatus = await this.probeStatusAsync(settings.acpAgentId, { forceRefresh: false });
+        }
+      }
+    } else {
+      activeStatus = await this.probeStatusAsync(settings.acpAgentId, { forceRefresh: true });
+    }
+    return this.buildSnapshot(settings, activeStatus, this.getCachedAllStatuses(false));
+  }
+
   private resolveTargetAcpAgentId(
     settings: ExternalExecutorSettings,
     explicitExecutor?: string,
@@ -522,7 +782,63 @@ export class WorkExecutorRouter implements TaskExecutor {
     if (explicitExecutor && VALID_ACP_AGENT_IDS.has(explicitExecutor as AcpAgentPresetId)) {
       return explicitExecutor as AcpAgentPresetId;
     }
-    return settings.acpAgentId;
+
+    const defaultAgent = settings.acpAgentId;
+    const healthMap = this.capabilityResolver?.();
+    if (!healthMap || healthMap.size === 0) {
+      return defaultAgent;
+    }
+
+    const getLocalCard = (id: AcpAgentPresetId): AcpAgentRoutingHealth | undefined => {
+      const profile = settings.acpProfiles[id];
+      const nodeId = (profile?.nodeId ?? "").trim() || DEFAULT_ACP_NODE_ID;
+      return healthMap.get(`${nodeId}::${id}`) ?? healthMap.get(`${DEFAULT_ACP_NODE_ID}::${id}`);
+    };
+
+    const defaultProfile = settings.acpProfiles[defaultAgent];
+    const defaultCard = getLocalCard(defaultAgent);
+    const defaultHealthy = Boolean(
+      defaultProfile?.enabled !== false
+      && defaultCard
+      && defaultCard.enabled
+      && defaultCard.ready
+      && defaultCard.health === "healthy"
+      && !defaultCard.wikiUnavailable,
+    );
+    if (defaultHealthy) {
+      return defaultAgent;
+    }
+
+    const candidates: AcpAgentRoutingHealth[] = [];
+    for (const id of ALL_ACP_AGENT_IDS) {
+      const profile = settings.acpProfiles[id];
+      if (profile && profile.enabled === false) continue;
+      const card = getLocalCard(id);
+      if (!card || !card.enabled || !card.ready) continue;
+      if (card.health === "circuit_open" || card.wikiUnavailable) continue;
+      candidates.push(card);
+    }
+    if (candidates.length === 0) {
+      return defaultAgent;
+    }
+
+    const scoreHealth = (h: AcpAgentHealthState): number => (h === "healthy" ? 2 : h === "degraded" ? 1 : 0);
+    const scoreAuth = (a: AcpAuthStatus): number => (a === "verified" ? 2 : a === "unverified_binary_only" ? 1 : 0);
+    candidates.sort((a, b) => {
+      const hDiff = scoreHealth(b.health) - scoreHealth(a.health);
+      if (hDiff !== 0) return hDiff;
+      const aDiff = scoreAuth(b.authStatus) - scoreAuth(a.authStatus);
+      if (aDiff !== 0) return aDiff;
+      const dDiff = (b.agentId === defaultAgent ? 1 : 0) - (a.agentId === defaultAgent ? 1 : 0);
+      if (dDiff !== 0) return dDiff;
+      const aRate = a.totalRuns > 0 ? a.completedRuns / a.totalRuns : 0.5;
+      const bRate = b.totalRuns > 0 ? b.completedRuns / b.totalRuns : 0.5;
+      if (bRate !== aRate) return bRate - aRate;
+      if (b.completedRuns !== a.completedRuns) return b.completedRuns - a.completedRuns;
+      return a.agentId.localeCompare(b.agentId);
+    });
+
+    return candidates[0]!.agentId;
   }
 
   private assertAcpAgentEnabled(settings: ExternalExecutorSettings, agentId: AcpAgentPresetId): void {
@@ -535,9 +851,13 @@ export class WorkExecutorRouter implements TaskExecutor {
   private localHasAgent(settings: ExternalExecutorSettings, agentId: AcpAgentPresetId): boolean {
     const profile = settings.acpProfiles[agentId];
     if (profile && profile.enabled === false) return false;
-    const status = this.cachedStatuses.get(agentId) ?? this.acpExecutor.checkStatus(agentId);
-    this.cachedStatuses.set(agentId, status);
-    return Boolean(status.available && status.authenticated);
+    const healthMap = this.capabilityResolver?.();
+    const card = healthMap?.get(`${DEFAULT_ACP_NODE_ID}::${agentId}`);
+    if (card && (card.health === "circuit_open" || card.wikiUnavailable)) return false;
+    const status = this.getFreshCachedStatus(agentId) ?? this.acpExecutor.checkStatus(agentId);
+    this.storeCachedStatus(agentId, status);
+    const authStatus = status.authStatus ?? (status.authenticated ? "verified" : "unauthenticated");
+    return Boolean(status.available && authStatus !== "unauthenticated");
   }
 
   public resolveNodeRoute(params: {
@@ -681,13 +1001,15 @@ export class WorkExecutorRouter implements TaskExecutor {
     const settings = this.getSettings();
     this.syncAcpConfig(settings);
     const chosen = this.pickExecutor(profile, explicitExecutor, explicitAgentId, settings);
+    let resolvedAgentId: AcpAgentPresetId | undefined;
     if (chosen === this.acpExecutor) {
       const targetAgentId = this.resolveTargetAcpAgentId(settings, explicitExecutor, explicitAgentId);
+      resolvedAgentId = targetAgentId;
       if (this.deviceNodeHub && this.remoteNodeExecutor) {
         const route = this.resolveNodeRoute({
           profile,
           explicitExecutor,
-          acpAgentId: explicitAgentId,
+          acpAgentId: explicitAgentId ?? targetAgentId,
           nodeId,
           nodePolicy,
         });
@@ -739,7 +1061,10 @@ export class WorkExecutorRouter implements TaskExecutor {
     }
     this.activeBySession.set(request.workSession.id, chosen);
     try {
-      return await chosen.execute({ ...request, agentId: explicitAgentId });
+      return await chosen.execute({
+        ...request,
+        agentId: chosen === this.acpExecutor ? (resolvedAgentId ?? explicitAgentId) : explicitAgentId,
+      });
     } finally {
       if (this.activeBySession.get(request.workSession.id) === chosen) {
         this.activeBySession.delete(request.workSession.id);
