@@ -17,6 +17,9 @@ import { AcpFrameRecorder, type AcpRawFrameEvent } from "../../observability/acp
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
 import type { TraceStore } from "../../observability/trace_store.ts";
 import {
+  DEFAULT_TRUST_PROFILE, isHardRedLineAllowPattern, isPathInsideBaseDir, type PermissionPolicyManager, type TrustProfile,
+} from "../../core/permission_policy.ts";
+import {
   augmentAcpLaunchEnv, buildAcpLaunchSpec, createDefaultAcpAgentProfile, DEFAULT_ACP_NODE_ID,
   parseArgsString, probeAcpAgentStatus, VALID_ACP_AGENT_IDS,
   type AcpAgentPresetId, type AcpAgentProfile, type AcpAgentStatus,
@@ -1288,6 +1291,245 @@ function evaluateAcpAutoApprovePolicy(req: AcpPermissionRequest): {
   return { autoApproved: false, extractedCommand: null, isShell: false, toolKind };
 }
 
+const EDIT_TOOL_KINDS = new Set(["edit", "write", "create"]);
+const EDIT_TOOL_NAMES = new Set([
+  "edit_file",
+  "write_file",
+  "create_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "apply_patch",
+  "patch_file",
+  "update_file",
+]);
+const DELETE_TOOL_KINDS = new Set(["delete", "remove"]);
+const DELETE_TOOL_NAME_RE = /(?:^|[_-])(?:delete|remove|rm|unlink|purge|destroy|drop|erase)(?:$|[_-])/i;
+
+const SAFE_DEV_SCRIPT_RE = /^(?:test|verify|lint|typecheck|check|build|compile|format|fmt|dev|preview|start|clean:build)(?:[:._-][a-z0-9._-]+)?$/i;
+const SAFE_DEV_TOOL_BINS = new Set(["tsc", "eslint", "prettier", "biome", "oxlint", "vitest", "jest", "pytest", "mypy", "ruff"]);
+
+const HARD_RED_LINE_SHELL_BINS = new Set([
+  "rm", "rmdir", "unlink", "srm", "shred", "dd", "mkfs", "fdisk", "truncate",
+  "sudo", "su", "doas", "pkexec", "shutdown", "reboot", "halt", "poweroff",
+  "chmod", "chown", "kill", "killall", "pkill",
+  "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "eval", "exec", "osascript",
+]);
+
+function extractRequestPaths(req: AcpPermissionRequest): string[] {
+  const paths: string[] = [];
+  for (const loc of req.toolCall?.locations ?? []) {
+    if (typeof loc.path === "string" && loc.path.trim()) paths.push(loc.path.trim());
+  }
+  const rawInput = req.toolCall?.rawInput;
+  if (rawInput && typeof rawInput === "object") {
+    for (const key of RAW_INPUT_PATH_KEYS) {
+      const val = rawInput[key];
+      if (typeof val === "string" && val.trim()) paths.push(val.trim());
+    }
+  }
+  return paths;
+}
+
+/**
+ * Strips ONLY strictly harmless stderr/dev-null redirections (`2>&1`, `2>/dev/null`, `>/dev/null`, `1>/dev/null`)
+ * outside quotes so balanced dev/diagnostic commands like `bun test 2>&1 | tail -n 20` parse cleanly,
+ * while leaving all other redirections intact to be rejected by `parseSafeShellPipeline`.
+ */
+function stripHarmlessDevNullRedirects(command: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i]!;
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        i += 1;
+        out += command[i]!;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    const rest = command.slice(i);
+    const match = /^(?:2>&1|[12]?>\s*\/dev\/null)(?=$|[\s;|&])/.exec(rest);
+    if (match && (i === 0 || /[\s;|&]/.test(command[i - 1]!))) {
+      i += match[0].length;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.trim();
+}
+
+function isSafeBalancedDevSegment(segment: ParsedShellSegment): boolean {
+  const [rawCmd, ...args] = segment.tokens;
+  if (!rawCmd || rawCmd.includes("=")) return false;
+  const bin = extractTrustedBinaryName(rawCmd);
+  if (!bin) return false;
+  if (args.some((a) => hasSensitivePathArg(a))) return false;
+  const lowerBin = bin.toLowerCase();
+
+  switch (lowerBin) {
+    case "bun": {
+      if (args[0] === "test") return true;
+      if (args[0] === "run" && args[1] && SAFE_DEV_SCRIPT_RE.test(args[1])) return true;
+      if ((args[0] === "x" || args[0] === "--bun") && args[1] && SAFE_DEV_TOOL_BINS.has(args[1].toLowerCase())) return true;
+      return false;
+    }
+    case "bunx":
+    case "npx": {
+      const tool = args.find((a) => !a.startsWith("-"));
+      return Boolean(tool && SAFE_DEV_TOOL_BINS.has(tool.toLowerCase()));
+    }
+    case "npm":
+    case "pnpm":
+    case "yarn": {
+      if (args[0] === "test" || args[0] === "t") return true;
+      if (args[0] === "run" && args[1] && SAFE_DEV_SCRIPT_RE.test(args[1])) return true;
+      if (lowerBin === "yarn" && args[0] && SAFE_DEV_SCRIPT_RE.test(args[0])) return true;
+      if (args[0] === "exec" && args[1] && SAFE_DEV_TOOL_BINS.has(args[1].toLowerCase())) return true;
+      return false;
+    }
+    case "tsc":
+    case "eslint":
+    case "prettier":
+    case "biome":
+    case "oxlint":
+    case "vitest":
+    case "jest":
+    case "pytest":
+    case "mypy":
+      return true;
+    case "ruff":
+      return args[0] === "check" || args[0] === "format" || args[0] === "version";
+    case "cargo":
+      return ["test", "check", "clippy", "build", "fmt", "doc"].includes(args[0] ?? "");
+    case "go":
+      return ["test", "vet", "build", "fmt"].includes(args[0] ?? "");
+    case "cd":
+      return args.length === 1 && !args[0]!.startsWith("-") && !hasSensitivePathArg(args[0]!);
+    case "swift":
+      return args[0] === "build"
+        || args[0] === "test"
+        || (args[0] === "package" && ["resolve", "describe", "dump-package", "show-dependencies"].includes(args[1] ?? ""));
+    case "xcodebuild":
+      return args.some((a) => ["build", "test", "build-for-testing", "-list", "-showBuildSettings"].includes(a))
+        && !args.includes("archive");
+    case "uv":
+      return args[0] === "run" && Boolean(args[1] && SAFE_DEV_TOOL_BINS.has(args[1].toLowerCase()));
+    case "python3":
+    case "python":
+      return args[0] === "-m" && Boolean(args[1] && ["pytest", "unittest", "mypy", "ruff", "compileall"].includes(args[1].toLowerCase()));
+    case "git": {
+      // Allow strictly local, reversible repo state operations (`add`, `commit`, `stash push/list`, `switch -c`).
+      // NEVER allow `git -c` config injection, `push`, `reset`, `clean`, `branch -D`, `checkout --`, or `restore`.
+      let i = 0;
+      while (i < args.length && args[i]!.startsWith("-")) {
+        const flag = args[i]!;
+        if (flag === "-C") { i += 2; continue; }
+        if (flag === "--no-pager") { i += 1; continue; }
+        return false;
+      }
+      const sub = args[i];
+      const rest = args.slice(i + 1);
+      if (sub === "add" || sub === "commit") return true;
+      if (sub === "stash") return rest.length === 0 || ["push", "list", "show", "save"].includes(rest[0]!);
+      if (sub === "switch" && (rest[0] === "-c" || rest[0] === "--create")) return rest.length >= 2;
+      if (sub === "checkout" && rest[0] === "-b") return rest.length >= 2;
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Classifies safe, reversible local dev/build/test/diagnostic commands permitted automatically under `balanced` mode.
+ * Kept strictly separate from `isSafeReadOnlyShellCommand` so read-only unit invariants stay untouched.
+ */
+export function isSafeBalancedDevShellCommand(command: string): boolean {
+  const cleaned = stripHarmlessDevNullRedirects(command);
+  const segments = parseSafeShellPipeline(cleaned);
+  if (!segments) return false;
+  return segments.every((seg) => isSafeReadOnlySegment(seg) || isSafeBalancedDevSegment(seg));
+}
+
+/**
+ * Detects hard red-line destructive, remote-mutating, credential-touching, or privilege-escalating shell commands
+ * that MUST NEVER be auto-approved under `balanced` or `autonomous` trust profiles.
+ */
+export function isHardRedLineAcpShellCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return true;
+  if (/[`]|\$\(/.test(trimmed)) return true;
+  const cleaned = stripHarmlessDevNullRedirects(trimmed);
+  const segments = parseSafeShellPipeline(cleaned);
+  if (!segments) {
+    // Unparseable shell constructs (redirections to files, subshells, multiline, control chars) stay non-auto-approvable.
+    return true;
+  }
+  for (const seg of segments) {
+    const [rawCmd, ...args] = seg.tokens;
+    if (!rawCmd) return true;
+    const bin = extractTrustedBinaryName(rawCmd);
+    if (!bin) return true;
+    const lowerBin = bin.toLowerCase();
+    if (HARD_RED_LINE_SHELL_BINS.has(lowerBin)) return true;
+    if (args.some((a) => hasSensitivePathArg(a))) return true;
+    if (lowerBin === "find" && args.some((a) => ["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(a.toLowerCase()))) return true;
+    if (lowerBin === "git") {
+      let gitIdx = 0;
+      while (gitIdx < args.length && args[gitIdx]!.startsWith("-")) {
+        const flag = args[gitIdx]!;
+        if (flag === "-c") return true;
+        if (flag === "-C") { gitIdx += 2; continue; }
+        gitIdx += 1;
+      }
+      const sub = (args[gitIdx] ?? "").toLowerCase();
+      const rest = args.slice(gitIdx + 1);
+      if (["push", "reset", "clean", "rebase", "restore", "filter-branch"].includes(sub)) return true;
+      if (sub === "branch" && rest.some((a) => a === "-D" || a === "-d" || a === "--delete")) return true;
+      if (sub === "checkout" && !rest.includes("-b")) return true;
+    }
+    if ((lowerBin === "npm" || lowerBin === "pnpm" || lowerBin === "yarn" || lowerBin === "bun") && args.includes("publish")) return true;
+    if (lowerBin === "diskutil" && args.some((a) => /^erase|^partition|^zero/i.test(a))) return true;
+    if (lowerBin === "launchctl" && args.some((a) => ["unload", "bootout", "remove", "kill", "disable"].includes(a.toLowerCase()))) return true;
+    if (lowerBin === "docker" && args.some((a) => ["rm", "rmi", "prune", "kill"].includes(a.toLowerCase()))) return true;
+    if (lowerBin === "kubectl" && args.some((a) => ["delete", "apply", "patch", "exec"].includes(a.toLowerCase()))) return true;
+    if (lowerBin === "gh" && args.some((a) => ["delete", "merge", "auth"].includes(a.toLowerCase()))) return true;
+    if (lowerBin === "security" && args.some((a) => /delete|add|dump|unlock|set-/i.test(a))) return true;
+    if (lowerBin === "curl" && !isSafeCurlArgs(args)) return true;
+    if (INLINE_CODE_INTERPRETERS.has(lowerBin) && args.some((a) => a === "-c" || a === "-e" || a === "--eval")) return true;
+  }
+  return false;
+}
+
+function isDeleteAcpRequest(req: AcpPermissionRequest, toolKind: string, toolName: string): boolean {
+  if (DELETE_TOOL_KINDS.has(toolKind)) return true;
+  if (DELETE_TOOL_NAME_RE.test(toolName)) return true;
+  return false;
+}
+
+function isEditAcpRequest(toolKind: string, toolName: string): boolean {
+  return EDIT_TOOL_KINDS.has(toolKind) || (toolKind === "other" && EDIT_TOOL_NAMES.has(toolName));
+}
+
+function isBalancedSafeEditRequest(req: AcpPermissionRequest, cwd: string, worktreeIsolated: boolean): boolean {
+  if (hasSecretTargetInReadRequest(req)) return false;
+  const paths = extractRequestPaths(req);
+  if (paths.length === 0) return worktreeIsolated;
+  return paths.every((p) => isPathInsideBaseDir(p, cwd));
+}
+
 const MAX_ACP_RESULT_PREVIEW_CHARS = 800;
 
 /**
@@ -1686,12 +1928,18 @@ export class AcpExecutor implements TaskExecutor {
 
   private config: AcpExecutorConfig;
   private permissionBridge?: AcpPermissionBridge;
+  private permissionPolicy?: PermissionPolicyManager;
   private readonly starting = new Map<string, StartingAcpAttempt>();
   private readonly pool = new Map<string, PooledAcpSession>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly sessionAllowedKeys = new Map<string, Set<string>>();
 
-  constructor(config: AcpExecutorConfig = {}, permissionBridge?: AcpPermissionBridge, private readonly traceStore?: TraceStore) {
+  constructor(
+    config: AcpExecutorConfig = {},
+    permissionBridge?: AcpPermissionBridge,
+    private readonly traceStore?: TraceStore,
+    permissionPolicy?: PermissionPolicyManager,
+  ) {
     this.config = {
       agentId: "agy",
       mode: "accept-edits",
@@ -1703,10 +1951,19 @@ export class AcpExecutor implements TaskExecutor {
       profiles: cloneProfilesMap(config.profiles),
     };
     this.permissionBridge = permissionBridge;
+    this.permissionPolicy = permissionPolicy;
   }
 
   public setPermissionBridge(bridge: AcpPermissionBridge): void {
     this.permissionBridge = bridge;
+  }
+
+  public setPermissionPolicy(policy: PermissionPolicyManager | undefined): void {
+    this.permissionPolicy = policy;
+  }
+
+  private getTrustProfile(): TrustProfile {
+    return this.permissionPolicy?.getProfile() ?? DEFAULT_TRUST_PROFILE;
   }
 
   public updateConfig(patch: Partial<AcpExecutorConfig>): void {
@@ -1828,7 +2085,7 @@ export class AcpExecutor implements TaskExecutor {
     approvalId: string,
     decision: "approved" | "rejected" | "cancelled",
     optionId?: string,
-    options?: { allowSimilar?: boolean },
+    options?: { allowSimilar?: boolean; remember?: boolean },
   ): boolean {
     const entry = this.pendingPermissions.get(approvalId);
     if (!entry) return false;
@@ -1845,8 +2102,36 @@ export class AcpExecutor implements TaskExecutor {
       allowed.add(entry.permissionFamilyKey);
     }
 
+    let persistedRuleId: string | null = null;
+    if (options?.remember === true && entry.permissionFamilyKey && this.permissionPolicy) {
+      const pattern = `acp:${entry.permissionFamilyKey}`;
+      if (decision === "approved" && !isHardRedLineAllowPattern(pattern)) {
+        try {
+          persistedRuleId = this.permissionPolicy.addRule({
+            decision: "allow",
+            pattern,
+            source: "approval_remember",
+            note: `来自 ACP (${entry.agentId}) 审批卡永久记住同类`,
+          }).id;
+        } catch {
+          // Ignore rule persistence failure (e.g. cap reached or red-line guard); single approval still succeeds.
+        }
+      } else if (decision === "rejected") {
+        try {
+          persistedRuleId = this.permissionPolicy.addRule({
+            decision: "deny",
+            pattern,
+            source: "approval_remember",
+            note: `来自 ACP (${entry.agentId}) 审批卡永久记住拒绝同类`,
+          }).id;
+        } catch {
+          // Ignore rule persistence failure; single rejection still succeeds.
+        }
+      }
+    }
+
     const preferAllowAlways = decision === "approved"
-      && options?.allowSimilar === true
+      && (options?.allowSimilar === true || options?.remember === true)
       && Boolean(entry.permissionFamilyKey);
     const chosen = choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways);
     if (this.traceStore && entry.traceId && entry.spanId) {
@@ -1858,6 +2143,8 @@ export class AcpExecutor implements TaskExecutor {
           decision,
           selectedOptionId: chosen.outcome.outcome === "selected" ? chosen.outcome.optionId : null,
           allowSimilar: options?.allowSimilar === true,
+          remember: options?.remember === true,
+          persistedRuleId,
           waitMs: entry.requestedAtMs != null ? Math.max(0, Date.now() - entry.requestedAtMs) : null,
         },
       });
@@ -2022,12 +2309,22 @@ export class AcpExecutor implements TaskExecutor {
     req: AcpPermissionRequest,
     traceInfo?: { traceId: string | null; parentSpanId: string | null },
     dangerouslySkipPermissions = this.config.dangerouslySkipPermissions === true,
+    runtimeContext?: { effectiveMode: AcpExecutionMode; cwd: string; worktreeIsolated: boolean },
   ): Promise<AcpPermissionResponse> {
     const traceId = traceInfo?.traceId ?? null;
     const parentSpanId = traceInfo?.parentSpanId ?? null;
     const toolTitle = req.toolCall?.title || req.toolCall?.name || req.title || "外部代理操作";
+    const { isShell, toolKind, toolName } = isShellPermissionRequest(req);
     const policy = evaluateAcpAutoApprovePolicy(req);
-    const toolKind = policy.toolKind || "execute";
+    const effectiveMode = runtimeContext?.effectiveMode ?? "accept-edits";
+    const execCwd = runtimeContext?.cwd ?? this.config.defaultCwd ?? process.cwd();
+    const worktreeIsolated = runtimeContext?.worktreeIsolated === true;
+    const trustProfile = this.getTrustProfile();
+    const permissionFamilyKey = computeAcpPermissionFamilyKey(req);
+    const rememberablePattern = permissionFamilyKey && !isHardRedLineAllowPattern(`acp:${permissionFamilyKey}`)
+      ? `acp:${permissionFamilyKey}`
+      : null;
+
     const recordImmediatePerm = (decisionSource: string, decision: "approved" | "cancelled") => {
       if (!this.traceStore || !traceId) return;
       const now = new Date().toISOString();
@@ -2048,6 +2345,8 @@ export class AcpExecutor implements TaskExecutor {
           acpRequestId: req.requestId,
           toolTitle,
           toolKind,
+          trustProfile,
+          effectiveMode,
           decisionSource,
           decision,
         },
@@ -2060,20 +2359,92 @@ export class AcpExecutor implements TaskExecutor {
       return choosePermissionResponse(req.options, "approved");
     }
 
-    if (policy.autoApproved) {
-      recordImmediatePerm("auto_approved", "approved");
-      return choosePermissionResponse(req.options, "approved");
+    // 1. Evaluate persistent user rules (Claude Code / OpenCode precedence: deny > ask > allow).
+    // For chained shell commands, inspect EVERY non-read-only segment so a safe prefix never masks a denied/red-line suffix.
+    const ruleTargets: string[] = [];
+    const safeToolName = toolName.replace(/[^a-z0-9._-]/g, "") || "default";
+    ruleTargets.push(`acp:${toolKind}:${safeToolName}`);
+    if (permissionFamilyKey) ruleTargets.push(`acp:${permissionFamilyKey}`);
+    const shellSegments = isShell && policy.extractedCommand
+      ? parseSafeShellPipeline(stripHarmlessDevNullRedirects(policy.extractedCommand))
+      : null;
+    if (shellSegments) {
+      for (const seg of shellSegments) {
+        const segKey = computeSegmentFamilyKey(seg);
+        if (segKey) ruleTargets.push(`acp:${segKey}`);
+      }
+    }
+    const persistentVerdict = this.permissionPolicy?.evaluateTargets(ruleTargets) ?? null;
+    if (persistentVerdict?.decision === "deny") {
+      recordImmediatePerm("persistent_deny", "cancelled");
+      return choosePermissionResponse(req.options, "rejected");
     }
 
-    const permissionFamilyKey = computeAcpPermissionFamilyKey(req);
-    const sessionSet = this.sessionAllowedKeys.get(workSessionId);
-    if (sessionSet && sessionSet.size > 0) {
-      const allowedBySession = policy.isShell
-        ? isCommandAllowedBySessionKeys(policy.extractedCommand, sessionSet)
-        : (permissionFamilyKey !== null && sessionSet.has(permissionFamilyKey));
-      if (allowedBySession) {
-        recordImmediatePerm("session_allowed", "approved");
+    const isRedLine = hasSecretTargetInReadRequest(req)
+      || isDeleteAcpRequest(req, toolKind, toolName)
+      || (isShell && (policy.extractedCommand === null || isHardRedLineAcpShellCommand(policy.extractedCommand)));
+
+    const forcedAsk = persistentVerdict?.decision === "ask";
+
+    // 2. Auto-approve only when NOT forced to ask by an explicit `ask` rule.
+    if (!forcedAsk) {
+      // 2a. Strict read-only baseline (non-secret read/search + provably read-only shell diagnostics)
+      if (policy.autoApproved) {
+        recordImmediatePerm("auto_approved", "approved");
         return choosePermissionResponse(req.options, "approved");
+      }
+
+      // 2b. Persistent user `allow` rule (never bypasses hard red-lines or unparsed/multi-segment injections)
+      if (!isRedLine && this.permissionPolicy) {
+        const allowedByPersistent = isShell
+          ? Boolean(
+              shellSegments
+              && shellSegments.every((seg) => {
+                if (isSafeReadOnlySegment(seg)) return true;
+                const segKey = computeSegmentFamilyKey(seg);
+                return segKey !== null && this.permissionPolicy!.evaluateTargets([`acp:${segKey}`])?.decision === "allow";
+              }),
+            )
+          : persistentVerdict?.decision === "allow";
+        if (allowedByPersistent) {
+          recordImmediatePerm("persistent_allow", "approved");
+          return choosePermissionResponse(req.options, "approved");
+        }
+      }
+
+      // 2c. Per-work-session `allowSimilar` memory
+      const sessionSet = this.sessionAllowedKeys.get(workSessionId);
+      if (sessionSet && sessionSet.size > 0) {
+        const allowedBySession = policy.isShell
+          ? isCommandAllowedBySessionKeys(policy.extractedCommand, sessionSet)
+          : (permissionFamilyKey !== null && sessionSet.has(permissionFamilyKey));
+        if (allowedBySession) {
+          recordImmediatePerm("session_allowed", "approved");
+          return choosePermissionResponse(req.options, "approved");
+        }
+      }
+
+      // 2d. Trust Profile + ACP Effective Mode policy (`balanced` / `autonomous`)
+      if (!isRedLine && trustProfile !== "strict" && effectiveMode !== "plan") {
+        // Workspace/worktree file edits & creations (never deletes, never secrets, never outside cwd)
+        if (isEditAcpRequest(toolKind, toolName) && isBalancedSafeEditRequest(req, execCwd, worktreeIsolated)) {
+          recordImmediatePerm("balanced_edit_auto", "approved");
+          return choosePermissionResponse(req.options, "approved");
+        }
+        // Safe local dev/test/build/local-git shell commands (and read-only diagnostics with 2>&1 / 2>/dev/null)
+        if (isShell && policy.extractedCommand && isSafeBalancedDevShellCommand(policy.extractedCommand)) {
+          recordImmediatePerm("balanced_dev_auto", "approved");
+          return choosePermissionResponse(req.options, "approved");
+        }
+        // Autonomous profile: auto-approve remaining non-red-line local tools/commands
+        if (trustProfile === "autonomous") {
+          const paths = extractRequestPaths(req);
+          const pathsSafe = paths.length === 0 || paths.every((p) => isPathInsideBaseDir(p, execCwd));
+          if (pathsSafe) {
+            recordImmediatePerm("autonomous_auto", "approved");
+            return choosePermissionResponse(req.options, "approved");
+          }
+        }
       }
     }
 
@@ -2120,6 +2491,9 @@ export class AcpExecutor implements TaskExecutor {
           toolKind,
           command: policy.extractedCommand,
           permissionFamilyKey,
+          rememberablePattern,
+          trustProfile,
+          effectiveMode,
           options: req.options,
         },
       },
@@ -2327,7 +2701,10 @@ export class AcpExecutor implements TaskExecutor {
   private computeEffectiveMode(isWorktreeIsolated: boolean, agentConfig: ResolvedAcpAgentConfig): AcpExecutionMode {
     const configured = agentConfig.mode ?? "accept-edits";
     if (agentConfig.dangerouslySkipPermissions) return configured;
-    if (!isWorktreeIsolated && configured !== "plan") return "default";
+    if (configured === "plan") return "plan";
+    // Outside an isolated Git worktree, keep non-autonomous subprocesses in `default` so tool calls route through
+    // Mori's unified permission policy (`deny > ask > allow`, hard red-lines, and `balanced` auto-approvals).
+    if (!isWorktreeIsolated && this.getTrustProfile() !== "autonomous") return "default";
     return configured;
   }
 
@@ -2494,6 +2871,7 @@ export class AcpExecutor implements TaskExecutor {
     this.starting.set(workSessionId, starting);
 
     let pooled: PooledAcpSession;
+    let effectiveMode: AcpExecutionMode;
     try {
       const acquired = await this.acquireOrCreateSession(request, agentConfig, starting, onFrame);
       if ("aborted" in acquired) {
@@ -2501,6 +2879,7 @@ export class AcpExecutor implements TaskExecutor {
         return { outputText: "", toolExecutions: [], aborted: true, agentId, nodeId: agentConfig.nodeId };
       }
       pooled = acquired.pooled;
+      effectiveMode = acquired.effectiveMode;
     } catch (err) {
       if (starting.cancelled || (request.isAuthorized && !request.isAuthorized())) {
         finalizeAcpTrace({ status: "aborted", stopReason: "cancelled_during_startup" });
@@ -2701,6 +3080,11 @@ export class AcpExecutor implements TaskExecutor {
           permReq,
           { traceId, parentSpanId: acpSpanId },
           agentConfig.dangerouslySkipPermissions,
+          {
+            effectiveMode,
+            cwd: pooled.cwd,
+            worktreeIsolated: Boolean(pooled.worktree?.isolated),
+          },
         );
       },
     });

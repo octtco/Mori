@@ -12,6 +12,7 @@ import type {
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
+import { DEFAULT_TRUST_PROFILE, type TrustProfile } from "./permission_policy.ts";
 import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
 export const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
@@ -191,6 +192,7 @@ export async function executeToolBatch(params: {
   executedTools: ToolExecutionRecord[]; turnApprovals: ApprovalRequestRecord[]; turnToolTrace: PersistedToolTraceEntry[];
   traceStore?: TraceStore; traceId?: string; parentSpanId?: string;
   assistantStepText?: string; toolCallRepeatCounts?: Map<string, ToolRepeatTrackerEntry>;
+  getTrustProfile?: () => TrustProfile;
 }): Promise<void> {
   const { db, toolGateway, rwLock, session, assistantMessageId, scope, responseDataClass, signal, emit, traceStore } = params;
   const activeTrace = getCurrentTraceContext();
@@ -320,20 +322,31 @@ export async function executeToolBatch(params: {
         }
         emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
         if (params.interactive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
-          const approval = proposeReminder(toolGateway, session, parsedArgs, responseDataClass, assistantMessageId);
-          if (traceId && toolSpanId) {
-            const carrier = buildTraceCarrier({ traceId, originSpanId: toolSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
-            toolGateway.ledger.updateApprovalDetails(approval.id, { ...approval.details, _trace: carrier });
-            traceStore?.addRef(traceId, toolSpanId, "approval", approval.id);
+          const trustProfile = params.getTrustProfile?.() ?? DEFAULT_TRUST_PROFILE;
+          const rawDueIso = typeof parsedArgs.dueIso === "string" ? parsedArgs.dueIso.trim() : "";
+          const dueMs = rawDueIso ? Date.parse(rawDueIso) : NaN;
+          const hasValidFutureDue = Number.isFinite(dueMs) && dueMs > Date.now() && dueMs <= Date.UTC(9999, 11, 31, 23, 59);
+          const customTargetList = typeof parsedArgs.targetList === "string" && parsedArgs.targetList.trim() !== "" && parsedArgs.targetList.trim() !== "Agent Inbox";
+          const reminderDesc = toolGateway.getDescriptor(resolvedName);
+          const reminderRule = reminderDesc ? toolGateway.policy.resolveEffectivePermission(reminderDesc) : null;
+          const shouldUseDraftCard = !customTargetList
+            && (trustProfile === "strict" || !hasValidFutureDue || reminderRule?.mode === "single_approval");
+          if (shouldUseDraftCard) {
+            const approval = proposeReminder(toolGateway, session, parsedArgs, responseDataClass, assistantMessageId);
+            if (traceId && toolSpanId) {
+              const carrier = buildTraceCarrier({ traceId, originSpanId: toolSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
+              toolGateway.ledger.updateApprovalDetails(approval.id, { ...approval.details, _trace: carrier });
+              traceStore?.addRef(traceId, toolSpanId, "approval", approval.id);
+            }
+            const status = "awaiting_approval";
+            res.approval = approval;
+            res.trace = { ...traceCall, status, approvalId: approval.id, dataClass: responseDataClass };
+            setOutput(JSON.stringify({ status, approvalId: approval.id }));
+            emit({ type: "tool.completed", ...activity, status, approval });
+            finishToolSpan("ok", { status, approvalId: approval.id, permissionSource: "reminder_confirmation" });
+            batchHaltedReason = "前置操作等待用户确认，本批后续工具未执行。";
+            return res;
           }
-          const status = "awaiting_approval";
-          res.approval = approval;
-          res.trace = { ...traceCall, status, approvalId: approval.id, dataClass: responseDataClass };
-          setOutput(JSON.stringify({ status, approvalId: approval.id }));
-          emit({ type: "tool.completed", ...activity, status, approval });
-          finishToolSpan("ok", { status, approvalId: approval.id, permissionSource: "reminder_confirmation" });
-          batchHaltedReason = "前置操作等待用户确认，本批后续工具未执行。";
-          return res;
         }
         const outcome = await toolGateway.invoke(call.name, parsedArgs, {
           sessionId: session.id, messageId: assistantMessageId, channel: session.channel,

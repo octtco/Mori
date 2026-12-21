@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
+import { DEFAULT_TRUST_PROFILE, type TrustProfile } from "../core/permission_policy.ts";
 
 export interface WorkspaceConfig {
   workspaceDir: string; snapshotsDir: string;
@@ -254,7 +255,10 @@ export class ReversibleWorkspace {
   }
 }
 
-export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandler[] {
+export function createWorkspaceTools(
+  workspace: ReversibleWorkspace,
+  options?: { getTrustProfile?: () => TrustProfile },
+): ToolHandler[] {
   const isPrivateCanonical = (rel: string): boolean => rel.split(/[\\/]+/).filter(Boolean)[0]?.toLowerCase() === "private";
   const dcOf = (rawPath: string, allowRoot = false): "restricted" | "personal" => {
     try {
@@ -290,6 +294,17 @@ export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandle
         description: "修改助理安全工作区（覆写/删除前自动保存可撤销快照）：action=write 写入，delete 删除（支持 privacyPurge），undo 恢复。",
         parameters: { type: "object", properties: { action: { type: "string", enum: ["write", "delete", "undo"] }, path: { type: "string", minLength: 1, maxLength: 240 }, content: { type: "string" }, privacyPurge: { type: "boolean" } }, required: ["path"], additionalProperties: false },
         defaultPermission: "scoped", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
+      },
+      checkScope(args) {
+        const action = typeof args.action === "string" ? args.action : "write";
+        if (action === "delete") {
+          return { allowed: false, escalateToApproval: true, reason: "删除工作区文件属于删除类操作，需单次审批确认。" };
+        }
+        const profile = options?.getTrustProfile ? options.getTrustProfile() : DEFAULT_TRUST_PROFILE;
+        if (profile === "strict") {
+          return { allowed: false, escalateToApproval: true, reason: "当前权限档位为严格模式（strict），写入工作区需单次审批确认。" };
+        }
+        return { allowed: true };
       },
       async execute(args) {
         const action = typeof args.action === "string" ? args.action : "write", rel = String(args.path);

@@ -7,6 +7,10 @@ import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord, MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
+import {
+  VALID_RULE_DECISIONS, VALID_TRUST_PROFILES,
+  type PermissionPolicyManager, type PermissionRuleDecision, type TrustProfile,
+} from "../core/permission_policy.ts";
 import { resolveContextWindow } from "../core/rolling_context.ts";
 import {
   SegmentedContextError,
@@ -91,6 +95,7 @@ export interface ApiRouterDeps {
   traceQueries?: TraceQueryService;
   getConnectedDevices?: () => ConnectedDeviceSnapshot[];
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
+  permissionPolicy?: PermissionPolicyManager;
   notifications?: NotificationManager; routines?: RoutineManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
   updateConnectionSettings: (update: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
@@ -1387,11 +1392,14 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const evoProposalId = resolveSelfEvolutionProposalId(pending, deps.selfEvolution);
     if (action === "reject") {
       const b = preParsedBody
-        ? { note: typeof preParsedBody.note === "string" ? preParsedBody.note : undefined }
-        : await readJson<{ note?: string }>(req).catch(() => ({ note: undefined }));
+        ? {
+            note: typeof preParsedBody.note === "string" ? preParsedBody.note : undefined,
+            remember: preParsedBody.remember === true,
+          }
+        : await readJson<{ note?: string; remember?: boolean }>(req).catch(() => ({ note: undefined, remember: false }));
       const approval = deps.toolGateway.rejectApproval(id, b.note);
       if (pending.details?.acpPermission) {
-        deps.executorRouter?.acpExecutor.resolvePermission(id, "rejected");
+        deps.executorRouter?.acpExecutor.resolvePermission(id, "rejected", undefined, { remember: b.remember === true });
       }
       let rejectedProposal = null;
       if (evoProposalId && deps.selfEvolution) {
@@ -1419,7 +1427,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const b = (preParsedBody
       ? preParsedBody
       : (await readOptionalJsonObject(req))) as {
-      note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string; allowSimilar?: boolean; applyNow?: boolean;
+      note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string; allowSimilar?: boolean; remember?: boolean; applyNow?: boolean;
     };
     if (b.applyNow !== undefined && typeof b.applyNow !== "boolean") {
       finalizeApprovalTrace("error", { reason: "invalid_apply_now" });
@@ -1467,12 +1475,14 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         return err(staleReason, 409);
       }
       const allowSimilar = b.allowSimilar === true;
+      const remember = b.remember === true;
       const optionId = typeof b.optionId === "string" && b.optionId.trim() ? b.optionId.trim() : undefined;
-      if (pending.details?.acpPermission && (allowSimilar || optionId)) {
+      if (pending.details?.acpPermission && (allowSimilar || remember || optionId)) {
         const latestDetails = deps.toolGateway.ledger.getApproval(id)?.details ?? pending.details;
         deps.toolGateway.ledger.updateApprovalDetails(id, {
           ...latestDetails,
           ...(allowSimilar ? { allowSimilar: true } : {}),
+          ...(remember ? { remember: true } : {}),
           ...(optionId ? { selectedOptionId: optionId } : {}),
         });
       }
@@ -1512,7 +1522,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         });
       }
       const acpDelivered = pending.details?.acpPermission
-        ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", optionId, { allowSimilar }) ?? false)
+        ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", optionId, { allowSimilar, remember }) ?? false)
         : undefined;
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
       finalizeApprovalTrace("ok", { resolvedStatus: approval.status, acpDelivered: acpDelivered ?? null });
@@ -1736,6 +1746,49 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 
   if (m === "GET" && p === "/api/browser/status" && deps.browserAdapter) return json({ browser: await deps.browserAdapter.checkStatus() });
   if (m === "GET" && p === "/api/tools") return json({ tools: deps.toolGateway.listDescriptors(true), rules: deps.toolGateway.policy.listRules() });
+  if (deps.permissionPolicy) {
+    if (m === "GET" && p === "/api/permissions/policy") {
+      return json({
+        policy: deps.permissionPolicy.getSnapshot(),
+        tools: deps.toolGateway.listDescriptors(true),
+      });
+    }
+    if (m === "PUT" && p === "/api/permissions/policy") {
+      const b = await readJson<{ profile?: string }>(req);
+      if (typeof b.profile !== "string" || !VALID_TRUST_PROFILES.has(b.profile as TrustProfile)) {
+        return err("`profile` must be one of 'strict' | 'balanced' | 'autonomous'.", 400);
+      }
+      const policy = deps.permissionPolicy.setProfile(b.profile as TrustProfile);
+      return json({ policy, tools: deps.toolGateway.listDescriptors(true) });
+    }
+    if (m === "POST" && p === "/api/permissions/rules") {
+      const b = await readJson<{ decision?: string; pattern?: string; note?: string }>(req);
+      if (typeof b.decision !== "string" || !VALID_RULE_DECISIONS.has(b.decision as PermissionRuleDecision)) {
+        return err("`decision` must be one of 'allow' | 'ask' | 'deny'.", 400);
+      }
+      if (typeof b.pattern !== "string" || !b.pattern.trim()) {
+        return err("`pattern` is required.", 400);
+      }
+      try {
+        const rule = deps.permissionPolicy.addRule({
+          decision: b.decision as PermissionRuleDecision,
+          pattern: b.pattern,
+          note: typeof b.note === "string" ? b.note : undefined,
+          source: "user",
+        });
+        return json({ rule, policy: deps.permissionPolicy.getSnapshot() }, 201);
+      } catch (e) {
+        return err(e instanceof Error ? e.message : String(e), 400);
+      }
+    }
+    const permRuleDel = /^\/api\/permissions\/rules\/([^/]+)$/.exec(p);
+    if (m === "DELETE" && permRuleDel) {
+      const id = decodeURIComponent(permRuleDel[1]!);
+      const deleted = deps.permissionPolicy.removeRule(id);
+      if (!deleted) return err(`Permission rule not found: ${id}`, 404);
+      return json({ deleted: true, policy: deps.permissionPolicy.getSnapshot() });
+    }
+  }
   const toolPol = /^\/api\/tools\/([^/]+)\/policy$/.exec(p);
   if (m === "PUT" && toolPol) {
     const name = decodeURIComponent(toolPol[1]!), desc = deps.toolGateway.getDescriptor(name);

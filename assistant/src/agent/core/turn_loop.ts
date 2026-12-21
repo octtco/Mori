@@ -29,6 +29,7 @@ import {
   type CompactionEvent,
 } from "./rolling_context.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
+import type { TrustProfile } from "./permission_policy.ts";
 import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";
@@ -121,7 +122,7 @@ export interface RuntimeOptions {
   segmentedContext?: SegmentedContextStore;
   buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
-  workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
+  workspaceDir?: string; getBudgetSummary?: () => BudgetSummary; getTrustProfile?: () => TrustProfile;
   maxConcurrentSessions?: number; maxOutputTokens?: number; maxContextMessages?: number;
   hysteresisWindow?: { minMessages?: number; maxMessages?: number };
   maxToolSteps?: number; maxWorkerToolSteps?: number; contextWindowTokens?: number;
@@ -971,7 +972,7 @@ export class AssistantRuntime {
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
           interactive: !!chat, signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
           traceStore: opts.traceStore, traceId, parentSpanId: turnSpanId,
-          assistantStepText: stepText, toolCallRepeatCounts,
+          assistantStepText: stepText, toolCallRepeatCounts, getTrustProfile: opts.getTrustProfile,
         });
         if (accumulated.length > 0) needsStepTextSeparator = true;
         const nextDc = resolveEffectiveDataClass([responseDataClass, ...executedTools.slice(beforeTools).map((e) => e.dataClass)]) as StoredDataClass;

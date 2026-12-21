@@ -36,6 +36,7 @@ import {
   createWorkingStateContextContributor,
 } from "./agent/core/context_builder.ts";
 import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
+import { PermissionPolicyManager } from "./agent/core/permission_policy.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
@@ -134,7 +135,7 @@ export interface MaintenanceTickReport {
 
 export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   config: AssistantConfig; db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker;
-  budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
+  budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; permissionPolicy: PermissionPolicyManager; workspace: ReversibleWorkspace;
   browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
@@ -291,16 +292,18 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const sideEffectLedger = new SideEffectLedger(db);
   const toolGateway = new KernelToolGateway(db, new PermissionPolicyStore(db), sideEffectLedger);
   toolGateway.setTraceSink(traceStore.createKernelToolTraceSink());
+  const permissionPolicy = new PermissionPolicyManager(db);
+  const getTrustProfile = () => permissionPolicy.getProfile();
 
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(config.dataDir, "workspace"), snapshotsDir: path.join(config.dataDir, "workspace_snapshots") });
-  for (const t of createWorkspaceTools(workspace)) toolGateway.registerTool(t);
+  for (const t of createWorkspaceTools(workspace, { getTrustProfile })) toolGateway.registerTool(t);
   toolGateway.registerTool(createSpillReadTool(db));
   toolGateway.registerAlias("workspace_list", "workspace_read", (a) => ({ ...a, action: "list" }));
   toolGateway.registerAlias("workspace_delete", "workspace_write", (a) => ({ ...a, action: "delete" }));
   toolGateway.registerAlias("workspace_undo", "workspace_write", (a) => ({ ...a, action: "undo" }));
 
   const browserAdapter: BrowserAdapter = overrides.browserAdapter ?? new EgoLiteBrowserAdapter({ env, state: db });
-  for (const t of createBrowserTools({ adapter: browserAdapter, workspace })) toolGateway.registerTool(t);
+  for (const t of createBrowserTools({ adapter: browserAdapter, workspace, getTrustProfile })) toolGateway.registerTool(t);
 
   const deviceNodeHub = new DeviceNodeHub(db, overrides.deviceNodeHubOptions);
   const pimBackend: PimBackend = overrides.pimBackend
@@ -311,7 +314,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         : process.platform === "darwin"
           ? new MacOSPimBackend()
           : new HubPimBackend(deviceNodeHub));
-  for (const t of createPimTools(pimBackend)) toolGateway.registerTool(t);
+  for (const t of createPimTools(pimBackend, { getTrustProfile })) toolGateway.registerTool(t);
   for (const t of createRuntimeInspectTools({ db, sideEffectLedger, traceQueries })) toolGateway.registerTool(t);
   toolGateway.registerTool(createCardAuthoringGuideTool());
 
@@ -616,6 +619,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         : null;
     },
     getBudgetSummary: () => budgetLedger.getSummary(),
+    getTrustProfile,
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
     contextContributors: [
@@ -660,6 +664,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       onInboxUpdated: (approvalId) => runtime.emit({ type: "inbox.updated", approvalId }),
     },
     traceStore,
+    permissionPolicy,
   );
   const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), acpExecutor, {
     defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "acp" || env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "acp" : "internal",
@@ -988,7 +993,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   routinesRef = routines;
   const inlineCards = new InlineCardsService(db, runtime);
   const apiDeps: ApiRouterDeps = {
-    notifications, routines, browserAdapter, inlineCards,
+    notifications, routines, browserAdapter, inlineCards, permissionPolicy,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
@@ -1224,7 +1229,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   };
 
   return {
-    config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
+    config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, permissionPolicy, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,

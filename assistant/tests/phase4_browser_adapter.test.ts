@@ -85,16 +85,21 @@ describe("Browser extension and kernel policy", () => {
     const list = async (name: string) => (await api("/api/tools")).tools.find(t => t.name === name)!;
     const common = { untrustedOutput: true, egressTarget: "search_mcp", resultDataClass: "personal" };
     expect(await list("browser_read")).toMatchObject({ ...common, sideEffect: false, defaultPermission: "auto_allow", effectiveMode: "auto_allow" });
-    expect(await list("browser_act")).toMatchObject({ ...common, sideEffect: true, defaultPermission: "single_approval", effectiveMode: "single_approval" });
-    const pending = await gw.invoke("browser_act", click, ctx);
+    expect(await list("browser_act")).toMatchObject({ ...common, sideEffect: true, defaultPermission: "scoped", effectiveMode: "scoped" });
+    // Under balanced default, normal clicks auto-allow while high-risk delete/payment/login clicks escalate to approval
+    const normalClick = await gw.invoke("browser_act", click, ctx);
+    expect(normalClick.execution.status).toBe("completed");
+    expect(normalClick.approval).toBeUndefined();
+    const riskyClick = { ...click, selector: "button.delete-@2" };
+    const pending = await gw.invoke("browser_act", riskyClick, ctx);
     expect(pending.execution.status).toBe("awaiting_approval");
     expect(pending.approval).toMatchObject({ kind: "tool_approval", status: "pending" });
     expect(pending.approval?.summary).toContain("hand_off");
-    expect(adapter.acts).toHaveLength(0);
+    expect(adapter.acts).toHaveLength(1);
     const approved = await gw.approveAndExecute(pending.approval!.id);
     expect(approved.execution.status).toBe("completed");
     expect(approved.untrustedOutput).toBeTrue();
-    expect(adapter.acts).toEqual([{ ...click, sessionKey: ctx.sessionId }]);
+    expect(adapter.acts).toEqual([{ ...click, sessionKey: ctx.sessionId }, { ...riskyClick, sessionKey: ctx.sessionId }]);
     for (const name of ["browser_act", "browser_read"]) {
       for (const mode of ["auto_allow", "deny", "single_approval"]) {
         const update = { mode, enabled: mode !== "deny" };
@@ -105,7 +110,7 @@ describe("Browser extension and kernel policy", () => {
         expect(res.execution.status).toBe(mode === "deny" ? "rejected" : mode === "auto_allow" ? "completed" : "awaiting_approval");
       }
     }
-    expect(adapter.acts).toHaveLength(2);
+    expect(adapter.acts).toHaveLength(3);
     expect(adapter.reads).toHaveLength(1);
     cleanup.pop()!();
     expect(adapter.disposed).toBeTrue();
@@ -414,7 +419,7 @@ describe("Ego Lite script contract", () => {
     await expect(adapter.read(navigate)).rejects.toThrow("SIGTERM");
     await expect(adapter.act({ sessionKey, action: "wait" })).rejects.toThrow("SIGTERM");
     const { ctx, toolGateway: gw } = fixture(adapter);
-    const pending = await gw.invoke("browser_act", click, ctx);
+    const pending = await gw.invoke("browser_act", { ...click, label: "确认支付" }, ctx);
     const result = await gw.approveAndExecute(pending.approval!.id);
     expect(result.execution.status).toBe("unknown");
     expect(result.approval).toMatchObject({ kind: "unknown_side_effect", status: "pending" });
@@ -690,7 +695,7 @@ describe("Gateway → executor → approval continuation", () => {
       expect(out.execution.status).toBe("completed");
     }
     const wait = await gw.invoke("browser_act", { action: "wait", waitForUrl: `${page.url}post/${id}` }, ctx);
-    expect(wait.execution.status).toBe("awaiting_approval");
+    expect(wait.execution.status).toBe("completed");
     for (const level of ["personal", "public"] as const) {
       for (const args of [{ action: "fill", selector: "#x", value: id }, { ...click, label: "a@example.net" },
         { action: "navigate", url: `${page.url}article/${id}?q=${id}` }, { action: "navigate", url: `${page.url}?phone=${id}` },
@@ -709,9 +714,10 @@ describe("Gateway → executor → approval continuation", () => {
     const adapter = new MockBrowser();
     adapter.result = { snapshot: "操作后".repeat(5000), popups: [{ label: "p2" }] };
     const requests: string[] = [];
+    const riskyClick = { ...click, selector: "button.delete-@2" };
     const provider: ModelProvider = { name: "test", model: "fake", isMock: true, async *stream(req) {
       requests.push(JSON.stringify(req.items));
-      const calls = requests.length === 1 ? ["first", "duplicate"].map(callId => ({ name: "browser_act", callId, argumentsJson: JSON.stringify(click) }))
+      const calls = requests.length === 1 ? ["first", "duplicate"].map(callId => ({ name: "browser_act", callId, argumentsJson: JSON.stringify(riskyClick) }))
         : requests.length === 2 ? [{ name: "memory_write", callId: "tainted", argumentsJson: "{}" }] : [];
       yield { type: "completed", toolCalls: calls, text: calls.length ? "" : "done", usage: { inputTokens: 3, outputTokens: 1, cachedTokens: 0, estimatedCostUsd: 0 } };
     } };
@@ -720,7 +726,7 @@ describe("Gateway → executor → approval continuation", () => {
     expect(initial.toolExecutions).toHaveLength(1);
     expect(requests).toHaveLength(1);
     const approval = initial.assistantMessage.metadata.inlineApprovals![0]!;
-    expect(approval.details).toMatchObject({ toolName: "browser_act", args: click });
+    expect(approval.details).toMatchObject({ toolName: "browser_act", args: riskyClick });
     expect(initial.factCard?.items[0]?.detail).toContain("@2");
     expect(adapter.acts).toHaveLength(0);
     const result = await api<{ continuedSessionId: string; continuedMessageId: string; outcome: { outputText: string } }>(`/api/inbox/${approval.id}/approve`, { continueInChat: true });

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, IndeterminateSideEffectError, type ToolHandler } from "../../kernel/tool_gateway.ts";
+import { DEFAULT_TRUST_PROFILE, type TrustProfile } from "../core/permission_policy.ts";
 
 export interface CalendarEventItem { id: string; calendarName: string; title: string; startIso: string; endIso: string; notes?: string; }
 export interface AgentReminderItem { id: string; listName: string; title: string; dueIso?: string | null; notes?: string; completed: boolean; agentTag: string | null; }
@@ -505,7 +506,10 @@ function assertRemotePimAllowed(
   }
 }
 
-export function createPimTools(backend: PimBackend): ToolHandler[] {
+export function createPimTools(
+  backend: PimBackend,
+  options?: { getTrustProfile?: () => TrustProfile },
+): ToolHandler[] {
   return [
     {
       descriptor: {
@@ -531,9 +535,15 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
         defaultPermission: "scoped", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
       },
       checkScope(args) {
-        return args.targetList && args.targetList !== AGENT_INBOX_LIST_NAME
-          ? { allowed: false, escalateToApproval: true, reason: `只允许免审批管理专用列表 '${AGENT_INBOX_LIST_NAME}'，触碰其他列表需单次审批。` }
-          : { allowed: true };
+        if (args.targetList && args.targetList !== AGENT_INBOX_LIST_NAME) {
+          return { allowed: false, escalateToApproval: true, reason: `只允许免审批管理专用列表 '${AGENT_INBOX_LIST_NAME}'，触碰其他列表需单次审批。` };
+        }
+        const action = typeof args.action === "string" ? args.action : "list";
+        const profile = options?.getTrustProfile ? options.getTrustProfile() : DEFAULT_TRUST_PROFILE;
+        if (profile === "strict" && action !== "list") {
+          return { allowed: false, escalateToApproval: true, reason: "当前权限档位为严格模式（strict），修改提醒事项需单次审批确认。" };
+        }
+        return { allowed: true };
       },
       async execute(args, ctx) {
         assertRemotePimAllowed(backend, ctx);
@@ -564,7 +574,14 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
       descriptor: {
         name: "calendar_create_event", description: "在用户本机日历中创建新日程（默认免审批直接执行，可在隐私与权限中调整）。",
         parameters: { type: "object", properties: { calendarName: { type: "string", minLength: 1, maxLength: 80, description: "可选目标日历名；省略或填\"默认\"/\"default\"则写入系统默认日历；显式指定不存在的日历名会报错并返回可用列表。" }, title: { type: "string", minLength: 1, maxLength: 160 }, startIso: { type: "string", minLength: 10, description: "ISO-8601 开始时间（推荐带时区偏移如 2026-12-20T18:00:00+08:00，无时区按本机时区解析）。" }, endIso: { type: "string", minLength: 10, description: "ISO-8601 结束时间（推荐带时区偏移如 2026-12-20T19:00:00+08:00，无时区按本机时区解析）。" }, notes: { type: "string", maxLength: 600 } }, required: ["title", "startIso", "endIso"], additionalProperties: false },
-        defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
+        defaultPermission: "scoped", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
+      },
+      checkScope() {
+        const profile = options?.getTrustProfile ? options.getTrustProfile() : DEFAULT_TRUST_PROFILE;
+        if (profile === "strict") {
+          return { allowed: false, escalateToApproval: true, reason: "当前权限档位为严格模式（strict），创建本机日历日程需单次审批确认。" };
+        }
+        return { allowed: true };
       },
       async execute(args, ctx) {
         const calendarName = typeof args.calendarName === "string" ? args.calendarName : undefined;

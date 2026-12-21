@@ -6,6 +6,7 @@ import path from "node:path";
 import { assertSafeExternalUrl, IndeterminateSideEffectError, isPrivateOrLocalIp, type SsrfCheckOptions, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { TOOL_OUTPUT_SPILL_THRESHOLD_CHARS } from "../core/tool_executor.ts";
+import { classifyBrowserActRisk, DEFAULT_TRUST_PROFILE, type TrustProfile } from "../core/permission_policy.ts";
 import { EGO_SCRIPT } from "./ego_script.ts";
 import { detectImageMime } from "../core/context_builder.ts";
 import type {
@@ -229,8 +230,9 @@ const common = {
 } as const;
 const external = { egressTarget: "search_mcp", resultDataClass: "personal", untrustedOutput: true } as const;
 
-export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapshotChars = 7_000, maxExtractChars = 6_000 }: {
+export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapshotChars = 7_000, maxExtractChars = 6_000, getTrustProfile }: {
   adapter: BrowserAdapter; workspace: ReversibleWorkspace; ssrfOptions?: SsrfCheckOptions; maxSnapshotChars?: number; maxExtractChars?: number;
+  getTrustProfile?: () => TrustProfile;
 }): ToolHandler[] {
   async function checkedUrl(url: string) {
     if (!URL.canParse(url)) throw new Error("无效的网址，请提供完整 HTTP(S) URL。");
@@ -358,8 +360,8 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
     },
     {
       descriptor: {
-        name: "browser_act", description: "交互或等待。弹窗标签请指定 pageLabel；对话框需 hand_off。用户明确确认后才可 resume，返回当前页正文与快照。",
-        defaultPermission: "single_approval", sideEffect: true, ...external,
+        name: "browser_act", description: "交互或等待（balanced 档位下常规浏览/点击/滚动免审批，涉及删除/支付/登录将自动拦截审批）。弹窗标签请指定 pageLabel；对话框需 hand_off。用户明确确认后才可 resume，返回当前页正文与快照。",
+        defaultPermission: "scoped", sideEffect: true, ...external,
         nonSandboxWarning: "将在你本机已登录的浏览器中执行真实网页交互操作（点击/填写/提交等），请核对目标与参数；登录、验证码、2FA 或支付步骤请改用 browser_read(action='hand_off') 交由用户手动完成。",
         parameters: { type: "object", required: ["action"], additionalProperties: false, properties: {
           ...common, action: { type: "string", enum: actActions }, selector: { type: "string" }, value: { type: "string" },
@@ -368,6 +370,17 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
           waitForSelector: { type: "string" }, waitForUrl: { type: "string" },
           label: { type: "string", maxLength: 80, description: "仅用于 click/scroll 的 3–6 词光标说明" }, includeSnapshot: { type: "boolean" },
         } },
+      },
+      checkScope(args) {
+        const profile = getTrustProfile ? getTrustProfile() : DEFAULT_TRUST_PROFILE;
+        if (profile === "strict") {
+          return { allowed: false, escalateToApproval: true, reason: "当前权限档位为严格模式（strict），网页交互操作需单次审批确认。" };
+        }
+        const verdict = classifyBrowserActRisk(args);
+        if (verdict.highRisk) {
+          return { allowed: false, escalateToApproval: true, reason: verdict.reason };
+        }
+        return { allowed: true };
       },
       async execute(args, ctx) {
         if (ctx.channelDataScope === "public_only") throw new Error("公开渠道禁止操作个人浏览器。");
