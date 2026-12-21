@@ -127,12 +127,42 @@ function runTests(): void {
   }
 }
 
+function resolveSwiftXcodeProject(allowSiblingLookup: boolean): string | null {
+  const envDir = process.env.MORI_APPS_DIR?.trim();
+  const bases: string[] = [];
+  if (envDir && envDir !== "none") {
+    bases.push(path.resolve(envDir));
+  } else {
+    bases.push(path.join(repoRoot, "apps"));
+    if (allowSiblingLookup) {
+      bases.push(path.resolve(repoRoot, "..", "personal-agent-apps"));
+    }
+  }
+  for (const base of bases) {
+    for (const candidate of [
+      path.join(base, "PersonalAgentCapture.xcodeproj"),
+      path.join(base, "apps", "PersonalAgentCapture.xcodeproj"),
+    ]) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 function runSwiftBuild(): void {
   if (process.platform !== "darwin") {
     console.log("Skipping Swift macOS build (non-macOS host).");
     return;
   }
-  const xcodeproj = path.join(repoRoot, "apps", "PersonalAgentCapture.xcodeproj");
+  const explicitSwift = onlyArg === "swift" || process.env.MORI_VERIFY_SWIFT === "1";
+  const xcodeproj = resolveSwiftXcodeProject(explicitSwift);
+  if (!xcodeproj) {
+    if (explicitSwift) {
+      throw new Error("Swift Xcode project not found. Set MORI_APPS_DIR to your personal-agent-apps directory.");
+    }
+    console.log("Skipping Swift build (standalone backend repo; verify clients in personal-agent-apps or pass MORI_APPS_DIR=... with --only=swift).");
+    return;
+  }
   const res = runCommand(
     "xcodebuild",
     [
@@ -147,7 +177,7 @@ function runSwiftBuild(): void {
       "CODE_SIGNING_ALLOWED=NO",
       "build",
     ],
-    { cwd: repoRoot, quiet: true },
+    { cwd: path.dirname(xcodeproj), quiet: true },
   );
   if (res.status !== 0) {
     const output = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
@@ -158,7 +188,7 @@ function runSwiftBuild(): void {
     console.error(errorLines.length > 0 ? errorLines.join("\n") : output.slice(-4000));
     throw new Error("Swift PersonalAgentMac build failed.");
   }
-  console.log("Swift PersonalAgentMac build succeeded.");
+  console.log(`Swift PersonalAgentMac build succeeded (${xcodeproj}).`);
 }
 
 const steps: Array<{ name: StepName; label: string; run: () => void }> = [

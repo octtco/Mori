@@ -1,6 +1,6 @@
 # Mori（Personal Agent）— 最小黄金核功能地图
 
-> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理：Bun 后端（~8.5k 行、6 张 SQLite 核心表、4 文件不可自改 Kernel）+ 原生 Apple SwiftUI 客户端（`CompanionKit` + `MacApp`，Mac 59 + 61 版星轨拨盘设计语言）。
+> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理后端（Bun + SQLite + 不可自改 Kernel）。原生 Apple SwiftUI 客户端（macOS / iOS / watchOS）已拆分为独立仓库 `../personal-agent-apps`。
 
 ## 文档导航
 
@@ -26,14 +26,18 @@ cd assistant && bun run start
 cd assistant && bun run dev
 cd assistant && bun run backup
 
-# 一键全量确定性门禁（tsc + 轻量 lint + 199 项 bun test 含 arch_guard 契约守卫 + macOS Swift 编译）
+# 一键全量确定性门禁（tsc + 轻量 lint + 全量 bun test 含 arch_guard 契约守卫）
 cd assistant && bun run verify
+
+# 如需同时跨仓编译兄弟前端目录 personal-agent-apps：
+cd assistant && MORI_APPS_DIR=../personal-agent-apps bun run scripts/verify.ts --only=swift
 
 # 冻结区 Python 音频/脱敏管线回归测试
 .venv/bin/pytest -q
 ```
 
-- **原生客户端**：打开 [apps/PersonalAgentCapture.xcodeproj](apps/PersonalAgentCapture.xcodeproj)，选择 `PersonalAgentMac` scheme 运行（如需重生成工程：`cd apps && xcodegen generate`）。
+- **独立前端仓库**：Apple 客户端位于同级目录 `../personal-agent-apps`（根目录直接包含 `PersonalAgentCapture.xcodeproj`、`project.yml`、`CompanionKit/`、`MacApp/`、`CompanionApp/`、`WatchApp/`，通过 `./scripts/verify.sh` 一键验证 macOS & iOS 编译）。
+- **前后端契约守卫**：后端 [contracts/wire_contract_v1.json](contracts/wire_contract_v1.json) 固化核心 DTO 与 WebSocket 事件契约；当本机存在 `../personal-agent-apps`（或设置 `MORI_APPS_DIR`）时，`arch_guard.test.ts` 会自动额外做 TS ↔ Swift 双向实时校验。
 - **常用环境变量**：`ASSISTANT_DATA_DIR`（默认 `data/assistant`）、`ASSISTANT_HOST`（默认 `127.0.0.1`）、`ASSISTANT_PORT`（默认 `3789`）、`ASSISTANT_PROVIDER`（`auto` / `openai` / `mock`）、`ASSISTANT_API_TOKEN`（可选 Bearer 鉴权）、`ASSISTANT_DAILY_BUDGET_USD`（默认 `5.0`）、`ASSISTANT_RESEARCH_BUDGET_USD`（默认 `0.20`）。模型 API Key 存放在 macOS Keychain（`CredentialBroker`），不在日志或状态接口中回传明文。
 
 ---
@@ -59,9 +63,8 @@ assistant/src/
     ├── extensions/         # 4 个极薄扩展插槽定义（零空壳实现）
     └── server/             # 极简 HTTP + WebSocket 服务（仅服务唯一主力原生端）
 
-apps/
-├── CompanionKit/           # 唯一主力端共享包：主对话、旁聊、Hub（待处理与事务 / 认知与记忆 / 设置）
-└── MacApp/                 # macOS 原生应用入口（PersonalAgentMac）
+contracts/
+└── wire_contract_v1.json   # 前后端核心 DTO 与 WebSocket 事件契约快照
 ```
 
 ### 4 个极薄扩展插槽（`assistant/src/agent/extensions/types.ts`）

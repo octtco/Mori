@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared wire contract between personal-agent (backend) and personal-agent-apps (Apple clients). Backend arch_guard always verifies assistant/src/types.ts against this contract, and also cross-checks live Swift files whenever MORI_APPS_DIR or sibling ../personal-agent-apps is present.",
+  "dtos": [
+    {
+      "ts": "SessionRecord",
+      "swift": "SessionDTO",
+      "requiredClientFields": ["id", "kind", "title", "status"],
+      "coreFields": ["id", "kind", "title", "status", "channel", "dataClass", "isPrimary", "createdAt", "updatedAt"]
+    },
+    {
+      "ts": "MessageRecord",
+      "swift": "MessageDTO",
+      "requiredClientFields": ["id", "sessionId", "role", "content", "status"],
+      "coreFields": ["id", "sessionId", "role", "content", "status", "dataClass", "metadata", "createdAt", "updatedAt"]
+    },
+    {
+      "ts": "MessageImageAttachment",
+      "swift": "MessageImageAttachmentDTO",
+      "requiredClientFields": ["workspacePath", "basename", "mimeType", "sizeBytes"],
+      "coreFields": ["workspacePath", "basename", "mimeType", "sizeBytes"]
+    },
+    {
+      "ts": "ActiveLiveToolState",
+      "swift": "ActiveLiveToolDTO",
+      "requiredClientFields": ["callId", "toolName", "summary", "status"],
+      "coreFields": ["callId", "toolName", "summary", "status", "detail", "approval"]
+    },
+    {
+      "ts": "ActiveTurnSnapshot",
+      "swift": "ActiveTurnSnapshotDTO",
+      "requiredClientFields": ["messageId", "tools"],
+      "coreFields": ["messageId", "tools", "reasoningSummary", "pendingSteerCount"]
+    },
+    {
+      "ts": "SideChatRecord",
+      "swift": "SideChatDTO",
+      "requiredClientFields": ["sessionId", "parentSessionId", "topic", "status"],
+      "coreFields": ["sessionId", "parentSessionId", "anchorMessageId", "topic", "status", "distilledSummary", "createdAt", "updatedAt"]
+    },
+    {
+      "ts": "ApprovalRequestRecord",
+      "swift": "ApprovalDTO",
+      "requiredClientFields": ["id", "kind", "title", "summary", "status"],
+      "coreFields": ["id", "kind", "sessionId", "toolExecutionId", "title", "summary", "details", "status", "createdAt"]
+    }
+  ],
+  "coreWebSocketEvents": [
+    "message.created",
+    "message.delta",
+    "message.reasoning_delta",
+    "message.completed",
+    "message.interrupted",
+    "message.error",
+    "turn.steered",
+    "turn.steer_applied",
+    "tool.started",
+    "tool.completed",
+    "side_chat.updated",
+    "identity.updated",
+    "inbox.updated",
+    "work.updated",
+    "system.status"
+  ]
+}

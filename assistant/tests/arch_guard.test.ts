@@ -9,6 +9,48 @@ const assistantDir = path.resolve(import.meta.dir, "..");
 const repoRoot = path.resolve(assistantDir, "..");
 const srcDir = path.join(assistantDir, "src");
 const kernelDir = path.join(srcDir, "kernel");
+const wireContractPath = path.join(repoRoot, "contracts", "wire_contract_v1.json");
+
+interface WireContractDtoSpec {
+  ts: string;
+  swift: string;
+  requiredClientFields: string[];
+  coreFields: string[];
+}
+
+interface WireContractSnapshot {
+  schemaVersion: number;
+  dtos: WireContractDtoSpec[];
+  coreWebSocketEvents: string[];
+}
+
+function loadWireContract(): WireContractSnapshot {
+  return JSON.parse(fs.readFileSync(wireContractPath, "utf8")) as WireContractSnapshot;
+}
+
+function resolveLiveSwiftCoreDir(): string | null {
+  const envOverride = process.env.MORI_APPS_DIR?.trim();
+  if (envOverride === "none") return null;
+
+  const candidateBases = envOverride
+    ? [path.resolve(envOverride)]
+    : [
+        path.join(repoRoot, "apps"),
+        path.resolve(repoRoot, "..", "personal-agent-apps"),
+      ];
+
+  for (const base of candidateBases) {
+    for (const candidate of [path.join(base, "CompanionKit", "Core"), path.join(base, "apps", "CompanionKit", "Core")]) {
+      if (
+        fs.existsSync(path.join(candidate, "BackendModels.swift"))
+        && fs.existsSync(path.join(candidate, "AssistantAPI.swift"))
+      ) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
 
 function walkTs(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -154,54 +196,21 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
     expect(forbidden).toEqual([]);
   });
 
-  test("core TS interfaces stay wire-compatible with Swift BackendModels DTOs", () => {
+  test("core TS interfaces stay wire-compatible with contract snapshot and live Swift BackendModels DTOs (when present)", () => {
     const tsTypes = fs.readFileSync(path.join(srcDir, "types.ts"), "utf8");
-    const swiftModels = fs.readFileSync(path.join(repoRoot, "apps", "CompanionKit", "Core", "BackendModels.swift"), "utf8");
+    const contract = loadWireContract();
+    const swiftCoreDir = resolveLiveSwiftCoreDir();
+    const swiftModels = swiftCoreDir
+      ? fs.readFileSync(path.join(swiftCoreDir, "BackendModels.swift"), "utf8")
+      : null;
 
-    const contractPairs: Array<{ ts: string; swift: string; coreFields: string[] }> = [
-      {
-        ts: "SessionRecord",
-        swift: "SessionDTO",
-        coreFields: ["id", "kind", "title", "status", "channel", "dataClass", "isPrimary", "createdAt", "updatedAt"],
-      },
-      {
-        ts: "MessageRecord",
-        swift: "MessageDTO",
-        coreFields: ["id", "sessionId", "role", "content", "status", "dataClass", "metadata", "createdAt", "updatedAt"],
-      },
-      {
-        ts: "MessageImageAttachment",
-        swift: "MessageImageAttachmentDTO",
-        coreFields: ["workspacePath", "basename", "mimeType", "sizeBytes"],
-      },
-      {
-        ts: "ActiveLiveToolState",
-        swift: "ActiveLiveToolDTO",
-        coreFields: ["callId", "toolName", "summary", "status", "detail", "approval"],
-      },
-      {
-        ts: "ActiveTurnSnapshot",
-        swift: "ActiveTurnSnapshotDTO",
-        coreFields: ["messageId", "tools", "reasoningSummary", "pendingSteerCount"],
-      },
-      {
-        ts: "SideChatRecord",
-        swift: "SideChatDTO",
-        coreFields: ["sessionId", "parentSessionId", "anchorMessageId", "topic", "status", "distilledSummary", "createdAt", "updatedAt"],
-      },
-      {
-        ts: "ApprovalRequestRecord",
-        swift: "ApprovalDTO",
-        coreFields: ["id", "kind", "sessionId", "toolExecutionId", "title", "summary", "details", "status", "createdAt"],
-      },
-    ];
+    expect(contract.dtos.length).toBeGreaterThanOrEqual(7);
 
-    for (const pair of contractPairs) {
+    for (const pair of contract.dtos) {
       const tsFields = parseTsInterfaceFields(tsTypes, pair.ts);
-      const swift = parseSwiftStructFields(swiftModels, pair.swift);
 
-      // Every required (non-optional) Swift DTO field MUST exist on the TS contract, or JSONDecoder will fail at runtime.
-      for (const reqField of swift.required) {
+      // Every required client field in the frozen wire contract MUST remain present on the TS contract.
+      for (const reqField of pair.requiredClientFields) {
         expect({ pair: `${pair.ts}<->${pair.swift}`, field: reqField, presentInTs: tsFields.has(reqField) }).toEqual({
           pair: `${pair.ts}<->${pair.swift}`,
           field: reqField,
@@ -209,49 +218,58 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
         });
       }
 
-      // Every golden-core shared field MUST exist in both TS and Swift models.
+      // Every golden-core shared field MUST exist in TS.
       for (const field of pair.coreFields) {
-        expect({ pair: `${pair.ts}<->${pair.swift}`, field, inTs: tsFields.has(field), inSwift: swift.all.has(field) }).toEqual({
+        expect({ pair: `${pair.ts}<->${pair.swift}`, field, inTs: tsFields.has(field) }).toEqual({
           pair: `${pair.ts}<->${pair.swift}`,
           field,
           inTs: true,
-          inSwift: true,
         });
+      }
+
+      // When sibling/configured Swift frontend repo is present on disk, also cross-check live Swift structs.
+      if (swiftModels) {
+        const swift = parseSwiftStructFields(swiftModels, pair.swift);
+        for (const reqField of swift.required) {
+          expect({ pair: `${pair.ts}<->${pair.swift}`, field: reqField, presentInTs: tsFields.has(reqField) }).toEqual({
+            pair: `${pair.ts}<->${pair.swift}`,
+            field: reqField,
+            presentInTs: true,
+          });
+        }
+        for (const field of pair.coreFields) {
+          expect({ pair: `${pair.ts}<->${pair.swift}`, field, inSwift: swift.all.has(field) }).toEqual({
+            pair: `${pair.ts}<->${pair.swift}`,
+            field,
+            inSwift: true,
+          });
+        }
       }
     }
   });
 
-  test("core WebSocket RuntimeEvent types match Swift AssistantAPI event cases", () => {
+  test("core WebSocket RuntimeEvent types match contract snapshot and live Swift AssistantAPI event cases (when present)", () => {
     const tsTypes = fs.readFileSync(path.join(srcDir, "types.ts"), "utf8");
-    const swiftApi = fs.readFileSync(path.join(repoRoot, "apps", "CompanionKit", "Core", "AssistantAPI.swift"), "utf8");
+    const contract = loadWireContract();
+    const swiftCoreDir = resolveLiveSwiftCoreDir();
+    const swiftEvents = swiftCoreDir
+      ? parseSwiftWsEventTypes(fs.readFileSync(path.join(swiftCoreDir, "AssistantAPI.swift"), "utf8"))
+      : null;
 
     const tsEvents = parseTsRuntimeEventTypes(tsTypes);
-    const swiftEvents = parseSwiftWsEventTypes(swiftApi);
+    expect(contract.coreWebSocketEvents.length).toBeGreaterThanOrEqual(15);
 
-    const coreEvents = [
-      "message.created",
-      "message.delta",
-      "message.reasoning_delta",
-      "message.completed",
-      "message.interrupted",
-      "message.error",
-      "turn.steered",
-      "turn.steer_applied",
-      "tool.started",
-      "tool.completed",
-      "side_chat.updated",
-      "identity.updated",
-      "inbox.updated",
-      "work.updated",
-      "system.status",
-    ];
-
-    for (const eventName of coreEvents) {
-      expect({ eventName, inTs: tsEvents.has(eventName), inSwift: swiftEvents.has(eventName) }).toEqual({
+    for (const eventName of contract.coreWebSocketEvents) {
+      expect({ eventName, inTs: tsEvents.has(eventName) }).toEqual({
         eventName,
         inTs: true,
-        inSwift: true,
       });
+      if (swiftEvents) {
+        expect({ eventName, inSwift: swiftEvents.has(eventName) }).toEqual({
+          eventName,
+          inSwift: true,
+        });
+      }
     }
   });
 
