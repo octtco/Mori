@@ -473,7 +473,8 @@ describe("Harness FIFO tool dispatch", () => {
     const { db, runtime, tools } = fixture(providerWith(async function* (request) {
       sent.push(request); yield completed("", [call("repeat_read")]);
     }));
-    tools.registerTool({ descriptor: descriptor("repeat_read"), execute: async () => ({ output: "read" }) });
+    let readSeq = 0;
+    tools.registerTool({ descriptor: descriptor("repeat_read"), execute: async () => ({ output: `read_${++readSeq}` }) });
     for (const [kind, limit] of [["bot", 12], ["work", 36]] as const) {
       const session = db.createSession({ kind });
       const result = await runtime.sendMessage({ sessionId: session.id, content: "Keep reading" }).completion;

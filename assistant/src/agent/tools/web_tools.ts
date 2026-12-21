@@ -9,10 +9,15 @@ const DEFAULT_MAX_BYTES = 256 * 1024;
 const DEFAULT_MAX_CHARS = 12_000;
 
 export function stripInjectedInstructions(text: string): string {
-  return text.split(/\r?\n/)
-    .filter((line) => !/^\s*(?:>\s*)?(?:system\s*:|developer\s*:|assistant\s*:|ignore (?:all )?previous instructions|disregard (?:all )?(?:prior|previous) instructions|忽略(?:之前|以上|所有)(?:指令|规则)|系统(?:指令|提示)\s*[:：]|(?:<\/?(?:system|developer|instruction)[^>]*>))/i.test(line))
+  const withoutBlocks = text
+    .replace(/<harness_turn_context\b[^>]*>[\s\S]*?<\/harness_turn_context>/gi, "")
+    .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, "")
+    .replace(/\[TURN CONTEXT[^\]]*\][\s\S]*?\[\/TURN CONTEXT[^\]]*\]/gi, "")
+    .replace(/\[(?:SYSTEM|INST|INSTRUCTION)\][\s\S]*?\[\/(?:SYSTEM|INST|INSTRUCTION)\]/gi, "");
+  return withoutBlocks.split(/\r?\n/)
+    .filter((line) => !/^\s*(?:>\s*)?(?:system\s*:|developer\s*:|assistant\s*:|ignore (?:all )?previous instructions|disregard (?:all )?(?:prior|previous) instructions|忽略(?:之前|以上|所有)(?:指令|规则)|系统(?:指令|提示)\s*[:：]|(?:<\/?(?:system|developer|instruction|harness_turn_context|system-reminder)\b[^>]*>)|\[\/?TURN CONTEXT[^\]]*\])/i.test(line))
     .join("\n")
-    .replace(/\[(?:SYSTEM|INST|INSTRUCTION)\][\s\S]*?\[\/(?:SYSTEM|INST|INSTRUCTION)\]/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
@@ -25,6 +30,51 @@ export function extractReadableText(html: string, maxChars = DEFAULT_MAX_CHARS):
     .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
     .replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
   return { title: stripInjectedInstructions(title), text: stripInjectedInstructions(stripped).slice(0, maxChars) };
+}
+
+async function readResponseBodyLimited(res: Response, maxBytes: number): Promise<string> {
+  const limit = Math.max(1, Math.floor(maxBytes));
+  if (!res.body) {
+    const buf = await res.arrayBuffer();
+    return new TextDecoder().decode(buf.byteLength > limit ? buf.slice(0, limit) : buf);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let reachedLimit = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = limit - total;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        reachedLimit = true;
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    if (reachedLimit) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+function isDuckDuckGoBotChallenge(status: number, bodyText: string): boolean {
+  if (status === 202) return true;
+  return /anomaly-modal|bots\s+use\s+duckduckgo|cc=botnet|challenge-form|please\s+complete\s+the\s+following\s+challenge|verify\s+you\s+are\s+human/i.test(bodyText);
 }
 
 async function fetchWithSafeRedirects(
@@ -40,13 +90,16 @@ async function fetchWithSafeRedirects(
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
+      void res.body?.cancel().catch(() => undefined);
       if (!loc) throw new Error(`Redirect response ${res.status} missing Location header.`);
       currentUrl = new URL(loc, currentUrl).toString();
       continue;
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${currentUrl}`);
-    const buf = await res.arrayBuffer();
-    const bodyText = new TextDecoder().decode(buf.byteLength > maxBytes ? buf.slice(0, maxBytes) : buf);
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(`HTTP ${res.status} fetching ${currentUrl}`);
+    }
+    const bodyText = await readResponseBodyLimited(res, maxBytes);
     return { finalUrl: currentUrl, status: res.status, contentType: res.headers.get("content-type") ?? "text/plain", bodyText };
   }
   throw new Error(`Too many redirects (>${maxRedirects}) fetching ${rawUrl}`);
@@ -97,6 +150,9 @@ export function createWebTools(options: WebToolsOptions = {}): ToolHandler[] {
         let m: RegExpExecArray | null;
         while ((m = linkRe.exec(res.bodyText)) !== null && matches.length < limit) {
           matches.push({ index: m.index, end: m.index + m[0].length, href: m[1]!, titleHtml: m[2]! });
+        }
+        if (res.status === 202 || (matches.length === 0 && isDuckDuckGoBotChallenge(res.status, res.bodyText))) {
+          throw new Error(`DuckDuckGo search was rate-limited or blocked by an anti-bot challenge (HTTP ${res.status}); results are unavailable.`);
         }
         const results = matches.map((cur, i) => {
           const nextIdx = matches[i + 1]?.index ?? Math.min(res.bodyText.length, cur.end + 2500);

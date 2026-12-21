@@ -586,8 +586,10 @@ export function probeAcpAgentStatus(
     binaryPath,
     commandPreview,
     installCommand: preset.installCommand,
-    detail: authenticated
-      ? `${preset.displayName} 已就绪${version ? ` (${version})` : ""} · ACP v1`
-      : authDetail,
+    detail: !authenticated
+      ? authDetail
+      : preset.supportsLoginStatusCheck
+        ? `${preset.displayName} 已就绪${version ? ` (${version})` : ""} · ACP v1`
+        : `${preset.displayName} 已检测到二进制${version ? ` (${version})` : ""}（未验证登录态/额度）· ACP v1`,
   };
 }

@@ -1025,6 +1025,8 @@ export class AcpCapabilityStore {
         ? `${e.stats.completedRuns}/${e.stats.totalRuns} ok (${successRate}%), rework=${e.stats.reworkCount}, avg=${formatDurationShort(e.stats.avgDurationMs)}`
         : "no runs yet";
       const warn = options.unavailableWarnings?.get(e.agentId);
+      const preset = getAcpAgentPreset(e.agentId);
+      const authUnverified = !preset.supportsLoginStatusCheck && e.stats.totalRuns === 0;
       const parts = [
         `node=${e.nodeId}`,
         `role=${e.roleTag || "general_coding"}`,
@@ -1032,6 +1034,7 @@ export class AcpCapabilityStore {
         `ver=${e.version ?? "unknown"}`,
         `probed=${e.lastProbedAt ? formatLocalTimestamp(e.lastProbedAt) : "unknown"}`,
         `stats=${statsSummary}`,
+        ...(authUnverified ? ["auth=unverified_binary_only"] : []),
         ...(e.needsResearch ? ["needsResearch=true"] : []),
         ...(warn ? [`WARNING=user_reported_unavailable@${formatLocalTimestamp(warn.updatedAt)} (DO NOT auto-dispatch; disable via acp_agent_manage or verify with user)`] : []),
       ];

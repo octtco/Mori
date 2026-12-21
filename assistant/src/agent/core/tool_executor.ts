@@ -15,6 +15,24 @@ import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./con
 import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
 export const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
+export const MAX_IDENTICAL_TOOL_CALLS_PER_TURN = 2;
+
+export interface ToolRepeatTrackerEntry {
+  count: number;
+  lastOutputHash: string | null;
+}
+
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJson);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      out[key] = canonicalizeJson((value as Record<string, unknown>)[key]);
+    }
+    return out;
+  }
+  return value;
+}
 
 // --- FIFO Reader-Writer Lock for Parallel Safe Tools ---
 
@@ -172,6 +190,7 @@ export async function executeToolBatch(params: {
   emit: (event: RuntimeEvent) => void; items: ModelConversationItem[];
   executedTools: ToolExecutionRecord[]; turnApprovals: ApprovalRequestRecord[]; turnToolTrace: PersistedToolTraceEntry[];
   traceStore?: TraceStore; traceId?: string; parentSpanId?: string;
+  assistantStepText?: string; toolCallRepeatCounts?: Map<string, ToolRepeatTrackerEntry>;
 }): Promise<void> {
   const { db, toolGateway, rwLock, session, assistantMessageId, scope, responseDataClass, signal, emit, traceStore } = params;
   const activeTrace = getCurrentTraceContext();
@@ -179,6 +198,7 @@ export async function executeToolBatch(params: {
   const parentSpanId = params.parentSpanId ?? activeTrace?.spanId ?? null;
   const initialCount = params.executedTools.length;
   const batchFailure: { error?: unknown; failed: boolean } = { failed: false };
+  const batchRepeatSeen = new Map<string, number>();
 
   let batchHaltedReason: string | null = null;
   const plannedCalls = params.pendingCalls.map((call) => {
@@ -193,14 +213,20 @@ export async function executeToolBatch(params: {
   const runSingle = async (entry: (typeof plannedCalls)[number]): Promise<ToolBatchResult | null> => {
     const { call, callId, resolvedName, admission } = entry;
     if (signal.aborted || batchFailure.failed) return null;
-    const parsedArgs = parseToolArguments(call.argumentsJson) ?? {};
+    const rawArgumentsJson = typeof call.argumentsJson === "string" ? call.argumentsJson : "";
+    const rawTrimmed = rawArgumentsJson.trim();
+    const parsedMaybe = parseToolArguments(rawArgumentsJson);
+    const malformedArgs = rawTrimmed.length > 0 && parsedMaybe === undefined;
+    const parsedArgs = parsedMaybe ?? {};
     const argumentsJson = JSON.stringify(parsedArgs);
-    const argsHash = createHash("sha256").update(argumentsJson, "utf8").digest("hex").slice(0, 16);
+    const canonicalArgsJson = malformedArgs ? rawTrimmed : JSON.stringify(canonicalizeJson(parsedArgs));
+    const argsHash = createHash("sha256").update(canonicalArgsJson, "utf8").digest("hex").slice(0, 16);
     const traceVendorExtra = call.vendorExtra && !detectInlineSecretPattern([JSON.stringify(call.vendorExtra)]) ? call.vendorExtra : undefined;
     const callItem: ToolCallItem = { ...call, type: "function_call", callId, argumentsJson, dataClass: responseDataClass };
     const res: ToolBatchResult = { call: callItem, admission };
     const activity = { sessionId: session.id, messageId: assistantMessageId, callId: call.callId, toolName: call.name };
-    const traceCall = { callId: call.callId, toolName: call.name, argsPreview: toolTracePreview(argumentsJson, 240), argumentsJson: traceArguments(argumentsJson), vendorExtra: traceVendorExtra, admission };
+    const rawOrCanonicalForTrace = malformedArgs ? rawTrimmed : argumentsJson;
+    const traceCall = { callId: call.callId, toolName: call.name, argsPreview: toolTracePreview(rawOrCanonicalForTrace, 240), argumentsJson: traceArguments(rawOrCanonicalForTrace), vendorExtra: traceVendorExtra, admission };
     const setOutput = (output: string) => { res.output = { type: "function_call_output", callId, output, dataClass: callItem.dataClass }; };
     const toolStartedMs = Date.now();
     const toolSpanId = traceStore && traceId ? newSpanId() : null;
@@ -260,6 +286,38 @@ export async function executeToolBatch(params: {
           finishToolSpan("skipped", { status: "blocked", reason, permissionSource: scopeBlocked ? "public_only_scope" : "session_kind" });
           return res;
         }
+        if (malformedArgs) {
+          const detail = "工具调用参数不是合法的 JSON 对象（可能被截断或格式损坏），本次工具未执行。";
+          const rawPreview = toolTracePreview(rawTrimmed, 200);
+          res.trace = { ...traceCall, status: "failed", dataClass: responseDataClass, errorText: detail };
+          emit({ type: "tool.completed", ...activity, status: "failed", detail });
+          setOutput(JSON.stringify({
+            error: "invalid_tool_arguments_json",
+            tool: call.name,
+            message: `${detail}请重新生成完整、合法的 JSON 对象参数后再调用。`,
+            rawPreview,
+          }));
+          finishToolSpan("error", { status: "failed", reason: "invalid_tool_arguments_json", errorText: detail }, "tool.invalid_arguments_json", "SyntaxError");
+          return res;
+        }
+        const repeatKey = `${resolvedName}:${argsHash}`;
+        const prevRepeat = params.toolCallRepeatCounts?.get(repeatKey);
+        const batchSeen = (batchRepeatSeen.get(repeatKey) ?? 0) + 1;
+        batchRepeatSeen.set(repeatKey, batchSeen);
+        const projectedRepeatCount = (prevRepeat?.count ?? 0) + batchSeen;
+        if (params.toolCallRepeatCounts && projectedRepeatCount > MAX_IDENTICAL_TOOL_CALLS_PER_TURN) {
+          const detail = `检测到同一工具 ${resolvedName} 使用完全相同参数连续无进展重复调用第 ${projectedRepeatCount} 次，已拦截以避免死循环。`;
+          res.trace = { ...traceCall, status: "failed", dataClass: responseDataClass, errorText: detail };
+          emit({ type: "tool.completed", ...activity, status: "failed", detail });
+          setOutput(JSON.stringify({
+            error: "tool_loop_detected",
+            tool: resolvedName,
+            repeatCount: projectedRepeatCount,
+            message: `${detail}请更换参数/策略、改用其他工具，或直接向用户如实说明当前已获取的信息与限制。`,
+          }));
+          finishToolSpan("error", { status: "failed", reason: "tool_loop_detected", repeatCount: projectedRepeatCount, errorText: detail }, "tool.loop_detected", "ToolLoopGuard");
+          return res;
+        }
         emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
         if (params.interactive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
           const approval = proposeReminder(toolGateway, session, parsedArgs, responseDataClass, assistantMessageId);
@@ -282,6 +340,20 @@ export async function executeToolBatch(params: {
           contextDataClasses: [params.userDataClass, ...params.contextDataClasses], channelDataScope: scope,
         });
         const ex = outcome.execution;
+        if (params.toolCallRepeatCounts) {
+          const outputHash = createHash("sha256")
+            .update(`${ex.status}:${ex.errorText ?? ""}:${outcome.outputText}`, "utf8")
+            .digest("hex")
+            .slice(0, 16);
+          const curEntry = params.toolCallRepeatCounts.get(repeatKey);
+          const nextEntry: ToolRepeatTrackerEntry = curEntry && curEntry.lastOutputHash === outputHash
+            ? { count: curEntry.count + 1, lastOutputHash: outputHash }
+            : { count: 1, lastOutputHash: outputHash };
+          if (ex.sideEffect && ex.status === "completed") {
+            params.toolCallRepeatCounts.clear();
+          }
+          params.toolCallRepeatCounts.set(repeatKey, nextEntry);
+        }
         res.execution = ex;
         res.approval = outcome.approval;
         if (traceStore && traceId && toolSpanId) {
@@ -401,6 +473,15 @@ export async function executeToolBatch(params: {
   if (batchFailure.failed) throw batchFailure.error;
   signal.throwIfAborted();
 
+  if (params.assistantStepText?.trim()) {
+    params.items.push({
+      type: "message",
+      role: "assistant",
+      content: params.assistantStepText,
+      dataClass: responseDataClass,
+      messageId: assistantMessageId,
+    });
+  }
   params.items.push(...stepCalls, ...stepOutputs);
   const last = params.items.at(-1);
   if (params.executedTools.length > initialCount && last?.type === "function_call_output") {

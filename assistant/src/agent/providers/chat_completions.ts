@@ -84,7 +84,13 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
           if (!batch) {
             batch = [];
             const reasoning = deepSeek && request.reasoningEffort !== "off" && !request.omitReasoningParameters ? item.providerContext?.deepseekReasoning : undefined;
-            messages.push({ role: "assistant", content: "", tool_calls: batch, ...(reasoning ? { reasoning_content: reasoning } : {}) });
+            const prev = messages.at(-1);
+            if (prev && prev.role === "assistant" && !prev.tool_calls) {
+              prev.tool_calls = batch;
+              if (reasoning && !prev.reasoning_content) prev.reasoning_content = reasoning;
+            } else {
+              messages.push({ role: "assistant", content: "", tool_calls: batch, ...(reasoning ? { reasoning_content: reasoning } : {}) });
+            }
           }
           batch.push({ ...item.vendorExtra, id: callId(item.callId), type: "function", function: { name: item.name, arguments: parseToolArguments(item.argumentsJson) ? item.argumentsJson : "{}" } });
         } else {

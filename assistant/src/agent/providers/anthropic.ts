@@ -71,12 +71,23 @@ export class AnthropicMessagesProvider implements ModelProvider {
       append(role, { type: "text", text: content });
       for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } });
     };
+    const appendThinking = (block: Block) => {
+      if (!sendable(block)) return;
+      const prev = messages.at(-1);
+      if (prev?.role === "assistant") {
+        const firstNonThinkingIdx = prev.content.findIndex((b) => b.type !== "thinking" && b.type !== "redacted_thinking");
+        if (firstNonThinkingIdx >= 0) prev.content.splice(firstNonThinkingIdx, 0, block);
+        else prev.content.push(block);
+      } else {
+        messages.push({ role: "assistant", content: [block] });
+      }
+    };
     if (request.items?.length) {
       for (const item of request.items) {
         if (item.type === "message") appendMsg(item);
         else if (item.type === "function_call") {
           if (request.reasoningEffort !== "off" && !request.omitReasoningParameters) {
-            for (const block of item.providerContext?.anthropicThinking ?? []) append("assistant", block);
+            for (const block of item.providerContext?.anthropicThinking ?? []) appendThinking(block);
           }
           append("assistant", { type: "tool_use", id: callId(item.callId), name: item.name, input: parseToolArguments(item.argumentsJson) ?? {} });
         } else append("user", { type: "tool_result", tool_use_id: callId(item.callId), content: item.output });

@@ -1104,7 +1104,12 @@ export class LearningWorker {
           continue;
         }
         const expectedKind = decision.kind === "entity_transition" ? "episode" : "candidate";
-        if (loaded.kind !== expectedKind) {
+        const isPromotedPreferenceTarget =
+          decision.kind === "preference_candidate"
+          && loaded.kind === "episode"
+          && loaded.currentStatus === "confirmed_preference"
+          && Boolean(loaded.entityKey);
+        if (loaded.kind !== expectedKind && !isPromotedPreferenceTarget) {
           this.db.appendAuditEvent({
             eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
             payload: { eventId: event.eventId, reason: "target_kind_mismatch", targetItemId: decision.targetItemId, actualKind: loaded.kind },
@@ -1189,6 +1194,47 @@ export class LearningWorker {
           recordProposalOutcome({ index: idx, kind: decision.kind, decision: "accepted", reason: res.created ? "entity_created" : "entity_updated", targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
         } else {
           recordProposalOutcome({ index: idx, kind: decision.kind, decision: "unchanged", reason: "idempotent_unchanged", targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
+        }
+        continue;
+      }
+
+      // Reinforce an already-promoted preference wiki (`kind="episode"`, `currentStatus="confirmed_preference"`) cleanly
+      // instead of rejecting with `target_kind_mismatch` when the model re-observes a promoted preference.
+      if (
+        decision.kind === "preference_candidate"
+        && existingTargetDoc
+        && existingTargetDoc.kind === "episode"
+        && existingTargetDoc.currentStatus === "confirmed_preference"
+        && existingTargetDoc.entityKey
+      ) {
+        if (origin === "web") {
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "skipped", reason: "untrusted_web_origin", targetItemId: existingTargetDoc.id, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
+          continue;
+        }
+        const summary = decision.summary!.trim().slice(0, 400);
+        const slug = existingTargetDoc.filePath.replace(/\.md$/, "").split(/[\\/]/).pop()
+          || existingTargetDoc.entityKey.replace(/[^a-zA-Z0-9_-]+/g, "_");
+        const res = this.cognitiveIndex.transitionEntityStateAndSync({
+          entityKey: existingTargetDoc.entityKey,
+          slug,
+          title: existingTargetDoc.title || decision.title?.trim() || slug,
+          scope: existingTargetDoc.scope,
+          visibility,
+          nextStatus: "confirmed_preference",
+          nextCurrentSummary: `${summary}${factNote}`,
+          occurredAt: messageOccurredAt,
+          sourceRef: primarySourceRef,
+          sourceRefs: allSourceRefs,
+          idempotencyKey: `turn_learn:${latestSource.id}:preference_reinforce:${slug}:${idx}`,
+          category: "preferences",
+        });
+        if (!res.ok) {
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: res.reason, targetItemId: existingTargetDoc.id, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
+        } else if (!res.unchanged) {
+          written += 1;
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "accepted", reason: "confirmed_preference_reinforced", targetItemId: existingTargetDoc.id, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
+        } else {
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "unchanged", reason: "idempotent_unchanged", targetItemId: existingTargetDoc.id, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
         }
         continue;
       }

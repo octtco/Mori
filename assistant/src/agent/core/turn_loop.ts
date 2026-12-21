@@ -29,7 +29,7 @@ import {
   type CompactionEvent,
 } from "./rolling_context.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
-import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock } from "./tool_executor.ts";
+import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
@@ -747,7 +747,15 @@ export class AssistantRuntime {
     const drainedSteerMessages: MessageRecord[] = [];
     const aggregateUsage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
     const rwLock = new ToolRwLock();
+    const toolCallRepeatCounts = new Map<string, ToolRepeatTrackerEntry>();
     let accumulated = "", reasoningAccumulated = "", lastResponseId: string | null = null, lastFlushAt = Date.now();
+    let needsStepTextSeparator = false;
+    const stepTextSeparator = (existing: string, incoming: string): string => {
+      if (!existing || !incoming) return "";
+      const trailing = existing.endsWith("\n\n") ? 2 : existing.endsWith("\n") ? 1 : 0;
+      const leading = incoming.startsWith("\n\n") ? 2 : incoming.startsWith("\n") ? 1 : 0;
+      return "\n".repeat(Math.max(0, 2 - (trailing + leading)));
+    };
     let imagesDisabled = false, reasoningDisabled = false, hasRestrictedSteers = false;
     let reasoningEffortOverride: ReasoningEffort | undefined;
     let reasoningStepDownCount = 0;
@@ -764,6 +772,8 @@ export class AssistantRuntime {
       if (!queue?.length) return false;
       this.pendingSteers.delete(session.id);
       snapshot.pendingSteerCount = 0;
+      toolCallRepeatCounts.clear();
+      if (accumulated.length > 0) needsStepTextSeparator = true;
       if (stepText) items.push({ type: "message", role: "assistant", content: stepText, dataClass: responseDataClass, messageId: assistantMessage.id });
       const steerMessageIds = queue.map(({ message, images, allowRestrictedModelEgress: allowed }) => {
         drainedSteerMessages.push(message);
@@ -892,12 +902,20 @@ export class AssistantRuntime {
                   this.emit({ type: "message.reasoning_delta", sessionId: session.id, messageId: assistantMessage.id, delta: snapshot.reasoningSummary === "[redacted secret]" ? snapshot.reasoningSummary : chunk.text });
                 }
               } else if (chunk.type === "delta") {
-                stepText += chunk.text; accumulated += chunk.text;
-                this.emit({ type: "message.delta", sessionId: session.id, messageId: assistantMessage.id, delta: chunk.text });
-                const now = Date.now();
-                if (now - lastFlushAt >= STREAM_FLUSH_INTERVAL_MS) { assistantMessage = this.db.updateMessage(assistantMessage.id, { content: accumulated }); lastFlushAt = now; }
+                if (chunk.text) {
+                  const sep = needsStepTextSeparator ? stepTextSeparator(accumulated, chunk.text) : "";
+                  needsStepTextSeparator = false;
+                  stepText += chunk.text; accumulated += sep + chunk.text;
+                  this.emit({ type: "message.delta", sessionId: session.id, messageId: assistantMessage.id, delta: sep + chunk.text });
+                  const now = Date.now();
+                  if (now - lastFlushAt >= STREAM_FLUSH_INTERVAL_MS) { assistantMessage = this.db.updateMessage(assistantMessage.id, { content: accumulated }); lastFlushAt = now; }
+                }
               } else if (chunk.type === "completed") {
-                if (!stepText && chunk.text) { stepText = chunk.text; accumulated += chunk.text; }
+                if (!stepText && chunk.text) {
+                  const sep = needsStepTextSeparator ? stepTextSeparator(accumulated, chunk.text) : "";
+                  needsStepTextSeparator = false;
+                  stepText = chunk.text; accumulated += sep + chunk.text;
+                }
                 if (chunk.toolCalls?.length) pendingCalls = chunk.toolCalls;
                 if (chunk.finishReason) lastFinishReason = chunk.finishReason;
                 aggregateUsage.inputTokens += chunk.usage.inputTokens;
@@ -953,7 +971,9 @@ export class AssistantRuntime {
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
           interactive: !!chat, signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
           traceStore: opts.traceStore, traceId, parentSpanId: turnSpanId,
+          assistantStepText: stepText, toolCallRepeatCounts,
         });
+        if (accumulated.length > 0) needsStepTextSeparator = true;
         const nextDc = resolveEffectiveDataClass([responseDataClass, ...executedTools.slice(beforeTools).map((e) => e.dataClass)]) as StoredDataClass;
         if (nextDc !== responseDataClass) {
           responseDataClass = nextDc;

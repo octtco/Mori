@@ -296,6 +296,8 @@ export class InlineCardsService {
         buttonText: params.req.button_text ?? null,
       },
     });
+    // Async turn failures are persisted and broadcast via runtime events; observe completion to prevent unhandled rejections.
+    void handle.completion.catch(() => undefined);
 
     return {
       status: 200,
