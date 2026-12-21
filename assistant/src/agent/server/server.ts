@@ -183,23 +183,12 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         const clientWs = ws as ServerWebSocket<WsUiClientData>;
         sockets.add(clientWs);
         const localDevice = options.deps.db.getLocalDeviceIdentity();
-        const latestEventSeq = options.deps.runtime.getLatestEventSeq();
-        clientWs.send(JSON.stringify({
-          type: "system.status",
-          eventSeq: latestEventSeq,
-          emittedAt: new Date().toISOString(),
-          originDeviceId: localDevice.deviceId,
-          status: {
-            online: true,
-            deviceId: localDevice.deviceId,
-            latestEventSeq,
-            provider: options.deps.gateway.getProviderInfo(),
-          },
-        }));
+        let latestEventSeq = options.deps.runtime.getLatestEventSeq();
         let gapDetected = false;
         if (clientWs.data.afterEventSeq !== undefined) {
           const replay = options.deps.runtime.getEventsSince(clientWs.data.afterEventSeq);
           gapDetected = replay.gapDetected;
+          latestEventSeq = replay.latestEventSeq;
           if (replay.gapDetected) {
             clientWs.send(JSON.stringify({
               type: "sync.resync_required",
@@ -215,6 +204,18 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             }
           }
         }
+        clientWs.send(JSON.stringify({
+          type: "system.status",
+          eventSeq: latestEventSeq,
+          emittedAt: new Date().toISOString(),
+          originDeviceId: localDevice.deviceId,
+          status: {
+            online: true,
+            deviceId: localDevice.deviceId,
+            latestEventSeq,
+            provider: options.deps.gateway.getProviderInfo(),
+          },
+        }));
         // Gate ws_connect traces to error/gap events only so normal healthy UI connects incur 0 WAL writes.
         if (gapDetected && options.deps.traceStore) {
           const wsTraceId = newTraceId();

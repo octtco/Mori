@@ -412,6 +412,51 @@ describe("Performance & Correctness Regressions (SQLite, Vault, Workspace, HTTP/
       const warmExecMs = performance.now() - tExec;
       expect(warmExec.status).toBe(200);
       expect(warmExecMs).toBeLessThan(25);
+
+      // 7. Codex F-P1-1 & F-P1-2 backend seam:
+      //    - `/api/chat/main` (full & paged) + `/api/sessions/:id/messages` return atomic `latestEventSeq`
+      //    - WS `afterEventSeq` replay delivers all missed events BEFORE `system.status` watermark
+      const seqBeforeEmit = app.runtime.getLatestEventSeq();
+      app.runtime.emit({ type: "inbox.updated", approvalId: "apr_replay_1" });
+      app.runtime.emit({ type: "inbox.updated", approvalId: "apr_replay_2" });
+      const seqAfterEmit = app.runtime.getLatestEventSeq();
+      expect(seqAfterEmit).toBe(seqBeforeEmit + 2);
+
+      const mainChatRes = await fetch(`${app.server.url}/api/chat/main`);
+      expect(mainChatRes.status).toBe(200);
+      const mainChatJson = (await mainChatRes.json()) as { latestEventSeq?: number };
+      expect(mainChatJson.latestEventSeq).toBe(seqAfterEmit);
+
+      const pagedChatRes = await fetch(`${app.server.url}/api/chat/main?limit=5`);
+      expect(pagedChatRes.status).toBe(200);
+      const pagedChatJson = (await pagedChatRes.json()) as { latestEventSeq?: number };
+      expect(pagedChatJson.latestEventSeq).toBe(seqAfterEmit);
+
+      const sessMsgRes = await fetch(`${app.server.url}/api/sessions/${mainSession.id}/messages`);
+      expect(sessMsgRes.status).toBe(200);
+      const sessMsgJson = (await sessMsgRes.json()) as { latestEventSeq?: number };
+      expect(sessMsgJson.latestEventSeq).toBe(seqAfterEmit);
+
+      const replayFrames: Array<{ type?: string; eventSeq?: number; approvalId?: string }> = [];
+      const replayWsUrl = `${app.server.url.replace(/^http/, "ws")}/ws?afterEventSeq=${seqBeforeEmit}`;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("WS replay timeout")), 3000);
+        const ws = new WebSocket(replayWsUrl);
+        ws.onmessage = (ev) => {
+          replayFrames.push(JSON.parse(String(ev.data)) as { type?: string; eventSeq?: number; approvalId?: string });
+          if (replayFrames.length >= 3) {
+            clearTimeout(timer);
+            ws.close(1000, "done");
+          }
+        };
+        ws.onclose = () => resolve();
+        ws.onerror = (e) => { clearTimeout(timer); reject(e); };
+      });
+      expect(replayFrames.map((f) => f.type)).toEqual(["inbox.updated", "inbox.updated", "system.status"]);
+      expect(replayFrames.map((f) => f.approvalId)).toEqual(["apr_replay_1", "apr_replay_2", undefined]);
+      expect(replayFrames[0]?.eventSeq).toBe(seqBeforeEmit + 1);
+      expect(replayFrames[1]?.eventSeq).toBe(seqBeforeEmit + 2);
+      expect(replayFrames[2]?.eventSeq).toBe(seqAfterEmit);
     } finally {
       app.shutdown();
       fs.rmSync(tmpDir, { recursive: true, force: true });

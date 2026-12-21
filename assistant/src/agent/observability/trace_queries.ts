@@ -400,6 +400,19 @@ function clipStr(raw: unknown, maxChars = 160): string | null {
   return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
 }
 
+export function extractSpanErrorMessage(summary: Record<string, unknown>, maxChars = 180): string | null {
+  return clipStr(
+    summary.errorMessage
+      ?? summary.errorText
+      ?? summary.error
+      ?? summary.pauseReason
+      ?? summary.stderrSummary
+      ?? summary.reason
+      ?? summary.detail,
+    maxChars,
+  );
+}
+
 const AUDIT_ERROR_EVENT_RE = /(?:fail|error|reject|block|interrupt|abort|timeout|stall|corrupt|invalid|dead_letter|rollback|orphan|denied)/i;
 const AUDIT_BENIGN_EVENTS = new Set(["dreaming.completed", "db.backup_created", "cognition.forgotten_t5", "gateway.model_completed"]);
 
@@ -1345,7 +1358,7 @@ export class TraceQueryService {
           errorCode: s.errorCode,
           agentId: s.summary.agentId ?? null,
           exitCode: s.summary.exitCode ?? null,
-          error: clipStr(s.summary.error ?? s.summary.errorMessage, 160),
+          error: extractSpanErrorMessage(s.summary, 160),
         }));
       return this.fitObjectToCharBudget({
         view: "acp_summary",
@@ -1407,7 +1420,7 @@ export class TraceQueryService {
             kind: s.kind,
             name: s.name,
             errorCode: s.errorCode,
-            message: clipStr(s.summary.errorMessage ?? s.summary.error ?? s.summary.reason ?? s.summary.detail, 140),
+            message: extractSpanErrorMessage(s.summary, 140),
           });
         }
       }
@@ -1435,7 +1448,7 @@ export class TraceQueryService {
           if (typeof s.summary.httpStatus === "number") entry.httpStatus = s.summary.httpStatus;
         } else if (s.kind === "tool" || s.kind === "acp_tool") {
           if (typeof s.summary.spillId === "string") entry.spillId = s.summary.spillId;
-          const errTxt = clipStr(s.summary.error ?? s.summary.errorMessage, 100);
+          const errTxt = extractSpanErrorMessage(s.summary, 120);
           if (errTxt) entry.msg = errTxt;
         } else if (s.kind === "context_manifest") {
           entry.step = s.summary.stepIndex ?? null;
@@ -1560,7 +1573,7 @@ export class TraceQueryService {
     const windowHours = Math.max(1, Math.min(168, Math.round(options.windowHours ?? 24)));
     const sinceIso = new Date(Date.now() - windowHours * 3_600_000).toISOString();
     const excludeTraceIds = options.excludeTraceId ? [options.excludeTraceId] : [];
-    const runLimit = Math.min(8, Math.max(1, Math.trunc(options.limit ?? 5)));
+    const runLimit = Math.min(8, Math.max(1, Math.trunc(options.limit ?? 8)));
     const maxChars = Math.max(1500, Math.min(4400, options.maxChars ?? 4200));
 
     // Fetch recent primary/conversational runs for current session first so leaf runs
@@ -1689,7 +1702,7 @@ export class TraceQueryService {
         at: sp.startedAt,
         code,
         kind: sp.kind,
-        message: clipStr(sp.summary.errorMessage ?? sp.summary.error ?? sp.summary.reason ?? sp.name, 140) ?? sp.name,
+        message: extractSpanErrorMessage(sp.summary, 180) ?? sp.name,
       });
     }
     for (const st of stuckRunning) {
@@ -1873,7 +1886,7 @@ export class TraceQueryService {
       const runsArr = copy.recentRuns as Array<Record<string, unknown>>;
       for (let i = 0; i < runsArr.length; i += 1) {
         const run = runsArr[i]!;
-        const maxLinks = i === 0 ? 4 : 2;
+        const maxLinks = i === 0 ? 4 : 1;
         if (Array.isArray(run.linkedTraces) && run.linkedTraces.length > maxLinks) {
           run.linkedTraces = run.linkedTraces.slice(0, maxLinks);
           copy.truncated = true;
@@ -1884,15 +1897,24 @@ export class TraceQueryService {
         }
       }
       if (JSON.stringify(copy).length <= maxChars) return copy;
-      // Keep top 3 recent runs before trimming recentErrors
-      while (runsArr.length > 3 && JSON.stringify(copy).length > maxChars) {
+      // Clear secondary linkedTraces on older runs (i >= 1) BEFORE dropping recentRuns below 6-8!
+      for (let i = 1; i < runsArr.length; i += 1) {
+        const run = runsArr[i]!;
+        if (Array.isArray(run.linkedTraces) && run.linkedTraces.length > 0) {
+          run.linkedTraces = [];
+          copy.truncated = true;
+        }
+      }
+      if (JSON.stringify(copy).length <= maxChars) return copy;
+      // Keep up to 6 recent runs before trimming lower-priority lists
+      while (runsArr.length > 6 && JSON.stringify(copy).length > maxChars) {
         runsArr.pop();
         copy.truncated = true;
       }
       if (JSON.stringify(copy).length <= maxChars) return copy;
     }
 
-    // Pass 2: trim lower-priority top-level arrays while keeping up to 3 recentErrors & top 2 recentRuns!
+    // Pass 2: trim lower-priority top-level arrays while keeping up to 4 recentErrors & 6 recentRuns!
     const trimOrder: Array<[string, number]> = [
       ["auditEvents", 1],
       ["blobSummary", 1],
@@ -1900,10 +1922,10 @@ export class TraceQueryService {
       ["stepDiffs", 1],
       ["linkedTraces", 2],
       ["acpSpans", 1],
-      ["activeOrWaitingWork", 1],
-      ["pendingApprovals", 1],
-      ["recentErrors", 3],
-      ["recentRuns", 2],
+      ["activeOrWaitingWork", 2],
+      ["pendingApprovals", 2],
+      ["recentErrors", 4],
+      ["recentRuns", 6],
     ];
     for (const [key, minKeep] of trimOrder) {
       const val = copy[key];
@@ -1915,26 +1937,25 @@ export class TraceQueryService {
       if (JSON.stringify(copy).length <= maxChars) return copy;
     }
 
-    // Pass 3: compact `cacheHealth.byLane` and trim further only if still over budget.
+    // Pass 3: compact `cacheHealth.byLane` and clip verbose cause text before dropping recentRuns below 6.
     if (copy.cacheHealth && typeof copy.cacheHealth === "object") {
       (copy.cacheHealth as Record<string, unknown>).byLane = {};
       copy.truncated = true;
       if (JSON.stringify(copy).length <= maxChars) return copy;
     }
-    if (Array.isArray(copy.recentRuns)) {
-      for (let i = 1; i < (copy.recentRuns as Array<Record<string, unknown>>).length; i += 1) {
-        const run = (copy.recentRuns as Array<Record<string, unknown>>)[i]!;
-        if (Array.isArray(run.linkedTraces) && run.linkedTraces.length > 0) {
-          run.linkedTraces = [];
+    if (Array.isArray(copy.likelyCauses)) {
+      for (const cause of copy.likelyCauses as Array<Record<string, unknown>>) {
+        if (typeof cause.suggestion === "string" && cause.suggestion.length > 48) {
+          cause.suggestion = `${cause.suggestion.slice(0, 47)}…`;
           copy.truncated = true;
         }
       }
       if (JSON.stringify(copy).length <= maxChars) return copy;
     }
-    for (const key of ["recentErrors", "recentRuns"]) {
+    for (const [key, minKeep] of [["recentErrors", 3], ["recentRuns", 3], ["recentErrors", 1], ["recentRuns", 1]] as const) {
       const val = copy[key];
       if (!Array.isArray(val)) continue;
-      while (val.length > 1 && JSON.stringify(copy).length > maxChars) {
+      while (val.length > minKeep && JSON.stringify(copy).length > maxChars) {
         val.pop();
         copy.truncated = true;
       }

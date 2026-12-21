@@ -382,15 +382,23 @@ describe("Prompt Cache Stability, Prefix Monotonicity & Performance", () => {
     const prompt1 = LearningWorker.formatCacheStablePacketPrompt(packet1);
     const prompt2 = LearningWorker.formatCacheStablePacketPrompt(packet2);
 
-    // visibleItems appears BEFORE targetMessageIds and nearbyDialogue
+    // visibleItems appears BEFORE volatile sessionId, targetMessageIds, and nearbyDialogue
+    expect(prompt1.indexOf('"visibleItems"')).toBeLessThan(prompt1.indexOf('"sessionId"'));
     expect(prompt1.indexOf('"visibleItems"')).toBeLessThan(prompt1.indexOf('"targetMessageIds"'));
     expect(prompt1.indexOf('"visibleItems"')).toBeLessThan(prompt1.indexOf('"nearbyDialogue"'));
-    // Prefix up through `"targetMessageIds"` is 100% byte-identical across turns!
+    // Prefix up through `"targetMessageIds"` is 100% byte-identical across turns in the same session!
     const splitIdx = prompt1.indexOf('"targetMessageIds"');
     expect(prompt1.slice(0, splitIdx)).toBe(prompt2.slice(0, splitIdx));
     expect(prompt1.indexOf('"cand_a"')).toBeLessThan(prompt1.indexOf('"wiki_z"'));
 
-    // Live LearningWorker invocation uses cacheLane="learning_extract" and includes counterexample prompt rule
+    // Cross-session prefix up through `"sessionId"` is 100% byte-identical even for DIFFERENT sessions!
+    const packetOtherSession: LearningContextPacket = { ...packet2, sessionId: "sess_other_chat" };
+    const promptOther = LearningWorker.formatCacheStablePacketPrompt(packetOtherSession);
+    const sessSplitIdx = prompt1.indexOf('"sessionId"');
+    expect(prompt1.slice(0, sessSplitIdx)).toBe(promptOther.slice(0, sessSplitIdx));
+
+    // Live LearningWorker invocation shares ONE cacheLane="learning_extract" key across different bot sessions
+    // and keeps static system prompt comfortably above the 1,024-token prompt cache threshold.
     const dataDir = makeTempDir("pa-learn-prompt-");
     const captured: ModelProviderRequest[] = [];
     const app = bootstrapAssistant(
@@ -410,7 +418,7 @@ describe("Prompt Cache Stability, Prefix Monotonicity & Performance", () => {
             yield {
               type: "completed",
               text: JSON.stringify({ decisions: [] }),
-              usage: { inputTokens: 100, cachedTokens: 80, outputTokens: 10, estimatedCostUsd: 0.0001 },
+              usage: { inputTokens: 1400, cachedTokens: 1280, outputTokens: 10, estimatedCostUsd: 0.0001 },
               finishReason: "stop",
             };
           },
@@ -419,10 +427,18 @@ describe("Prompt Cache Stability, Prefix Monotonicity & Performance", () => {
     );
     cleanups.push(() => app.shutdownGracefully(1000));
     const session = app.db.getOrCreatePrimaryBotSession();
+    const freshSession = app.db.createSession({ kind: "bot", channel: "web", title: "日常闲聊B" });
     const msg = app.db.insertMessage({
       sessionId: session.id,
       role: "user",
       content: "以后不再喝冰美式，改喝热乌龙茶了",
+      dataClass: "personal",
+      metadata: { learningEligible: true },
+    });
+    const msg2 = app.db.insertMessage({
+      sessionId: freshSession.id,
+      role: "user",
+      content: "最近换成了 MacBook 自带键盘",
       dataClass: "personal",
       metadata: { learningEligible: true },
     });
@@ -437,13 +453,32 @@ describe("Prompt Cache Stability, Prefix Monotonicity & Performance", () => {
       pinnedModel: "gpt-6.3-astra",
       pinnedSlot: "companion",
     });
+    app.db.enqueueLearningEvent({
+      eventType: "turn_learning_extract",
+      idempotencyKey: `turn_learn:${msg2.id}`,
+      sessionId: freshSession.id,
+      visibility: { kind: "global" },
+      sourceRefs: [`message:${msg2.id}`],
+      payload: { userMessageId: msg2.id, requiresModel: true },
+      pinnedProvider: "custom_relay",
+      pinnedModel: "gpt-6.3-astra",
+      pinnedSlot: "companion",
+    });
     await app.learningWorker.processDueEvents();
-    expect(captured).toHaveLength(1);
+    expect(captured).toHaveLength(2);
+    // Both distinct sessions share the SAME warm `${primarySession.id}:learning_extract` cache key!
     expect(captured[0]!.promptCacheKey).toBe(`${session.id}:learning_extract`);
+    expect(captured[1]!.promptCacheKey).toBe(`${session.id}:learning_extract`);
+    expect(captured[0]!.instructions).toBe(captured[1]!.instructions);
+    expect(captured[0]!.instructions.length).toBeGreaterThanOrEqual(4_500);
     expect(captured[0]!.instructions).toContain("PREFERENCE REPLACEMENT & HABIT SWITCHES");
     expect(captured[0]!.instructions).toContain("counterexample");
-    const sentContent = captured[0]!.messages[0]!.content;
-    expect(sentContent.indexOf('"visibleItems"')).toBeLessThan(sentContent.indexOf('"nearbyDialogue"'));
+    const sentContent0 = captured[0]!.messages[0]!.content;
+    const sentContent1 = captured[1]!.messages[0]!.content;
+    expect(sentContent0.indexOf('"visibleItems"')).toBeLessThan(sentContent0.indexOf('"sessionId"'));
+    expect(sentContent0.indexOf('"visibleItems"')).toBeLessThan(sentContent0.indexOf('"nearbyDialogue"'));
+    const liveSplitIdx = sentContent0.indexOf('"sessionId"');
+    expect(sentContent0.slice(0, liveSplitIdx)).toBe(sentContent1.slice(0, liveSplitIdx));
   });
 
   test("6. IdentityStore mtime cache, SegmentedContextStore window fast-path, warm image pruning, and turn_loop trace spans", async () => {

@@ -5,11 +5,13 @@ import { resolveEffectiveDataClass, toStoredDataClass } from "../../kernel/gatew
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { DataClass } from "../../types.ts";
 import { getCurrentTraceContext } from "../observability/trace_context.ts";
-import type {
-  ActiveWorkBriefItem,
-  PendingApprovalBriefItem,
-  TraceQueryService,
-  TraceViewMode,
+import {
+  extractSpanErrorMessage,
+  type ActiveWorkBriefItem,
+  type PendingApprovalBriefItem,
+  type TraceQueryService,
+  type TraceSpanRow,
+  type TraceViewMode,
 } from "../observability/trace_queries.ts";
 
 export interface RuntimeInspectToolDeps {
@@ -19,6 +21,77 @@ export interface RuntimeInspectToolDeps {
 }
 
 const COMPACT_CHAR_BUDGET = 4_400;
+const DIAGNOSE_CHAR_BUDGET = 4_200;
+
+function clipErrorSnippet(raw: unknown, maxChars = 200): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
+
+/**
+ * Resolves a compact human-actionable error message for a failed span from:
+ * 1) span summary (`errorMessage`, `errorText`, `error`, `pauseReason`, `stderrSummary`, `reason`, `detail`),
+ * 2) correlated `approvals_executions` (`error_text`) for tool / ACP tool spans,
+ * 3) correlated work attempt `errorText` or work session `pauseReason` for ACP/work spans.
+ * Strictly read-only (0 SQLite writes).
+ */
+function resolveSpanErrorMessage(
+  span: Pick<TraceSpanRow, "kind" | "name" | "sessionId" | "messageId" | "taskId" | "operationId" | "summary">,
+  deps: RuntimeInspectToolDeps,
+  recentExecCache?: Map<string, ReturnType<SideEffectLedger["listExecutions"]>>,
+  maxChars = 200,
+): string | null {
+  const fromSummary = extractSpanErrorMessage(span.summary, maxChars);
+  if (fromSummary) return fromSummary;
+
+  // Fallback 1: Correlate tool_executions.error_text via executionId, operationId, or (sessionId + toolName)
+  if (span.kind === "tool" || span.kind === "acp_tool") {
+    const execId = typeof span.summary.executionId === "string" && span.summary.executionId.trim()
+      ? span.summary.executionId.trim()
+      : null;
+    if (execId) {
+      const ex = deps.sideEffectLedger.getExecution(execId);
+      const txt = clipErrorSnippet(ex?.errorText, maxChars);
+      if (txt) return txt;
+    }
+    const cacheKey = span.sessionId ?? "__all__";
+    let list = recentExecCache?.get(cacheKey);
+    if (!list) {
+      list = deps.sideEffectLedger.listExecutions(span.sessionId ?? undefined, 40);
+      recentExecCache?.set(cacheKey, list);
+    }
+    const toolName = typeof span.summary.toolName === "string" && span.summary.toolName.trim()
+      ? span.summary.toolName.trim()
+      : span.name.replace(/^tool[.:/]/, "").replace(/^acp\.tool[.:/]/, "");
+    const matched = list.find((ex) =>
+      Boolean(ex.errorText?.trim())
+      && (
+        (span.operationId && (ex.operationId === span.operationId || ex.idempotencyKey === span.operationId))
+        || (span.messageId && ex.messageId === span.messageId && ex.toolName === toolName)
+        || (ex.toolName === toolName && (ex.status === "failed" || ex.status === "rejected" || ex.status === "unknown"))
+      ),
+    );
+    const txt = clipErrorSnippet(matched?.errorText, maxChars);
+    if (txt) return txt;
+  }
+
+  // Fallback 2: Correlate work attempt errorText or work session pauseReason for ACP / work spans
+  const taskId = span.taskId
+    ?? (typeof span.summary.workSessionId === "string" ? span.summary.workSessionId : null);
+  if (taskId) {
+    const latestAttempts = deps.db.listWorkAttempts(taskId, 3);
+    const failedAttempt = latestAttempts.find((a) => Boolean(a.errorText?.trim()));
+    const attemptTxt = clipErrorSnippet(failedAttempt?.errorText, maxChars);
+    if (attemptTxt) return attemptTxt;
+    const workSess = deps.db.getSession(taskId);
+    const pauseTxt = clipErrorSnippet(parsePauseReason(workSess?.taskSpecJson ?? null), maxChars);
+    if (pauseTxt) return pauseTxt;
+  }
+
+  return null;
+}
 
 function fileSizeOrZero(filePath: string): number {
   try {
@@ -43,11 +116,12 @@ function parsePauseReason(taskSpecJson: string | null): string | null {
 
 function enforceCompactBudget(out: Record<string, unknown>, maxChars = COMPACT_CHAR_BUDGET): Record<string, unknown> {
   if (JSON.stringify(out).length <= maxChars) return out;
-  const trimTarget = (obj: Record<string, unknown>, keys: string[]) => {
-    for (const k of keys) {
+  const trimTarget = (obj: Record<string, unknown>, keys: Array<string | [string, number]>) => {
+    for (const entry of keys) {
+      const [k, minKeep] = typeof entry === "string" ? [entry, 0] : entry;
       const arr = obj[k];
       if (!Array.isArray(arr)) continue;
-      while (arr.length > 0 && JSON.stringify(out).length > maxChars) {
+      while (arr.length > minKeep && JSON.stringify(out).length > maxChars) {
         arr.pop();
         out.truncated = true;
       }
@@ -63,12 +137,16 @@ function enforceCompactBudget(out: Record<string, unknown>, maxChars = COMPACT_C
   }
   if (out.diagnosis && typeof out.diagnosis === "object" && !Array.isArray(out.diagnosis)) {
     const diag = out.diagnosis as Record<string, unknown>;
-    if (trimTarget(diag, ["activeOrWaitingWork", "pendingApprovals", "recentErrors", "recentRuns", "likelyCauses"])) {
+    if (trimTarget(diag, [["activeOrWaitingWork", 1], ["pendingApprovals", 1], ["recentErrors", 3], ["recentRuns", 6]])) {
       return out;
     }
     if (diag.cacheHealth && typeof diag.cacheHealth === "object") {
       (diag.cacheHealth as Record<string, unknown>).byLane = {};
       out.truncated = true;
+      if (JSON.stringify(out).length <= maxChars) return out;
+    }
+    if (trimTarget(diag, [["recentErrors", 1], ["recentRuns", 2], "activeOrWaitingWork", "pendingApprovals", "likelyCauses"])) {
+      return out;
     }
   }
   trimTarget(out, ["auditEvents", "recentErrorSpans", "recentAuditErrors", "matchedTraces", "executions", "approvals", "turnTraces"]);
@@ -259,15 +337,36 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
           };
 
           if (deps.traceQueries) {
-            out.diagnosis = deps.traceQueries.buildDiagnosticBrief({
+            const diagnosis = deps.traceQueries.buildDiagnosticBrief({
               sessionId: effectiveSessionId,
               excludeTraceId: activeTraceId,
               windowHours: 24,
-              limit: Math.min(limit, 5),
+              limit: Math.min(Math.max(limit, 1), 8),
               activeOrWaitingWork,
               pendingApprovals,
-              maxChars: 3750,
+              maxChars: 3_780,
             });
+            // Enrich any trace error entries whose message fell back to raw span name (e.g. `tool.browser_read`)
+            // using correlated `approvals_executions.error_text` or work attempt / ACP pause reasons.
+            if (diagnosis.recentErrors.some((e) => e.source === "trace" && e.traceId && (/^(?:tool|acp|work)\./.test(e.message) || !e.message.trim()))) {
+              const execCache = new Map<string, ReturnType<SideEffectLedger["listExecutions"]>>();
+              const recentSpans = deps.traceQueries.listRecentErrors({ limit: 20 });
+              const spanByKey = new Map<string, TraceSpanRow>();
+              for (const sp of recentSpans) {
+                const key = `${sp.traceId}:${sp.errorCode ?? sp.errorClass ?? "span_error"}`;
+                if (!spanByKey.has(key)) spanByKey.set(key, sp);
+              }
+              for (const errEntry of diagnosis.recentErrors) {
+                if (errEntry.source !== "trace" || !errEntry.traceId) continue;
+                const sp = spanByKey.get(`${errEntry.traceId}:${errEntry.code}`);
+                if (!sp) continue;
+                const resolved = resolveSpanErrorMessage(sp, deps, execCache, 180);
+                if (resolved && resolved !== sp.name) {
+                  errEntry.message = resolved;
+                }
+              }
+            }
+            out.diagnosis = diagnosis;
           } else {
             out.diagnosis = {
               available: false,
@@ -277,35 +376,34 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
             };
           }
           return {
-            output: enforceCompactBudget(out, COMPACT_CHAR_BUDGET),
+            output: enforceCompactBudget(out, DIAGNOSE_CHAR_BUDGET),
             dataClass: toStoredDataClass(resolveEffectiveDataClass(classes)),
           };
         }
 
         if (section === "errors") {
           if (deps.traceQueries) {
+            const execCache = new Map<string, ReturnType<SideEffectLedger["listExecutions"]>>();
             out.recentErrorSpans = deps.traceQueries
               .listRecentErrors({ code: errorCode, since, limit: Math.min(limit, 20) })
               .filter((e) => !activeTraceId || e.traceId !== activeTraceId)
-              .map((s) => ({
-                traceId: s.traceId,
-                spanId: s.spanId,
-                rootKind: s.rootKind,
-                kind: s.kind,
-                name: s.name,
-                status: s.status,
-                startedAt: s.startedAt,
-                durationMs: s.durationMs,
-                errorCode: s.errorCode,
-                errorClass: s.errorClass,
-                message: typeof s.summary.errorMessage === "string"
-                  ? s.summary.errorMessage.slice(0, 200)
-                  : typeof s.summary.error === "string"
-                    ? s.summary.error.slice(0, 200)
-                    : typeof s.summary.reason === "string"
-                      ? s.summary.reason.slice(0, 200)
-                      : null,
-              }));
+              .map((s) => {
+                const resolvedMsg = resolveSpanErrorMessage(s, deps, execCache, 200);
+                return {
+                  traceId: s.traceId,
+                  spanId: s.spanId,
+                  rootKind: s.rootKind,
+                  kind: s.kind,
+                  name: s.name,
+                  status: s.status,
+                  startedAt: s.startedAt,
+                  durationMs: s.durationMs,
+                  errorCode: s.errorCode,
+                  errorClass: s.errorClass,
+                  errorMessage: resolvedMsg,
+                  message: resolvedMsg,
+                };
+              });
             out.stuckRunningTraces = deps.traceQueries.listStuckRunningTraces({
               olderThanMs: 10 * 60_000,
               limit: 10,
@@ -488,9 +586,17 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
               limit,
             });
             if (!messageId && !taskId && !approvalId) {
+              const execCache = new Map<string, ReturnType<SideEffectLedger["listExecutions"]>>();
               out.recentErrorSpans = deps.traceQueries
                 .listRecentErrors({ code: errorCode, since, limit: Math.min(limit, 15) })
-                .filter((e) => !activeTraceId || e.traceId !== activeTraceId);
+                .filter((e) => !activeTraceId || e.traceId !== activeTraceId)
+                .map((s) => {
+                  const resolvedMsg = resolveSpanErrorMessage(s, deps, execCache, 200);
+                  return {
+                    ...s,
+                    errorMessage: resolvedMsg,
+                  };
+                });
             }
           }
         }

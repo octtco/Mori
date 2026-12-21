@@ -8,6 +8,7 @@ import { FeedbackLedger } from "../src/agent/cognition/feedback_ledger.ts";
 import { MarkdownVault } from "../src/agent/cognition/markdown_vault.ts";
 import {
   evaluateFileScopeGuard,
+  extractCanonicalChangedPaths,
   extractScopeConstraintsFromGoal,
   type WorkLiveProgress,
 } from "../src/agent/execution/work_sessions.ts";
@@ -603,13 +604,47 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
   });
 
   test("4. WorkSessionManager emits throttled live progress on work.updated, stamps handoffTraceId + links task_followup -> work_handoff, and enforces ACP File-Scope Guard", async () => {
-    // Pure unit checks for goal extraction & scope guard matching
+    // Pure unit checks for goal extraction & scope guard matching (including real git status --short prefixes!)
     const extracted = extractScopeConstraintsFromGoal("请优化配置，不要修改 README.md，只修改 src/config.ts。");
     expect(extracted.forbiddenPaths).toEqual(["README.md"]);
     expect(extracted.allowedPaths).toEqual(["src/config.ts"]);
     expect(evaluateFileScopeGuard(["src/config.ts"], ["src/config.ts"], ["README.md"])).toBeNull();
     const viol = evaluateFileScopeGuard(["README.md", "src/other.ts"], ["src/config.ts"], ["README.md"]);
     expect(viol?.violatedFiles).toEqual(["README.md", "src/other.ts"]);
+
+    // P0 regression guard: real `git status --short` porcelain entries (`M`, `??`, `A `, `D `, `R  a -> b`, quoted UTF-8/spaces)
+    expect(extractCanonicalChangedPaths("M calc.ts")).toEqual(["calc.ts"]);
+    expect(extractCanonicalChangedPaths(" M ./calc.ts")).toEqual(["calc.ts"]);
+    expect(extractCanonicalChangedPaths("?? new.ts")).toEqual(["new.ts"]);
+    expect(extractCanonicalChangedPaths("A  src/added.ts")).toEqual(["src/added.ts"]);
+    expect(extractCanonicalChangedPaths("D  src/deleted.ts")).toEqual(["src/deleted.ts"]);
+    expect(extractCanonicalChangedPaths("R  old.ts -> new.ts")).toEqual(["old.ts", "new.ts"]);
+    expect(extractCanonicalChangedPaths('RM "dir/old file.ts" -> "dir/new file.ts"')).toEqual(["dir/old file.ts", "dir/new file.ts"]);
+    expect(extractCanonicalChangedPaths('?? "docs/\\346\\265\\213\\350\\257\\225.md"')).toEqual(["docs/测试.md"]);
+
+    // allowedPaths: ["calc.ts"] + ["M calc.ts"] MUST PASS (no false positive!)
+    expect(evaluateFileScopeGuard(["M calc.ts"], ["calc.ts"], [".git", "package-lock.json"])).toBeNull();
+    expect(evaluateFileScopeGuard(["?? new.ts", 'M "dir/my file.ts"'], ["new.ts", "dir/my file.ts"])).toBeNull();
+
+    // forbiddenPaths: ["calc.ts"] + ["M calc.ts"] MUST FAIL as forbiddenHits (no false-negative bypass!)
+    const forbiddenOnlyViol = evaluateFileScopeGuard(["M calc.ts"], undefined, ["calc.ts"]);
+    expect(forbiddenOnlyViol).not.toBeNull();
+    expect(forbiddenOnlyViol?.violatedFiles).toEqual(["calc.ts"]);
+    expect(forbiddenOnlyViol?.reason).toContain("修改了禁止触碰的文件：calc.ts");
+
+    // Combined allowedPaths + forbiddenPaths classifies `M calc.ts` under forbiddenHits (not outOfScopeHits)
+    const combinedViol = evaluateFileScopeGuard(["M calc.ts"], ["calc.test.ts"], ["calc.ts"]);
+    expect(combinedViol?.violatedFiles).toEqual(["calc.ts"]);
+    expect(combinedViol?.reason).toContain("修改了禁止触碰的文件：calc.ts");
+    expect(combinedViol?.reason).not.toContain("修改了允许范围之外的文件");
+
+    // Renames (`R  old.ts -> new.ts`) check BOTH source and destination against allowedPaths & forbiddenPaths
+    const renameOutOfScope = evaluateFileScopeGuard(["R  old.ts -> new.ts"], ["new.ts"]);
+    expect(renameOutOfScope?.violatedFiles).toEqual(["old.ts"]);
+    const renameForbidden = evaluateFileScopeGuard(["R  old.ts -> calc.ts"], undefined, ["calc.ts"]);
+    expect(renameForbidden?.violatedFiles).toEqual(["calc.ts"]);
+    const quotedForbidden = evaluateFileScopeGuard(['M "dir/my file.ts"'], undefined, ["dir/my file.ts"]);
+    expect(quotedForbidden?.violatedFiles).toEqual(["dir/my file.ts"]);
 
     const tmpDir = makeTempDir("mori-acp-work-guard-");
     const app = makeTestApp(tmpDir);
@@ -638,14 +673,14 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
               outputText: "Modified forbidden file",
               toolExecutions: [],
               aborted: false,
-              changedFiles: ["README.md", "src/allowed.ts"],
+              changedFiles: ["M README.md", "M src/allowed.ts"],
             };
           }
           return {
             outputText: "Completed cleanly inside scope",
             toolExecutions: [],
             aborted: false,
-            changedFiles: ["src/allowed.ts"],
+            changedFiles: ["M src/allowed.ts"],
           };
         },
       };

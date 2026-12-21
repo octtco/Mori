@@ -118,9 +118,94 @@ function normalizeScopePath(raw: string): string {
     .trim()
     .replace(/^[`"'"「《（(]+|[`"'"」》）),，。;；:：]+$/gu, "")
     .replace(/\\/g, "/")
-    .replace(/^\.\//, "")
+    .replace(/^(?:\.\/)+/, "")
     .replace(/^\/+/, "");
   return cleaned.slice(0, 200);
+}
+
+const GIT_STATUS_SHORT_PREFIX_RE = /^[MTADRCU?!]{1,2}\s+/;
+
+function unquoteGitPath(raw: string): string {
+  const s = raw.trim();
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return s;
+  const inner = s.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch === "\\" && i + 1 < inner.length) {
+      const next = inner[i + 1]!;
+      if (next >= "0" && next <= "7" && i + 3 < inner.length && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+        bytes.push(parseInt(inner.slice(i + 1, i + 4), 8));
+        i += 3;
+        continue;
+      }
+      i += 1;
+      switch (next) {
+        case "\\": bytes.push(0x5c); break;
+        case '"': bytes.push(0x22); break;
+        case "t": bytes.push(0x09); break;
+        case "n": bytes.push(0x0a); break;
+        case "r": bytes.push(0x0d); break;
+        case "b": bytes.push(0x08); break;
+        case "f": bytes.push(0x0c); break;
+        case "a": bytes.push(0x07); break;
+        case "v": bytes.push(0x0b); break;
+        default:
+          for (const b of Buffer.from(next, "utf8")) bytes.push(b);
+          break;
+      }
+      continue;
+    }
+    for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function splitGitRenamePaths(payload: string): string[] {
+  let inQuotes = false;
+  for (let i = 0; i < payload.length; i += 1) {
+    const ch = payload[i]!;
+    if (ch === "\\" && inQuotes) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && payload.startsWith(" -> ", i)) {
+      const left = payload.slice(0, i).trim();
+      const right = payload.slice(i + 4).trim();
+      return [left, right].filter(Boolean);
+    }
+  }
+  return [payload];
+}
+
+/**
+ * Extracts canonical repo-relative file path(s) from either raw `git status --short`
+ * porcelain entries (e.g. `"M calc.ts"`, `"?? new.ts"`, `"R  old.ts -> new.ts"`,
+ * `"\"dir/my file.ts\""`) or plain paths. Renames expand to BOTH source and destination
+ * paths so both `allowedPaths` and `forbiddenPaths` are enforced accurately.
+ */
+export function extractCanonicalChangedPaths(entry: string): string[] {
+  const trimmed = entry.trim();
+  if (!trimmed) return [];
+  const stripped = trimmed.replace(GIT_STATUS_SHORT_PREFIX_RE, "");
+  const parts = splitGitRenamePaths(stripped);
+  const out: string[] = [];
+  for (const part of parts) {
+    const canonical = unquoteGitPath(part)
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/^\/+/, "")
+      .slice(0, 200);
+    if (canonical && !out.includes(canonical)) {
+      out.push(canonical);
+    }
+  }
+  return out;
 }
 
 function sanitizeScopePaths(raw: unknown): string[] | undefined {
@@ -201,14 +286,15 @@ export function evaluateFileScopeGuard(
   const forbiddenHits: string[] = [];
   const outOfScopeHits: string[] = [];
   for (const rawFile of changedFiles) {
-    const file = normalizeScopePath(rawFile);
-    if (!file) continue;
-    if (hasForbidden && forbiddenPaths!.some((pat) => matchesScopePattern(file, pat))) {
-      if (!forbiddenHits.includes(file)) forbiddenHits.push(file);
-      continue;
-    }
-    if (hasAllowed && !allowedPaths!.some((pat) => matchesScopePattern(file, pat))) {
-      if (!outOfScopeHits.includes(file)) outOfScopeHits.push(file);
+    for (const file of extractCanonicalChangedPaths(rawFile)) {
+      if (!file) continue;
+      if (hasForbidden && forbiddenPaths!.some((pat) => matchesScopePattern(file, pat))) {
+        if (!forbiddenHits.includes(file)) forbiddenHits.push(file);
+        continue;
+      }
+      if (hasAllowed && !allowedPaths!.some((pat) => matchesScopePattern(file, pat))) {
+        if (!outOfScopeHits.includes(file)) outOfScopeHits.push(file);
+      }
     }
   }
 

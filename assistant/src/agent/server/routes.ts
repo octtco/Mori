@@ -371,17 +371,18 @@ function chatResponse(deps: ApiRouterDeps, session: SessionRecord, params: URLSe
     }
   };
   const active = deps.runtime.isSessionActive(session.id), activeTurn = deps.runtime.getActiveTurnSnapshot(session.id);
+  const latestEventSeq = deps.runtime.getLatestEventSeq();
   if (!["limit", "beforeId", "fromId"].some((key) => params.has(key))) {
     const messages = deps.db.listMessages(session.id);
     hydrate(messages);
-    return json({ session, messages, hasMore: false, oldestMessageId: messages[0]?.id ?? null, totalCount: messages.length, active, activeTurn });
+    return json({ session, messages, hasMore: false, oldestMessageId: messages[0]?.id ?? null, totalCount: messages.length, active, activeTurn, latestEventSeq });
   }
   const page = deps.db.listMessagesPage(session.id, {
     limit: Number(params.get("limit") ?? 50), beforeId: params.get("beforeId") ?? undefined,
     fromId: params.get("fromId") ?? undefined, contextBefore: Number(params.get("contextBefore") ?? 10),
   });
   hydrate(page.messages);
-  return json({ session, ...page, active, activeTurn });
+  return json({ session, ...page, active, activeTurn, latestEventSeq });
 }
 
 export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {

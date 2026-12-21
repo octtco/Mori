@@ -221,14 +221,19 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
       }
 
       const session = deps.db?.getSession(ctx.sessionId) ?? null;
-      const targetIdSet = new Set<string>(rawIds);
+      const uniqueRawIds = Array.from(new Set(rawIds));
+      // Enforce session visibility isolation whenever cognitiveIndex is present; only fall back to
+      // unfiltered explicit IDs in pure mock unit tests where cognitiveIndex is omitted.
+      const targetIdSet = new Set<string>(deps.cognitiveIndex ? [] : uniqueRawIds);
+      const skippedInvisibleIds: string[] = [];
       const matchedItemsById = new Map<string, MemoryForgetCandidate>();
 
-      // Resolve metadata for explicit IDs when cognitiveIndex is available (for accurate scrub tokens & receipt)
+      // Resolve metadata & enforce visibility isolation for explicit IDs when cognitiveIndex is available
       if (deps.cognitiveIndex) {
-        for (const id of rawIds) {
+        for (const id of uniqueRawIds) {
           const item = deps.cognitiveIndex.getItem(id);
           if (item && isRecordVisibleToSession(item, session)) {
+            targetIdSet.add(item.itemId);
             matchedItemsById.set(item.itemId, {
               itemId: item.itemId,
               kind: item.kind,
@@ -237,6 +242,8 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
               state: item.state,
               sourceRefs: item.sourceRefs,
             });
+          } else {
+            skippedInvisibleIds.push(id);
           }
         }
       }
@@ -249,6 +256,10 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
             ? searchCognitiveCandidatesForForget(deps.cognitiveIndex, session, matchText, 20)
             : [];
         for (const cand of found) {
+          if (deps.cognitiveIndex) {
+            const item = deps.cognitiveIndex.getItem(cand.itemId);
+            if (!item || !isRecordVisibleToSession(item, session)) continue;
+          }
           targetIdSet.add(cand.itemId);
           if (!matchedItemsById.has(cand.itemId)) {
             matchedItemsById.set(cand.itemId, cand);
@@ -342,11 +353,16 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
         title: m.title,
       }));
       const totalTouched = deletedCognitiveIds.length + rewrittenCognitiveIds.length;
+      const skippedSuffix = skippedInvisibleIds.length > 0
+        ? `（另有 ${skippedInvisibleIds.length} 条因不存在或不在当前会话可见范围而跳过）`
+        : "";
       const summary = totalTouched > 0
-        ? `已彻底遗忘 ${deletedCognitiveIds.length} 条记忆记录${rewrittenCognitiveIds.length > 0 ? `并改写 ${rewrittenCognitiveIds.length} 条关联记录` : ""}（${deletedCognitiveIds.join(", ") || rewrittenCognitiveIds.join(", ")}），撤销墓碑已落盘，后续不会再召回。`
+        ? `已彻底遗忘 ${deletedCognitiveIds.length} 条记忆记录${rewrittenCognitiveIds.length > 0 ? `并改写 ${rewrittenCognitiveIds.length} 条关联记录` : ""}（${deletedCognitiveIds.join(", ") || rewrittenCognitiveIds.join(", ")}），撤销墓碑已落盘，后续不会再召回${skippedSuffix}。`
         : matchText
-          ? `未在当前可见记忆中找到与「${matchText}」匹配的记忆条目${clearedCompactions + deletedSpills + tombstonedTraceBlobs > 0 ? "（已同步清理相关摘要/副本）" : ""}。`
-          : "未找到指定的记忆条目，未执行删除。";
+          ? `未在当前可见记忆中找到与「${matchText}」匹配的记忆条目${clearedCompactions + deletedSpills + tombstonedTraceBlobs > 0 ? "（已同步清理相关摘要/副本）" : ""}${skippedSuffix}。`
+          : skippedInvisibleIds.length > 0
+            ? "未找到当前会话可见的指定记忆条目（可能不存在或属于其他隔离会话/项目范围），未执行删除。"
+            : "未找到指定的记忆条目，未执行删除。";
 
       return {
         output: {
@@ -355,6 +371,7 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
           rewrittenCount: rewrittenCognitiveIds.length,
           deletedCognitiveIds,
           rewrittenCognitiveIds,
+          ...(skippedInvisibleIds.length > 0 ? { skippedInvisibleIds } : {}),
           tombstoneWritten,
           purgedSnapshots,
           deletedOutboxEvents,

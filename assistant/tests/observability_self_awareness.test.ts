@@ -1170,4 +1170,121 @@ describe("Wave-2 Observability, Zero-Zombie Tracing, ACP NDJSON Integrity, Self-
     expect(report.notes.some((n) => n.includes("配置/凭证异常"))).toBe(true);
     expect(report.oneLineNotice).toContain("配置/凭证异常");
   });
+
+  test("8. P1-2 diagnose returns 6-8 recent runs within <4.2KB budget AND surfaces real tool/ACP error messages (summary.errorText + correlated approvals_executions.error_text)", async () => {
+    const dataDir = makeTempDir("obs-p1-2-diagnose-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    const sideEffectLedger = new SideEffectLedger(db);
+    const traceStore = new TraceStore({ dataDir, flushIntervalMs: 60_000 });
+    const traceQueries = new TraceQueryService(traceStore, (lim) => db.listAuditEvents(lim));
+    const inspectTool = createRuntimeInspectTools({ db, sideEffectLedger, traceQueries })[0]!;
+    cleanups.push(() => { traceStore.close(); db.close(); });
+
+    const primary = db.getOrCreatePrimaryBotSession();
+    const nowMs = Date.now();
+
+    // Seed 8 recent user_turn runs (simulating multi-turn 5A..6D history)
+    const runIds: string[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      const started = new Date(nowMs - (10 - i) * 60_000).toISOString();
+      const ended = new Date(nowMs - (10 - i) * 60_000 + 2_500).toISOString();
+      const tid = traceStore.startRun({ rootKind: "user_turn", sessionId: primary.id, startedAt: started }).traceId;
+      runIds.push(tid);
+      traceStore.startSpan({
+        traceId: tid,
+        kind: "model",
+        name: "model.custom_relay.gpt-6.3-astra",
+        status: "ok",
+        startedAt: started,
+        endedAt: ended,
+        sessionId: primary.id,
+        summary: {
+          model: "gpt-6.3-astra",
+          provider: "custom_relay",
+          cacheLane: "turn",
+          usage: { inputTokens: 8000 + i * 200, cachedTokens: 6400 + i * 150, outputTokens: 120, estimatedCostUsd: 0.005 },
+        },
+      });
+      if (i === 5) {
+        // Real tool_executor shape: errorCode="tool.failed", errorText in summary (no `errorMessage` key)
+        traceStore.startSpan({
+          traceId: tid,
+          kind: "tool",
+          name: "tool.browser_read",
+          status: "error",
+          startedAt: started,
+          endedAt: ended,
+          sessionId: primary.id,
+          errorCode: "tool.failed",
+          errorClass: "ToolExecutionStatus",
+          summary: {
+            toolName: "browser_read",
+            status: "failed",
+            errorText: "EGO_PAGE_UNRESPONSIVE: page timed out after 15000ms",
+          },
+        });
+      }
+      if (i === 6) {
+        // Span with NO inline errorText in summary -> MUST correlate from approvals_executions.error_text via executionId!
+        const ex = sideEffectLedger.createExecution({
+          sessionId: primary.id,
+          toolName: "browser_read",
+          args: { action: "navigate", url: "https://example.com" },
+          argsHash: "h_br_corr",
+          permissionMode: "auto_allow",
+          status: "pending",
+          sideEffect: false,
+          dataClass: "personal",
+        });
+        sideEffectLedger.transitionExecution(ex.id, "failed", {
+          errorText: "EGO_PAGE_UNRESPONSIVE: correlated execution proxy reset",
+          executionState: "failed",
+        });
+        traceStore.startSpan({
+          traceId: tid,
+          kind: "tool",
+          name: "tool.browser_read",
+          status: "error",
+          startedAt: started,
+          endedAt: ended,
+          sessionId: primary.id,
+          errorCode: "tool.failed",
+          errorClass: "ToolExecutionStatus",
+          summary: {
+            toolName: "browser_read",
+            executionId: ex.id,
+            status: "failed",
+          },
+        });
+      }
+      traceStore.finishRun(tid, i === 5 || i === 6 ? "error" : "ok", ended);
+    }
+    traceStore.flush();
+
+    // 1. `diagnose` with limit=30 returns 6-8 recent runs strictly under 4.2 KB and surfaces real error messages!
+    const diagRes = await inspectTool.execute({ section: "diagnose", limit: 30 }, { sessionId: primary.id, idempotencyKey: "p1_2_diag" });
+    const diagJson = JSON.stringify(diagRes.output);
+    expect(diagJson.length).toBeLessThan(4_200);
+
+    const diag = (diagRes.output as { diagnosis: { recentRuns: Array<{ traceId: string }>; recentErrors: Array<{ traceId: string | null; code: string; message: string }> } }).diagnosis;
+    expect(diag.recentRuns.length).toBeGreaterThanOrEqual(6);
+    expect(diag.recentRuns.length).toBeLessThanOrEqual(8);
+    expect(diag.recentRuns.some((r) => r.traceId === runIds[5])).toBe(true);
+    expect(diag.recentRuns.some((r) => r.traceId === runIds[6])).toBe(true);
+
+    const errFromSummary = diag.recentErrors.find((e) => e.traceId === runIds[5]);
+    expect(errFromSummary?.message).toContain("EGO_PAGE_UNRESPONSIVE: page timed out");
+    const errFromCorrelatedExec = diag.recentErrors.find((e) => e.traceId === runIds[6]);
+    expect(errFromCorrelatedExec?.message).toContain("EGO_PAGE_UNRESPONSIVE: correlated execution proxy reset");
+
+    // 2. `errors` section populates both `errorMessage` and `message` (never null!) on `tool.browser_read`
+    const errsRes = await inspectTool.execute({ section: "errors", limit: 20 }, { sessionId: primary.id, idempotencyKey: "p1_2_errs" });
+    const errorSpans = (errsRes.output as { recentErrorSpans: Array<{ traceId: string; name: string; errorCode: string | null; errorMessage: string | null; message: string | null }> }).recentErrorSpans;
+    const sp5 = errorSpans.find((s) => s.traceId === runIds[5]);
+    const sp6 = errorSpans.find((s) => s.traceId === runIds[6]);
+    expect(sp5?.errorMessage).toContain("EGO_PAGE_UNRESPONSIVE: page timed out");
+    expect(sp5?.message).toBe(sp5?.errorMessage);
+    expect(sp6?.errorMessage).toContain("EGO_PAGE_UNRESPONSIVE: correlated execution proxy reset");
+    expect(sp6?.message).toBe(sp6?.errorMessage);
+  });
 });

@@ -335,8 +335,11 @@ describe("Multi-Device Offline-First & Bidirectional Sync Reserved Slots", () =>
       ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("WS error")); });
     });
 
-    expect(received[0]?.type).toBe("system.status");
-    expect(received.some((e) => (e.eventSeq ?? 0) === seqBefore)).toBe(true);
+    // Replay events MUST arrive BEFORE the `system.status` watermark so client cursor never skips replay on disconnect!
+    expect(received[0]?.type).not.toBe("system.status");
+    expect(received[0]?.eventSeq).toBe(seqBefore);
+    expect(received[received.length - 1]?.type).toBe("system.status");
+    expect(received[received.length - 1]?.eventSeq).toBe(seqBefore);
 
     // Give WS message handler a tick to register `focused: true`.
     await Bun.sleep(30);

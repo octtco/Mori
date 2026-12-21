@@ -228,6 +228,112 @@ describe("Real-User UX, Trust & Low-Prompt-Engineering Fixes", () => {
       { sessionId: session.id, channel: "public", contextDataClasses: ["public"], channelDataScope: "public_only" },
     );
     expect(pubBlocked.execution.status).toBe("failed");
+
+    // 4. Codex B-P1 regression: explicit `itemId`/`itemIds` & custom `searchCandidates` MUST enforce session visibility isolation!
+    const sideA = db.createSession({ kind: "bot", channel: "web_sidechat", title: "旁聊A" });
+    const sideB = db.createSession({ kind: "bot", channel: "web_sidechat", title: "旁聊B" });
+    const projA = db.createSession({ kind: "bot", channel: "native", title: "项目A", projectId: "proj-alpha" });
+    const projB = db.createSession({ kind: "bot", channel: "native", title: "项目B", projectId: "proj-beta" });
+
+    const sideBNote = cognitiveIndex.upsertNoteAndSync({
+      slug: "side-b-secret-note",
+      title: "旁聊B私密笔记",
+      body: "旁聊B专属草稿内容",
+      scope: { domain: "私密" },
+      visibility: { kind: "side_chat", id: sideB.id },
+      sourceRefs: ["message:m_side_b"],
+    });
+    const projBNote = cognitiveIndex.upsertNoteAndSync({
+      slug: "proj-b-secret-note",
+      title: "项目B架构决策",
+      body: "仅项目B可见的内部部署约定",
+      scope: { domain: "架构" },
+      visibility: { kind: "project", id: "proj-beta" },
+      sourceRefs: ["message:m_proj_b"],
+    });
+    const sideANote = cognitiveIndex.upsertNoteAndSync({
+      slug: "side-a-own-note",
+      title: "旁聊A自己的笔记",
+      body: "旁聊A自己的内容",
+      scope: { domain: "私密" },
+      visibility: { kind: "side_chat", id: sideA.id },
+      sourceRefs: ["message:m_side_a"],
+    });
+    expect(sideBNote.ok && projBNote.ok && sideANote.ok).toBe(true);
+    const sideBId = sideBNote.ok ? sideBNote.document.id : "";
+    const projBId = projBNote.ok ? projBNote.document.id : "";
+    const sideAId = sideANote.ok ? sideANote.document.id : "";
+
+    // 4a. sideA CANNOT forget sideB's or projB's private item by explicit itemId/itemIds
+    const crossSideRes = await toolGw.invoke(
+      "memory_forget",
+      { itemIds: [sideBId, projBId], reason: "尝试跨会话删私密记忆" },
+      { sessionId: sideA.id, channel: "web_sidechat", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(crossSideRes.execution.status).toBe("completed");
+    const crossSideOut = crossSideRes.execution.result as {
+      forgotten: boolean;
+      deletedCount: number;
+      tombstoneWritten: boolean;
+      skippedInvisibleIds?: string[];
+    };
+    expect(crossSideOut.forgotten).toBe(false);
+    expect(crossSideOut.deletedCount).toBe(0);
+    expect(crossSideOut.tombstoneWritten).toBe(false);
+    expect(crossSideOut.skippedInvisibleIds?.sort()).toEqual([sideBId, projBId].sort());
+    expect(vault.readDocumentById(sideBId)).not.toBeNull();
+    expect(vault.readDocumentById(projBId)).not.toBeNull();
+    expect(vault.isRevoked({ itemId: sideBId })).toBeNull();
+    expect(vault.isRevoked({ itemId: projBId })).toBeNull();
+
+    // 4b. projA CANNOT forget projB's or sideB's private item by explicit itemId
+    const crossProjRes = await toolGw.invoke(
+      "memory_forget",
+      { itemId: projBId },
+      { sessionId: projA.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect((crossProjRes.execution.result as { deletedCount: number; forgotten: boolean }).deletedCount).toBe(0);
+    expect(vault.readDocumentById(projBId)).not.toBeNull();
+
+    // 4c. Main chat CANNOT forget sideB's isolated side_chat item by explicit itemId
+    const mainCrossRes = await toolGw.invoke(
+      "memory_forget",
+      { itemId: sideBId },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect((mainCrossRes.execution.result as { deletedCount: number; forgotten: boolean }).deletedCount).toBe(0);
+    expect(vault.readDocumentById(sideBId)).not.toBeNull();
+
+    // 4d. Even if a custom `searchCandidates` returns an out-of-scope item, `memory_forget` re-checks visibility!
+    const leakySearchTool = createMemoryForgetTool({
+      forget: (p) => forgetSvc.forget(p),
+      cognitiveIndex,
+      db,
+      searchCandidates: () => [{ itemId: sideBId, kind: "note", title: "旁聊B私密笔记", body: "旁聊B专属草稿内容" }],
+    });
+    const leakyRes = await leakySearchTool.execute(
+      { matchText: "旁聊B" },
+      { sessionId: sideA.id, idempotencyKey: "k_leaky", contextDataClass: "personal", channelDataScope: "full_trust" },
+    );
+    expect((leakyRes.output as { deletedCount: number }).deletedCount).toBe(0);
+    expect(vault.readDocumentById(sideBId)).not.toBeNull();
+
+    // 4e. Owner sessions CAN forget their own isolated memories cleanly
+    const ownSideRes = await toolGw.invoke(
+      "memory_forget",
+      { itemId: sideAId },
+      { sessionId: sideA.id, channel: "web_sidechat", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect((ownSideRes.execution.result as { deletedCount: number }).deletedCount).toBe(1);
+    expect(vault.readDocumentById(sideAId)).toBeNull();
+
+    const ownProjRes = await toolGw.invoke(
+      "memory_forget",
+      { itemId: projBId },
+      { sessionId: projB.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect((ownProjRes.execution.result as { deletedCount: number }).deletedCount).toBe(1);
+    expect(vault.readDocumentById(projBId)).toBeNull();
   });
 
   test("P0-4: Graceful step-limit final synthesis runs 1 tool-less call summarizing collected evidence instead of blank cutoff", async () => {

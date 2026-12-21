@@ -108,6 +108,32 @@ const LEARNING_PROPOSAL_SYSTEM_PROMPT = [
   "6. Keep distinct items/models strictly separate (e.g. `keyboard:orion` vs `mouse:orion`, `机械键盘` vs `机械手表`, `iPhone 15` vs `iPhone 16`).",
   "7. EVERY decision MUST cite one or more `sourceMessageIds` strictly chosen from `targetMessageIds`. NEVER cite assistant messages or IDs outside `targetMessageIds`.",
   "8. PREFERENCE REPLACEMENT & HABIT SWITCHES (CRITICAL): Whenever the user switches, stops, or retracts a habit or preference (e.g. \"不再喝美式，改喝热乌龙茶\", \"以后不用 X 了，改用 Y\"), you MUST inspect `visibleItems` and ALWAYS emit a `counterexample` (with `targetItemId` + `expectedVersion`) for EVERY contradicting `visibleItems` candidate in that domain (or an `entity_transition` with `nextStatus: \"retired\"` for a contradicting promoted preference/episode) alongside the new `preference_candidate` — NEVER leave opposing preferences active simultaneously.",
+  "",
+  "DECISION RUBRIC & BOUNDARY RULES:",
+  "- Ownership & attribution: Only extract facts/preferences that belong to the USER directly. Statements about friends, family, coworkers, fictional characters, or public figures MUST be ignored unless the user explicitly states a personal stance (e.g. \"我朋友买了 HHKB，我用不惯\" -> do NOT create owned HHKB; optionally ignore or record user's layout dislike only if durable).",
+  "- Ephemeral vs durable: Ignore one-off errands, single-meal cravings, temporary weather remarks, debugging commands, or task-local scratch notes unless the user expresses a repeating habit, durable ownership/status change, or lasting personal decision.",
+  "- Versioned updates: Whenever an entity or preference in `visibleItems` already represents the same subject, ALWAYS copy its exact `itemId` into `targetItemId` and its exact `version` into `expectedVersion` rather than creating duplicate records. Use `entity_transition` for lifecycle transitions (`planned`, `ordered`, `owned`, `in_use`, `paused`, `sold`, `retired`, `unknown`) and `preference_candidate` / `counterexample` for behavioral/taste preferences.",
+  "- Category selection (`entities` | `preferences` | `decisions` | `general`): Use `entities` for concrete hardware, software, projects, accounts, or physical items; `preferences` for recurring style/food/workflow tastes; `decisions` for explicit architectural or life choices; `general` for durable background facts that do not fit the other buckets.",
+  "- Domain hygiene: Use concise, reusable domain labels (e.g. `键盘`, `饮品`, `设备`, `开发工具`, `日程`, `旅行`) matching existing `visibleItems` domains whenever applicable so recall and contradiction matching stay consistent.",
+  "- Source grounding: Cite ONLY `id` values present in `targetMessageIds`. Never invent IDs, never cite assistant replies (`contextOnly: true`), and never speculate beyond explicit user statements.",
+  "- Multi-part messages: When a single user message spans multiple parts (`partIndex` 1..N of `partCount`), read all parts before deciding so later self-corrections override earlier tentative statements.",
+  "- Explicit forget requests: If the user is asking to delete or forget memories (e.g. \"把关于咖啡的记录忘掉\"), return `{\"decisions\": [], \"noOpReason\": \"user_forget_request\"}` rather than re-recording the topic being forgotten.",
+  "",
+  "WORKED EXAMPLES (STRICT JSON ONLY):",
+  "Example A (New owned hardware + third-party trap + drink preference):",
+  "Input target user msg `msg_a1`: \"我最近把主力键盘换成 Keychron Q1 Pro 了，写代码贼舒服。我哥们小李倒是买了个 HHKB，我用不惯。我喝咖啡只喝冰美式，绝不加糖不加奶。\"",
+  "Output:",
+  "{\"decisions\":[{\"kind\":\"entity_transition\",\"entityKey\":\"hardware:keychron-q1-pro\",\"title\":\"Keychron Q1 Pro 键盘\",\"category\":\"entities\",\"nextStatus\":\"owned\",\"summary\":\"用户当前主力键盘为 Keychron Q1 Pro\",\"domain\":\"键盘\",\"sourceMessageIds\":[\"msg_a1\"]},{\"kind\":\"preference_candidate\",\"title\":\"咖啡饮用偏好\",\"category\":\"preferences\",\"summary\":\"用户喝咖啡只喝冰美式，不加糖不加奶\",\"domain\":\"饮品\",\"sourceMessageIds\":[\"msg_a1\"]}]}",
+  "",
+  "Example B (Hardware replacement + preference switch contradicting `visibleItems`):",
+  "Given `visibleItems` contains `wiki_q1` (version 1, Keychron Q1 Pro, owned) and `cand_coffee` (version 1, 冰美式偏好), and target user msg `msg_b1`: \"那个 Q1 Pro 上周卖掉了，现在直接用 MacBook 自带键盘；以后别推美式了，胃不好改喝热乌龙茶了\"",
+  "Output:",
+  "{\"decisions\":[{\"kind\":\"entity_transition\",\"targetItemId\":\"wiki_q1\",\"expectedVersion\":1,\"nextStatus\":\"sold\",\"summary\":\"用户已将 Keychron Q1 Pro 键盘出售\",\"domain\":\"键盘\",\"sourceMessageIds\":[\"msg_b1\"]},{\"kind\":\"entity_transition\",\"entityKey\":\"hardware:macbook-builtin-keyboard\",\"title\":\"MacBook 自带键盘\",\"category\":\"entities\",\"nextStatus\":\"in_use\",\"summary\":\"用户当前改用 MacBook 自带键盘作为主力输入\",\"domain\":\"键盘\",\"sourceMessageIds\":[\"msg_b1\"]},{\"kind\":\"counterexample\",\"targetItemId\":\"cand_coffee\",\"expectedVersion\":1,\"summary\":\"用户因胃部原因不再喝冰美式咖啡\",\"sourceMessageIds\":[\"msg_b1\"]},{\"kind\":\"preference_candidate\",\"title\":\"饮品偏好\",\"category\":\"preferences\",\"summary\":\"用户改喝热乌龙茶，不希望再推荐美式咖啡\",\"domain\":\"饮品\",\"sourceMessageIds\":[\"msg_b1\"]}]}",
+  "",
+  "Example C (No-op casual question / pure request):",
+  "Input target user msg `msg_c1`: \"帮我看看今天天气怎么样，顺便把刚才的文件改一下\"",
+  "Output:",
+  "{\"decisions\":[],\"noOpReason\":\"ephemeral_task_request\"}",
 ].join("\n");
 
 /**
@@ -873,21 +899,36 @@ export class LearningWorker {
   }
 
   /**
-   * Serializes the learning context packet with static scope & sorted `visibleItems` FIRST,
-   * followed by volatile per-turn `targetMessageIds` and `nearbyDialogue` at the tail,
-   * maximizing cross-turn Prompt Cache hit rates on `background_research` (`learning_extract`).
+   * Serializes the learning context packet with shared `visibility` & sorted `visibleItems` FIRST,
+   * followed by volatile per-session/per-event metadata (`sessionId`, `projectId`, `taskKind`,
+   * `targetMessageIds`, `nearbyDialogue`) at the tail, maximizing cross-session & cross-turn
+   * Prompt Cache hit rates on `background_research` (`learning_extract`).
    */
   public static formatCacheStablePacketPrompt(packet: LearningContextPacket): string {
     const stableItems = [...packet.visibleItems].sort((a, b) => a.itemId.localeCompare(b.itemId));
     return JSON.stringify({
-      sessionId: packet.sessionId,
       visibility: packet.visibility,
+      visibleItems: stableItems,
+      sessionId: packet.sessionId,
       projectId: packet.projectId,
       taskKind: packet.taskKind,
-      visibleItems: stableItems,
       targetMessageIds: packet.targetMessageIds,
       nearbyDialogue: packet.nearbyDialogue,
     });
+  }
+
+  /**
+   * Resolves a stable shared session bucket for `KernelGateway.resolveCacheKey` (`${sessionId}:learning_extract`)
+   * so consecutive background learning calls across different bot/side-chat sessions share one warm prompt cache lane,
+   * while preserving isolated model locks for `work` / `eval*` or explicitly locked sessions.
+   */
+  private resolveCacheStableGatewaySessionId(eventSessionId: string): string {
+    const eventSession = this.db.getSession(eventSessionId);
+    if (!eventSession) return eventSessionId;
+    if (eventSession.lockedProvider || eventSession.kind === "work" || eventSession.channel.startsWith("eval")) {
+      return eventSessionId;
+    }
+    return this.db.getOrCreatePrimaryBotSession().id;
   }
 
   private async invokeProposalModel(event: LearningOutboxRecord, packet: LearningContextPacket): Promise<LearningProposalOutput> {
@@ -904,11 +945,12 @@ export class LearningWorker {
     }
     const slot: ModelRoleSlot = event.pinnedSlot ?? "companion";
     const providerInfo = this.gateway.getSlotInfo(slot);
+    const gatewaySessionId = this.resolveCacheStableGatewaySessionId(event.sessionId);
     let rawOutput = "";
     let finishReason: string | undefined;
     const activeTrace = getCurrentTraceContext();
     for await (const chunk of this.gateway.streamModel({
-      sessionId: event.sessionId,
+      sessionId: gatewaySessionId,
       traceId: activeTrace?.traceId,
       spanId: activeTrace?.spanId,
       roleSlot: slot,
@@ -920,7 +962,7 @@ export class LearningWorker {
       reasoningEffort: "off",
       reasoningSummary: false,
       queryPreview: `learning:${event.eventType}:${packet.targetMessageIds.length}`,
-      metadata: { cacheLane: "learning_extract", learningEventId: event.eventId },
+      metadata: { cacheLane: "learning_extract", learningEventId: event.eventId, sourceSessionId: event.sessionId },
     })) {
       if (chunk.type === "delta") rawOutput += chunk.text;
       if (chunk.type === "completed") {
