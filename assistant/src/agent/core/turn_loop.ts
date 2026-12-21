@@ -15,6 +15,7 @@ import {
 } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { ContextContributor, LifecycleHooks } from "../extensions/types.ts";
+import { freezeOpenCardsInSession, initInlineCardRecords } from "../cards/inline_cards_service.ts";
 import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/identity_store.ts";
 import { stepDownReasoningEffort } from "../providers/reasoning_capability.ts";
 import {
@@ -138,6 +139,8 @@ export interface SendMessageInput {
   originDevice?: DeviceContext; clientMutationId?: string;
   traceId?: string; clientRequestId?: string;
   linkFrom?: { traceId: string; spanId?: string | null; relation: TraceLinkRelation };
+  skipFreezeOpenCards?: boolean;
+  cardSubmission?: { sourceMessageId: string; digest: string; actionId?: string | null; buttonText?: string | null };
 }
 export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; traceId: string; completion: Promise<TurnResult>; }
 export interface TurnResult {
@@ -337,6 +340,9 @@ export class AssistantRuntime {
       steerMeta.learningEligible = this.db.getState("auto_learning_enabled") !== "false"
         && isMessageStructurallyEligibleForLearning({ role: "user", content, dataClass, metadata: steerMeta });
     }
+    if (session.kind === "bot" && !input.systemContinuation && !input.skipFreezeOpenCards) {
+      freezeOpenCardsInSession(this.db, session.id, "用户已发送新消息", (ev) => this.emit(ev));
+    }
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
       metadata: steerMeta,
@@ -389,10 +395,14 @@ export class AssistantRuntime {
       ...(input.systemContinuation && { systemContinuation: true }),
       ...(input.userAuthored && { userAuthored: true }),
       ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
+      ...(input.cardSubmission ? { cardSubmission: input.cardSubmission } : {}),
     };
     if (session.kind === "bot") {
       precomputedMeta.learningEligible = this.db.getState("auto_learning_enabled") !== "false"
         && isMessageStructurallyEligibleForLearning({ role: "user", content, dataClass, metadata: precomputedMeta });
+    }
+    if (session.kind === "bot" && !input.systemContinuation && !input.skipFreezeOpenCards) {
+      freezeOpenCardsInSession(this.db, session.id, "用户已发送新消息", (ev) => this.emit(ev));
     }
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
@@ -531,7 +541,12 @@ export class AssistantRuntime {
     const compactionKeepRecentTokens = Math.max(0, opts.compactionKeepRecentTokens ?? 20_000);
     const effectiveMaxSteps = Math.max(1, session.kind === "work" ? (opts.maxWorkerToolSteps ?? opts.maxToolSteps ?? 36) : (opts.maxToolSteps ?? 12));
 
-    const { instructions, identityHashes } = buildStaticInstructions({ identityStore: opts.identityStore, dataDir: this.db.dataDir, sessionKind: session.kind, scope });
+    const { instructions, identityHashes } = buildStaticInstructions({
+      identityStore: opts.identityStore,
+      dataDir: this.db.dataDir,
+      sessionKind: session.kind,
+      scope,
+    });
     const enabledTools = (opts.toolGateway?.listDescriptors(false) ?? [])
       .filter((t) => toolAllowedInSession(t.name, session.kind) && (scope !== "public_only" || !PRIVATE_SCOPE_TOOLS.has(t.name)));
     const replayableTools = new Set(enabledTools.filter((t) => t.effectiveMode !== "deny").map((t) => t.name));
@@ -963,14 +978,19 @@ export class AssistantRuntime {
         : factCard.failedCount > 0 ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。`
         : "这几步操作已经跑完了。";
       const untrustedTurn = Boolean(opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id));
+      const finalAssistantContent = accumulated || toolSummary;
+      const cardRecords = session.kind === "bot"
+        ? initInlineCardRecords(assistantMessage.id, finalAssistantContent, lastFinishReason)
+        : undefined;
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
-        content: accumulated || toolSummary,
+        content: finalAssistantContent,
         status: "committed",
         metadata: {
           traceId, _trace: turnCarrier,
           ...(exhaustedSteps ? { stepLimitReached: true } : {}),
           ...(truncated ? { truncated: true, finishReason: lastFinishReason } : {}),
           ...(untrustedTurn ? { untrustedTurn: true } : {}),
+          ...(cardRecords ? { cardRecords } : {}),
           usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null,
           toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals,
           toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind,

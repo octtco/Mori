@@ -44,6 +44,7 @@ import { IdentityStore } from "./agent/identity/identity_store.ts";
 import { VaultMemoryModule, type LegacyFileMemoryMigrationReport } from "./agent/memory/vault_memory_adapter.ts";
 import { MockModelProvider } from "./agent/providers/mock.ts";
 import { ModelSettingsManager } from "./agent/providers/model_settings.ts";
+import { createCardAuthoringGuideTool, InlineCardsService } from "./agent/cards/inline_cards_service.ts";
 import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
@@ -304,6 +305,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           : new HubPimBackend(deviceNodeHub));
   for (const t of createPimTools(pimBackend)) toolGateway.registerTool(t);
   for (const t of createRuntimeInspectTools({ db, sideEffectLedger, traceQueries })) toolGateway.registerTool(t);
+  toolGateway.registerTool(createCardAuthoringGuideTool());
 
   for (const t of createWebTools({
     distillWithUtility: async (text, url) => {
@@ -962,8 +964,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   });
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime, traceStore });
   routinesRef = routines;
+  const inlineCards = new InlineCardsService(db, runtime);
   const apiDeps: ApiRouterDeps = {
-    notifications, routines, browserAdapter,
+    notifications, routines, browserAdapter, inlineCards,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
