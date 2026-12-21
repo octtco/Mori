@@ -275,9 +275,11 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
       expect(kbPrompt).toContain("Nut75");
 
       // R02: Unrelated shopping query MUST NOT pull the keyboard feather preference candidate!
+      // Check the current turn's user message (prior turn's historical [TURN CONTEXT] is intentionally preserved verbatim for Prompt Cache prefix monotonicity).
       await app.runtime.sendMessage({ sessionId: s, content: "帮我挑一套纯棉四件套" }).completion;
-      const unrelatedPrompt = JSON.stringify(captured.at(-1)!);
-      expect(unrelatedPrompt).not.toContain("羽毛");
+      const unrelatedTurnMessage = captured.at(-1)!.messages.at(-1)?.content ?? "";
+      expect(unrelatedTurnMessage).not.toContain("羽毛");
+      expect(unrelatedTurnMessage).not.toContain("DOMAIN CANDIDATE OBSERVATIONS");
 
       // R03: Natural follow-up updates entity state to `unknown` while preserving `owned` history
       await app.runtime.sendMessage({ sessionId: s, content: "我的 Nut75 键盘好像找不到了" }).completion;

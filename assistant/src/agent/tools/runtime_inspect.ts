@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, toStoredDataClass } from "../../kernel/gateway.ts";
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
@@ -17,6 +19,15 @@ export interface RuntimeInspectToolDeps {
 }
 
 const COMPACT_CHAR_BUDGET = 4_400;
+
+function fileSizeOrZero(filePath: string): number {
+  try {
+    return fs.statSync(filePath).size;
+  } catch (err) {
+    void err;
+    return 0;
+  }
+}
 
 function parsePauseReason(taskSpecJson: string | null): string | null {
   if (!taskSpecJson) return null;
@@ -75,7 +86,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
       descriptor: {
         name: "runtime_audit_inspect",
         description:
-          "只读自检与全链路排障工具。当用户口语化询问“刚才怎么卡了一下/变慢了/失败了/没推送/任务没动静/你刚才为什么这么选或忘了什么”时，无需用户提供 traceId 或 errorCode，优先直接调用 section=\"diagnose\"（单次调用 <4.5KB，零落盘，自动排除当前排障回合，汇总最近回合 token/缓存命中率、ACP/工具摘要、depth=3 关联链、trace+audit 报错、待审批/阻塞任务及根因分类）；排查上一回合具体上下文快照时调用 section=\"trace\", traceId=\"previous\", view=\"context_diff\"。也支持 section: errors / trace / summary / audit / executions / approvals / traces。",
+          "只读自检与全链路排障工具。当用户口语化询问“刚才怎么卡了一下/变慢了/失败了/没推送/任务没动静/是不是在疯狂写盘/你刚才为什么这么选或忘了什么”时，无需用户提供 traceId 或 errorCode，优先直接调用 section=\"diagnose\"（单次调用 <4.5KB，零落盘，自动排除当前排障回合，汇总最近回合 token/缓存命中率、ACP/工具摘要、depth=3 关联链、trace+audit 报错、待审批/阻塞任务、DB/WAL 磁盘健康状态及根因分类）；排查上一回合具体上下文快照时调用 section=\"trace\", traceId=\"previous\", view=\"context_diff\"。也支持 section: errors / trace / summary / audit / executions / approvals / traces。",
         parameters: {
           type: "object",
           properties: {
@@ -219,8 +230,9 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
             expiresAt: a.expiresAt ?? null,
           }));
 
-          const activeOrWaitingWork: ActiveWorkBriefItem[] = deps.db
-            .listSessions("work")
+          const allWorkSessions = deps.db.listSessions("work");
+          const activeWorkCount = allWorkSessions.filter((s) => s.status === "active").length;
+          const activeOrWaitingWork: ActiveWorkBriefItem[] = allWorkSessions
             .filter((s) => s.status === "active" || s.status === "paused")
             .slice(0, 5)
             .map((s) => {
@@ -236,6 +248,16 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
               };
             });
 
+          const traceDbPath = deps.traceQueries?.getStore().dbPath
+            ?? path.join(deps.db.dataDir, "trace", "trace.sqlite");
+          out.storageHealth = {
+            dbBytes: fileSizeOrZero(deps.db.dbPath),
+            dbWalBytes: fileSizeOrZero(`${deps.db.dbPath}-wal`),
+            traceDbBytes: fileSizeOrZero(traceDbPath),
+            traceWalBytes: fileSizeOrZero(`${traceDbPath}-wal`),
+            activeWorkCount,
+          };
+
           if (deps.traceQueries) {
             out.diagnosis = deps.traceQueries.buildDiagnosticBrief({
               sessionId: effectiveSessionId,
@@ -244,7 +266,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
               limit: Math.min(limit, 5),
               activeOrWaitingWork,
               pendingApprovals,
-              maxChars: 3900,
+              maxChars: 3750,
             });
           } else {
             out.diagnosis = {

@@ -33,6 +33,7 @@ import {
   createAcpRosterContextContributor,
   createDeviceNodesContextContributor,
   createDreamNoticeContextContributor,
+  createRuntimeHealthPulseContextContributor,
   createWorkingStateContextContributor,
 } from "./agent/core/context_builder.ts";
 import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
@@ -55,12 +56,13 @@ import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser
 import { createSegmentedContextTools } from "./agent/tools/context_tools.ts";
 import { createConversationHistoryTools } from "./agent/tools/conversation_history.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
+import { createMemoryForgetTool, searchCognitiveCandidatesForForget } from "./agent/tools/memory_forget_tool.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
 import { recoverOrphanedAcpRuns } from "./agent/observability/acp_frame_recorder.ts";
 import { redactSecretString } from "./agent/observability/redaction.ts";
 import { getCurrentTraceContext } from "./agent/observability/trace_context.ts";
 import { TraceQueryService } from "./agent/observability/trace_queries.ts";
-import { TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
+import { cleanupExpiredToolSpills, TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
 import { createSpillReadTool } from "./agent/tools/spill_read.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
@@ -127,6 +129,8 @@ export interface MaintenanceTickReport {
   traceGcDeletedRuns: number;
   traceGcDeletedBlobs: number;
   traceGcDeletedRunFiles: number;
+  expiredSpillsDeleted?: number;
+  expiredSpillsReclaimedBytes?: number;
   dreamTriggered?: boolean;
   dreamRan?: boolean;
   dreamTask?: Promise<DreamRunResult | null>;
@@ -146,7 +150,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService; autoEvolutionRunner: AutoEvolutionRunner;
   segmentedContext: SegmentedContextStore;
   legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
-  notifications: NotificationManager; routines: RoutineManager;
+  notifications: NotificationManager; routines: RoutineManager; inlineCards: InlineCardsService;
   traceStore: TraceStore; traceQueries: TraceQueryService;
   recoveryReport: RecoveryReport;
   runMaintenanceTick: (options?: { now?: Date; force?: boolean }) => MaintenanceTickReport;
@@ -435,6 +439,35 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     return vaultMemory;
   })();
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
+  toolGateway.registerTool(createMemoryForgetTool({
+    forget: (params) => {
+      if (forgetAndBackupRef) return forgetAndBackupRef.forget(params);
+      if (params.itemId) {
+        const res = cognitiveIndex.revokeAndForget(params.itemId, params.reason ?? "user_forgotten");
+        return {
+          tombstoneWritten: res.revoked,
+          deletedCognitiveIds: res.revoked ? [params.itemId] : [],
+          rewrittenCognitiveIds: [],
+        };
+      }
+      return { tombstoneWritten: false, deletedCognitiveIds: [], rewrittenCognitiveIds: [] };
+    },
+    searchCandidates: (query, ctx) => searchCognitiveCandidatesForForget(
+      cognitiveIndex,
+      db.getSession(ctx.sessionId),
+      query,
+      ctx.limit ?? 20,
+    ),
+    scrubSession: ({ deletedIds, matchTokens, reason }) => {
+      if (!segmentedContextRef) return;
+      const tokens = [...deletedIds, ...matchTokens].filter((t) => typeof t === "string" && t.trim().length >= 2);
+      if (tokens.length > 0) {
+        segmentedContextRef.scrubWorkingStateByMatchText(null, tokens, reason);
+      }
+    },
+    cognitiveIndex,
+    db,
+  }));
   for (const t of createConversationHistoryTools({ db, cognitiveIndex })) toolGateway.registerTool(t);
   const segmentedContext = new SegmentedContextStore({
     db,
@@ -608,6 +641,63 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     (sessionId) => dreamingServiceRef?.consumePendingTailNotices(sessionId) ?? [],
     { db },
   );
+  const runtimeHealthPulseContributor = createRuntimeHealthPulseContextContributor({
+    db,
+    windowMinutes: 30,
+    getRecentAnomalies: ({ windowMinutes }) => {
+      const since = new Date(Date.now() - windowMinutes * 60_000).toISOString();
+      const activeTraceId = getCurrentTraceContext()?.traceId;
+      const excludeTraceIds = activeTraceId ? [activeTraceId] : [];
+      const anomalies: Array<{ code?: string | null; message: string; at?: string | null }> = [];
+      for (const st of traceQueries.listStuckRunningTraces({ olderThanMs: 10 * 60_000, limit: 2, excludeTraceIds })) {
+        anomalies.push({
+          code: "stuck_running_trace",
+          message: `存在卡住 ${Math.round(st.ageMs / 60_000)} 分钟未结束的运行链路 (${st.rootKind})`,
+          at: st.lastAt,
+        });
+      }
+      for (const sp of traceQueries.listRecentErrors({ since, limit: 6 })) {
+        if (activeTraceId && sp.traceId === activeTraceId) continue;
+        if (sp.kind === "provider_retry") continue;
+        const msg = typeof sp.summary.errorMessage === "string"
+          ? sp.summary.errorMessage
+          : typeof sp.summary.error === "string"
+            ? sp.summary.error
+            : typeof sp.summary.reason === "string"
+              ? sp.summary.reason
+              : sp.name;
+        anomalies.push({
+          code: sp.errorCode ?? sp.errorClass ?? sp.kind,
+          message: msg,
+          at: sp.startedAt,
+        });
+        if (anomalies.length >= 2) break;
+      }
+      return anomalies.slice(0, 2);
+    },
+    listStalledWork: () => db.raw
+      .query<{ id: string; title: string; status: string; task_spec_json: string | null }, []>(
+        "SELECT id, title, status, task_spec_json FROM sessions WHERE kind = 'work' AND status = 'paused' ORDER BY updated_at DESC LIMIT 2",
+      )
+      .all()
+      .map((r) => {
+        let reason: string | null = null;
+        if (r.task_spec_json) {
+          try {
+            const spec = JSON.parse(r.task_spec_json) as {
+              pauseReason?: unknown;
+              waitingForDeviceReason?: unknown;
+              pendingClarification?: { question?: unknown };
+            };
+            const rawReason = spec.pauseReason ?? spec.waitingForDeviceReason ?? spec.pendingClarification?.question;
+            if (typeof rawReason === "string" && rawReason.trim()) reason = rawReason.trim().slice(0, 60);
+          } catch (err) {
+            void err;
+          }
+        }
+        return { workSessionId: r.id, title: r.title, status: r.status, reason };
+      }),
+  });
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
     segmentedContext,
@@ -631,6 +721,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       memoryContributor,
       retiredHistoryContributor,
       ...(overrides.contextContributors ?? []),
+      runtimeHealthPulseContributor,
       dreamNoticeContributor,
     ],
     lifecycleHooks: composedLifecycleHooks,
@@ -675,6 +766,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   acpCapabilityStoreRef = acpCapabilityStore;
   traceStore.refreshFingerprint();
   traceStore.reconcileCarriers(db);
+  traceStore.reconcileOrphanedRunningTraces();
   recoverOrphanedAcpRuns(traceStore);
   const workSessions = new WorkSessionManager(
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger, traceStore,
@@ -693,6 +785,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     feedbackLedger,
     acpCapabilityStore,
     traceQueries,
+    traceStore,
     gateway,
     repoRoot,
     gitDiffRunner: overrides.dreamingGitDiffRunner,
@@ -853,6 +946,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     selfEvolution,
     dreamingService,
     acpCapabilityStore,
+    traceStore,
     selectAgentPair: overrides.autoEvolutionSelectAgentPair,
     implementerRunner: overrides.autoEvolutionImplementerRunner ?? defaultAutoEvolutionImplementerRunner,
     reviewerRunner: overrides.autoEvolutionReviewerRunner ?? defaultAutoEvolutionReviewerRunner,
@@ -944,7 +1038,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (a) => ({ ...a, action: "spawn" }));
   toolGateway.registerAlias("work_session_control", "work_session", (a) => ({ ...a }));
-  const sideChats = new SideChatManager(db, runtime, memoryStore, gateway, identity);
+  const sideChats = new SideChatManager(db, runtime, memoryStore, gateway, identity, traceStore);
   db.getOrCreatePrimaryBotSession();
 
   const getConnectionSettings = (): ConnectionSettingsSnapshot => {
@@ -991,7 +1085,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   });
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime, traceStore });
   routinesRef = routines;
-  const inlineCards = new InlineCardsService(db, runtime);
+  const inlineCards = new InlineCardsService(db, runtime, traceStore);
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter, inlineCards, permissionPolicy,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
@@ -1092,6 +1186,14 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       }
     }
 
+    try {
+      const spillCleanup = cleanupExpiredToolSpills(config.dataDir, 7 * 86_400_000, { nowMs });
+      report.expiredSpillsDeleted = spillCleanup.deletedFiles;
+      report.expiredSpillsReclaimedBytes = spillCleanup.reclaimedBytes;
+    } catch (err) {
+      console.error(`[personal-agent] Expired tool spill cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
     const lastDreamAt = db.getState("last_auto_dream_at");
     const lastDreamMs = lastDreamAt ? Date.parse(lastDreamAt) : NaN;
     const dreamDue = options.force === true || !Number.isFinite(lastDreamMs) || nowMs - lastDreamMs >= DAILY_MAINTENANCE_INTERVAL_MS;
@@ -1123,7 +1225,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
             report.dreamRan = true;
             try {
               db.setState("last_auto_dream_at", nowIsoStr);
-              db.deleteState("last_auto_dream_error");
+              if (db.getState("last_auto_dream_error") !== null) {
+                db.deleteState("last_auto_dream_error");
+              }
             } catch {
               // Ignore state write error if database closed during shutdown.
             }
@@ -1233,7 +1337,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
-    notifications, routines, browserAdapter, traceStore, traceQueries,
+    notifications, routines, inlineCards, browserAdapter, traceStore, traceQueries,
     runMaintenanceTick,
     shutdown,
     shutdownGracefully,

@@ -1300,7 +1300,8 @@ export class SegmentedContextStore {
     for (const raw of matchTokens) {
       if (typeof raw !== "string") continue;
       const trimmed = raw.trim();
-      if (trimmed.length < 3) continue;
+      const minLen = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(trimmed) ? 2 : 3;
+      if (trimmed.length < minLen) continue;
       if (trimmed.startsWith("session:") || trimmed.startsWith("source:session:")) continue;
       loweredSet.add(trimmed.toLowerCase());
     }

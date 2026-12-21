@@ -1562,13 +1562,13 @@ export class DreamingService {
     return signals.slice(0, 50);
   }
 
-  private collectAcpSignals(): {
+  private async collectAcpSignals(): Promise<{
     acpResearchNeeded: DreamAcpResearchItem[];
     acpLowPassAgents: DreamAcpLowPassItem[];
-  } {
+  }> {
     let snapshot: AcpCapabilityRosterSnapshot;
     try {
-      snapshot = this.acpCapabilityStore.refreshStatuses();
+      snapshot = await this.acpCapabilityStore.refreshStatusesAsync({ forceRefresh: true });
     } catch {
       // Fail-open to cached roster if live CLI probing throws.
       snapshot = this.acpCapabilityStore.getRosterSnapshot();
@@ -1970,7 +1970,7 @@ export class DreamingService {
     const { painPoints, slowOrFailedTraceCount, observedTaskIds } = this.collectTracePainPoints(windowStartIso, excludedCache, nowMs, windowHours);
     const recentFeedback = this.collectRecentFeedback(windowStartIso, observedTaskIds, excludedCache);
     const activeCandidates = this.readActiveCandidateSnapshot();
-    const { acpResearchNeeded, acpLowPassAgents } = this.collectAcpSignals();
+    const { acpResearchNeeded, acpLowPassAgents } = await this.collectAcpSignals();
     const gitSummary = this.collectGitSummary(state.lastHeadSha);
 
     const snapshot: DreamFrozenSnapshot = {

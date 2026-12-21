@@ -62,6 +62,12 @@ const LEADING_FILLER_RE = /^(?:把|将|请|帮我|给我|关于|有关|所有|�
 const TRAILING_FILLER_RE = /(?:那些|这些|的|记忆|记录|偏好|习惯|信息|内容|条目|档案|东西|事情|全|都|忘掉|忘记|删除|删掉|清除|清掉|移除|吧|啊|呢|了)+$/u;
 const ACTION_VERB_PREFIX_RE = /^(?:喝|吃|买|用|玩|看|去|住|养|写|做|开)/u;
 
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+function isMeaningfulScrubToken(token: string): boolean {
+  const trimmed = token.trim();
+  return trimmed.length >= (CJK_CHAR_RE.test(trimmed) ? 2 : 3);
+}
+
 function extractTopicTokens(matchText: string): string[] {
   const normalized = matchText.trim().toLowerCase();
   if (!normalized) return [];
@@ -253,9 +259,9 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
       const deletedSet = new Set<string>();
       const rewrittenSet = new Set<string>();
       const scrubTokenSet = new Set<string>();
-      if (matchText && matchText.length >= 3) scrubTokenSet.add(matchText);
+      if (matchText && isMeaningfulScrubToken(matchText)) scrubTokenSet.add(matchText);
       for (const tok of matchText ? extractTopicTokens(matchText) : []) {
-        if (tok.length >= 2) scrubTokenSet.add(tok);
+        if (isMeaningfulScrubToken(tok)) scrubTokenSet.add(tok);
       }
 
       let tombstoneWritten = false;
@@ -304,7 +310,7 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
 
       // If only matchText was provided and no cognitive items matched, still scrub matching compactions/spills/audit/traces.
       if (targetIds.length === 0 && matchText) {
-        const extraTokens = extractTopicTokens(matchText).filter((t) => t.length >= 3);
+        const extraTokens = extractTopicTokens(matchText).filter(isMeaningfulScrubToken);
         const rep = deps.forget({
           matchText,
           ...(extraTokens.length ? { extraMatchTokens: extraTokens } : {}),
@@ -315,7 +321,7 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolHandler 
 
       const deletedCognitiveIds = Array.from(deletedSet);
       const rewrittenCognitiveIds = Array.from(rewrittenSet).filter((id) => !deletedSet.has(id));
-      const scrubTokens = Array.from(scrubTokenSet).filter((t) => t.length >= 3);
+      const scrubTokens = Array.from(scrubTokenSet).filter(isMeaningfulScrubToken);
 
       if (deps.scrubSession && (deletedCognitiveIds.length > 0 || scrubTokens.length > 0)) {
         try {

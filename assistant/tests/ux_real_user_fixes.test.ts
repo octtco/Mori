@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { initInlineCardRecords } from "../src/agent/cards/inline_cards_service.ts";
 import { CognitiveIndex } from "../src/agent/cognition/cognitive_index.ts";
 import { resolveConstraints } from "../src/agent/cognition/constraint_resolver.ts";
 import { MarkdownVault } from "../src/agent/cognition/markdown_vault.ts";
@@ -19,10 +20,13 @@ import { ForgetAndBackupService } from "../src/agent/orchestration/forget_and_ba
 import { createBrowserTools } from "../src/agent/tools/browser_tools.ts";
 import { createPimTools, InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { createMemoryForgetTool } from "../src/agent/tools/memory_forget_tool.ts";
+import { createRuntimeInspectTools } from "../src/agent/tools/runtime_inspect.ts";
 import { ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
+import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "../src/kernel/gateway.ts";
 import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
+import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 import type { BrowserAdapter } from "../src/agent/extensions/types.ts";
 import type { ModelProvider, ModelProviderRequest, RuntimeEvent } from "../src/types.ts";
 
@@ -470,5 +474,214 @@ describe("Real-User UX, Trust & Low-Prompt-Engineering Fixes", () => {
     expect(res.assistantMessage.metadata.reasoningSummary).toBe("[redacted secret]");
     expect(updateCount).toBe(0); // Zero redundant mid-stream DB flushes during a <1.5s burst!
     expect(events.filter((e) => e.type === "message.delta")).toHaveLength(25);
+  });
+
+  test("Wave-3 full bootstrapAssistant wiring: memory_forget, traceStore seams (inlineCards/sideChats/dreaming), startup orphan reconcile, runtime_health_pulse, spill cleanup, W2-4 & diagnose storageHealth", async () => {
+    const dataDir = makeTempDir("pa-ux-full-bootstrap-");
+
+    // Pre-seed an orphaned running trace from a simulated crashed process 25m ago.
+    const preStore = new TraceStore({ dataDir, flushIntervalMs: 60_000 });
+    const oldStamp = new Date(Date.now() - 25 * 60_000).toISOString();
+    const orphanTraceId = preStore.startRun({ rootKind: "user_turn", startedAt: oldStamp }).traceId;
+    preStore.startSpan({ traceId: orphanTraceId, kind: "turn", name: "turn.crashed", status: "running", startedAt: oldStamp });
+    preStore.flush();
+    preStore.close();
+
+    const capturedReqs: ModelProviderRequest[] = [];
+    const provider: ModelProvider = {
+      name: "bootstrap-wiring-mock",
+      model: "gpt-6.3-astra",
+      isMock: true,
+      async *stream(req) {
+        capturedReqs.push(structuredClone({ ...req, signal: undefined, onRetry: undefined }));
+        yield {
+          type: "completed",
+          text: "收到。",
+          usage: { inputTokens: 40, cachedTokens: 20, outputTokens: 8, estimatedCostUsd: 0 },
+          finishReason: "stop",
+        };
+      },
+    };
+
+    const app = bootstrapAssistant(
+      { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR },
+      {
+        provider,
+        pimBackend: new InMemoryPimBackend(),
+        secretStore: new LocalFileSecretStore(dataDir),
+        disableBackgroundTimers: true,
+        disableHttpServer: true,
+        disableAutoEvolution: true,
+      },
+    );
+    cleanups.push(() => app.shutdown());
+
+    // 1. Startup orphan running trace reconciliation
+    const orphanTimeline = app.traceQueries.getTimeline(orphanTraceId);
+    expect(orphanTimeline?.run.status).toBe("error");
+    expect(orphanTimeline?.spans.some((s) => s.errorCode === "orphaned_running_trace")).toBe(true);
+
+    const primary = app.db.getOrCreatePrimaryBotSession();
+
+    // 2. memory_forget registered & smooth under default balanced profile + scrubs segmentedContext working state
+    expect(app.permissionPolicy.getProfile()).toBe("balanced");
+    expect(app.toolGateway.getDescriptor("memory_forget")).toBeDefined();
+
+    const coffeeNote = app.cognitiveIndex.upsertNoteAndSync({
+      slug: "geisha-coffee-pref",
+      title: "浅烘瑰夏咖啡偏好",
+      body: "用户平时喜欢喝浅烘瑰夏咖啡",
+      scope: { domain: "饮食" },
+      visibility: { kind: "global" },
+      sourceRefs: ["message:msg_coffee_seed"],
+    });
+    expect(coffeeNote.ok).toBe(true);
+    app.segmentedContext.updateWorkingState(
+      primary.id,
+      {
+        goal: "整理浅烘瑰夏咖啡豆冲煮参数",
+        notes: ["只看浅烘瑰夏咖啡"],
+      },
+      { dataClass: "personal" },
+    );
+
+    const forgetOutcome = await app.toolGateway.invoke(
+      "memory_forget",
+      { matchText: "咖啡", reason: "用户不再记录咖啡偏好" },
+      { sessionId: primary.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(forgetOutcome.execution.status).toBe("completed");
+    const forgetRes = forgetOutcome.execution.result as { forgotten: boolean; deletedCount: number; tombstoneWritten: boolean };
+    expect(forgetRes.forgotten).toBe(true);
+    expect(forgetRes.tombstoneWritten).toBe(true);
+    expect(forgetRes.deletedCount).toBeGreaterThanOrEqual(1);
+    expect(app.markdownVault.readDocumentById(coffeeNote.ok ? coffeeNote.document.id : "")).toBeNull();
+    expect(app.segmentedContext.getWorkingState(primary.id).goal).toBe("");
+
+    // 3. traceStore wired into InlineCardsService & SideChatManager & DreamingService
+    const cardContent = '<card title="偏好选择"><choice name="style" options="简洁|详细" /></card>';
+    const cardRecords = initInlineCardRecords("msg_card_seed", cardContent, "stop");
+    expect(cardRecords).toBeDefined();
+    const digest = Object.keys(cardRecords!)[0]!;
+    const cardMsg = app.db.insertMessage({
+      sessionId: primary.id,
+      role: "assistant",
+      content: cardContent,
+      status: "committed",
+      dataClass: "personal",
+      metadata: { cardRecords },
+    });
+    const valRes = app.inlineCards.updateCardValues({
+      sessionId: primary.id,
+      messageId: cardMsg.id,
+      digest,
+      req: { values: { style: "简洁" }, version: 0 },
+    });
+    expect(valRes.status).toBe(200);
+    app.traceStore.flush();
+    expect(app.traceQueries.findTraces({ rootKind: "card_action", sessionId: primary.id }).length).toBeGreaterThanOrEqual(1);
+
+    const side = app.sideChats.createSideChat({ parentSessionId: primary.id, topic: "架构讨论" });
+    app.db.insertMessage({ sessionId: side.sessionId, role: "user", content: "对比两个方案", status: "committed", dataClass: "personal" });
+    app.sideChats.distillSideChat(side.sessionId, { summary: "采用轻量方案 A。" });
+    app.traceStore.flush();
+    expect(app.traceQueries.findTraces({ rootKind: "side_distill", sessionId: primary.id }).length).toBeGreaterThanOrEqual(1);
+
+    const dreamRes = await app.dreamingService.runDream({ force: true });
+    expect(dreamRes.ran).toBe(true);
+    app.traceStore.flush();
+    expect(app.traceQueries.findTraces({ rootKind: "dreaming" }).length).toBeGreaterThanOrEqual(1);
+
+    // 4. runtime_health_pulse contributor: zero noise when healthy, surfaces compact alert when stalled work exists
+    //    (Use a fresh app so our pre-seeded orphan error from step 1 doesn't count as a recent anomaly.)
+    const cleanDir = makeTempDir("pa-ux-pulse-clean-");
+    const cleanReqs: ModelProviderRequest[] = [];
+    const cleanApp = bootstrapAssistant(
+      { ...loadConfig(["--data-dir", cleanDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR },
+      {
+        provider: {
+          name: "clean-pulse-mock",
+          model: "gpt-6.3-astra",
+          isMock: true,
+          async *stream(req) {
+            cleanReqs.push(structuredClone({ ...req, signal: undefined, onRetry: undefined }));
+            yield { type: "completed", text: "好的。", usage: { inputTokens: 20, cachedTokens: 0, outputTokens: 5, estimatedCostUsd: 0 }, finishReason: "stop" };
+          },
+        },
+        pimBackend: new InMemoryPimBackend(),
+        secretStore: new LocalFileSecretStore(cleanDir),
+        disableBackgroundTimers: true,
+        disableHttpServer: true,
+        disableAutoEvolution: true,
+      },
+    );
+    cleanups.push(() => cleanApp.shutdown());
+
+    const cleanSession = cleanApp.db.getOrCreatePrimaryBotSession();
+    await cleanApp.runtime.sendMessage({ sessionId: cleanSession.id, content: "早安" }).completion;
+    expect(cleanReqs.at(-1)!.messages.at(-1)?.content ?? "").not.toContain("[RUNTIME HEALTH PULSE]");
+
+    const pausedWork = cleanApp.db.createSession({ kind: "work", title: "等待确认的迁移脚本" });
+    cleanApp.db.raw.query("UPDATE sessions SET status = 'paused', task_spec_json = ? WHERE id = ?").run(
+      JSON.stringify({ pauseReason: "等待用户确认路径" }),
+      pausedWork.id,
+    );
+    await cleanApp.runtime.sendMessage({ sessionId: cleanSession.id, content: "现在状态怎么样？" }).completion;
+    const pulseMsg = cleanReqs.at(-1)!.messages.at(-1)?.content ?? "";
+    expect(pulseMsg).toContain("[RUNTIME HEALTH PULSE]");
+    expect(pulseMsg).toContain("等待确认的迁移脚本");
+
+    // 5. runMaintenanceTick cleans expired tool_spills & skips needless deleteState("last_auto_dream_error") when unset (W2-4)
+    const spillsDir = path.join(cleanDir, "tool_spills");
+    fs.mkdirSync(spillsDir, { recursive: true });
+    const expiredSpill = path.join(spillsDir, "spl_expired12345678.txt");
+    const freshSpill = path.join(spillsDir, "spl_fresh1234567890.txt");
+    fs.writeFileSync(expiredSpill, "old spill payload", "utf8");
+    fs.writeFileSync(freshSpill, "fresh spill payload", "utf8");
+    const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000);
+    fs.utimesSync(expiredSpill, tenDaysAgo, tenDaysAgo);
+
+    const deletedKeys: string[] = [];
+    const origDeleteState = cleanApp.db.deleteState.bind(cleanApp.db);
+    cleanApp.db.deleteState = ((key: string) => {
+      deletedKeys.push(key);
+      return origDeleteState(key);
+    }) as typeof cleanApp.db.deleteState;
+
+    const tickRep = cleanApp.runMaintenanceTick({ force: true });
+    if (tickRep.dreamTask) await tickRep.dreamTask;
+    cleanApp.db.deleteState = origDeleteState;
+
+    expect(tickRep.expiredSpillsDeleted).toBe(1);
+    expect(fs.existsSync(expiredSpill)).toBe(false);
+    expect(fs.existsSync(freshSpill)).toBe(true);
+    expect(deletedKeys).not.toContain("last_auto_dream_error");
+
+    // 6. runtime_audit_inspect(section="diagnose") exposes read-only storageHealth (<150B) with strictly 0 SQLite writes
+    cleanApp.traceStore.flush();
+    const inspectTool = createRuntimeInspectTools({
+      db: cleanApp.db,
+      sideEffectLedger: cleanApp.toolGateway.ledger,
+      traceQueries: cleanApp.traceQueries,
+    })[0]!;
+    const mainChangesBefore = Number(cleanApp.db.raw.query<{ c: number }, []>("SELECT total_changes() AS c").get()?.c ?? 0);
+    const traceDb = cleanApp.traceStore.getReadableDb();
+    const traceChangesBefore = traceDb ? Number(traceDb.query<{ c: number }, []>("SELECT total_changes() AS c").get()?.c ?? 0) : 0;
+
+    const diagOut = await inspectTool.execute({ section: "diagnose" }, { sessionId: cleanSession.id, idempotencyKey: "diag_storage_1" });
+    const mainChangesAfter = Number(cleanApp.db.raw.query<{ c: number }, []>("SELECT total_changes() AS c").get()?.c ?? 0);
+    const traceChangesAfter = traceDb ? Number(traceDb.query<{ c: number }, []>("SELECT total_changes() AS c").get()?.c ?? 0) : 0;
+
+    expect(mainChangesAfter - mainChangesBefore).toBe(0);
+    expect(traceChangesAfter - traceChangesBefore).toBe(0);
+    expect(JSON.stringify(diagOut.output).length).toBeLessThan(4_500);
+    const storageHealth = (diagOut.output as { storageHealth?: Record<string, number> }).storageHealth;
+    expect(storageHealth).toBeDefined();
+    expect(JSON.stringify(storageHealth).length).toBeLessThan(150);
+    expect(storageHealth!.dbBytes).toBeGreaterThan(0);
+    expect(storageHealth!.dbWalBytes).toBeGreaterThanOrEqual(0);
+    expect(storageHealth!.traceDbBytes).toBeGreaterThan(0);
+    expect(storageHealth!.traceWalBytes).toBeGreaterThanOrEqual(0);
+    expect(storageHealth!.activeWorkCount).toBe(0);
   });
 });
