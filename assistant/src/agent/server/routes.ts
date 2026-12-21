@@ -51,6 +51,8 @@ import {
 } from "../execution/work_sessions.ts";
 import type { BrowserAdapter, MemoryKind, MemoryModule } from "../extensions/types.ts";
 import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
+import type { InlineCardsService } from "../cards/inline_cards_service.ts";
+import type { CardActionRequest, CardValuesRequest } from "../cards/siu/types.ts";
 import { ModelDiscoveryError, type DiscoverModelsInput } from "../providers/model_discovery.ts";
 import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
 import { redactSecretString } from "../observability/redaction.ts";
@@ -73,6 +75,7 @@ export interface ApiRouterDeps {
   toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
   orchestrator?: CompanionOrchestrator;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
+  inlineCards?: InlineCardsService;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
   multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
@@ -838,6 +841,48 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 
   const revise = /^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/revise$/.exec(p);
   if (m === "POST" && revise) return reviseMessage(req, url, deps, decodeURIComponent(revise[1]!), decodeURIComponent(revise[2]!), requestTraceId);
+
+  const cardValuesM = /^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/cards\/([^/]+)\/values$/.exec(p);
+  if (m === "PATCH" && cardValuesM) {
+    if (!deps.inlineCards) return err("Inline cards service unavailable.", 503);
+    const sessionId = decodeURIComponent(cardValuesM[1]!);
+    const messageId = decodeURIComponent(cardValuesM[2]!);
+    const digest = decodeURIComponent(cardValuesM[3]!);
+    const body = await readJson<CardValuesRequest>(req);
+    const res = deps.inlineCards.updateCardValues({ sessionId, messageId, digest, req: body ?? { values: {} } });
+    if (res.status === 409) return json({ conflict: true, error: res.error, conflictRecord: res.conflictRecord }, 409);
+    if (res.status !== 200) return err(res.error, res.status);
+    return json({ record: res.record, message: res.message });
+  }
+
+  const cardActionM = /^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/cards\/([^/]+)\/action$/.exec(p);
+  if (m === "POST" && cardActionM) {
+    if (!deps.inlineCards) return err("Inline cards service unavailable.", 503);
+    const sessionId = decodeURIComponent(cardActionM[1]!);
+    const messageId = decodeURIComponent(cardActionM[2]!);
+    const digest = decodeURIComponent(cardActionM[3]!);
+    const body = await readJson<CardActionRequest & { locale?: "zh" | "en" }>(req);
+    const locale = body?.locale === "en" ? "en" : "zh";
+    const res = deps.inlineCards.submitCardAction({
+      sessionId,
+      messageId,
+      digest,
+      req: body ?? { action: { kind: "submit" } },
+      locale,
+      originDevice: extractDeviceContext(req, url),
+      clientRequestId: extractClientRequestId(req),
+      traceId: requestTraceId,
+    });
+    if (res.status === 409) return json({ conflict: true, error: res.error, conflictRecord: res.conflictRecord }, 409);
+    if (res.status !== 200) return err(res.error, res.status);
+    return json({
+      record: res.record,
+      message: res.message,
+      userMessage: res.userMessage,
+      answerText: res.answerText,
+      traceId: res.traceId,
+    }, 202);
+  }
 
   const search = /^\/api\/sessions\/([^/]+)\/messages\/search$/.exec(p);
   if (m === "GET" && search) {

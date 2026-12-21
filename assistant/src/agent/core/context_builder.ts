@@ -10,6 +10,7 @@ import type {
   SessionRecord, StoredDataClass, SupportedImageMime, ToolDescriptor, TraceBlobSourceRef, WireImagePart,
 } from "../../types.ts";
 import type { ContextContributor } from "../extensions/types.ts";
+import { INLINE_CARDS_PROMPT_SECTION, projectAssistantContentForHistory } from "../cards/inline_cards_service.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
 import { estimateTokens, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 import type { ContextWorkingState } from "./segmented_context.ts";
@@ -186,6 +187,9 @@ export function buildStaticInstructions(params: {
   const baseProtocol = params.sessionKind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_GROUNDING_PROTOCOL;
   let instructions = params.identityStore ? params.identityStore.compileSystemInstructions(baseProtocol, params.sessionKind) : baseProtocol;
   if (params.scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
+  if (params.sessionKind === "bot") {
+    instructions = `${instructions}\n\n${INLINE_CARDS_PROMPT_SECTION}`;
+  }
   return { instructions, identityHashes: params.identityStore?.getHashes() ?? readFallbackIdentityHashes(params.dataDir) };
 }
 
@@ -673,13 +677,14 @@ export function buildContextManifest(params: {
 
 function formatHistoryMessageContent(msg: ContextMessage): string {
   const meta = msg.metadata;
+  const content = msg.role === "assistant" ? projectAssistantContentForHistory(msg.content) : msg.content;
   const source =
     meta.routineBrief === true ? "历史定时简报(routineBrief)"
     : meta.workerDigest != null ? "后台事务汇报(workerDigest)"
     : meta.sideChatDistillation != null ? "旁聊沉淀(sideChatDistillation)"
     : meta.factCard != null ? "系统事实卡片(factCard)"
     : null;
-  if (!source) return msg.content;
+  if (!source) return content;
 
   const ts = msg.createdAt ? `${msg.createdAt.slice(0, 16).replace("T", " ")} UTC` : "unknown-time";
   const notes: string[] = [];
@@ -695,7 +700,7 @@ function formatHistoryMessageContent(msg: ContextMessage): string {
     }
   }
   const suffix = notes.length ? ` | ${notes.join(" | ")}` : "";
-  return `[系统记录 · ${ts} · 来源=${source}${suffix}]\n${msg.content}`;
+  return `[系统记录 · ${ts} · 来源=${source}${suffix}]\n${content}`;
 }
 
 export function buildConversationItems(params: {

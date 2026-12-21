@@ -1,0 +1,309 @@
+import type { KernelDatabase } from "../../kernel/db.ts";
+import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_gateway.ts";
+import type { DeviceContext, MessageRecord, RuntimeEvent } from "../../types.ts";
+import type { AssistantRuntime } from "../core/turn_loop.ts";
+import {
+  cardNeedsRecord,
+  cardSegmentCanActivate,
+  mayHaveInlineCards,
+  parseReply,
+  replyHistoryText,
+} from "./siu/inline-cards.ts";
+import {
+  applyCardAction,
+  applyCardValues,
+  cardAnswerText,
+  freezeCard,
+} from "./siu/lifecycle.ts";
+import { getCardGuide, getMermaidGuide } from "./siu/prompt/index.ts";
+import type { CardActionRequest, CardState, CardValuesRequest } from "./siu/types.ts";
+import { prepareCardActions } from "./siu/validate.ts";
+
+const MAX_CARDS_PER_MESSAGE = 16;
+const MAX_CARD_VALUES_BYTES = 64 * 1024;
+const RECENT_MESSAGES_FREEZE_WINDOW = 24;
+
+export type CardRecordsMap = Record<string, CardState>;
+
+/**
+ * Compact static prompt instructions for inline `<card>` blocks and Mermaid diagrams (~180 tokens).
+ * Kept strictly static and concise so Prompt Cache prefix hashes stay 100% invariant and tight context windows never bloat;
+ * the model can call `card_authoring_guide(kind="cards"|"mermaid")` on demand for the full reference guide.
+ */
+export const INLINE_CARDS_PROMPT_SECTION = [
+  "[INLINE SEMANTIC CARDS & MERMAID DIAGRAMS]",
+  "仅在结构化指标、方案对比、进度/时间线、图表、清单、交互表单或快捷选项能明显提升可读性或交互效率时使用，日常闲聊仍优先纯文本。",
+  "- 正文可按顺序直接嵌入 `<card title=\"…\" subtitle=\"…\" badge=\"…\" tone=\"info|success|warning|danger\">…</card>`（内含 Markdown 与组件：`<stat>`、`<badge>`、`<item>`、`<progress>`、`<share>`、`<trend>`、`<bars>`、`<timeline>`、`<callout>`、`<columns>`、`<details>`、`<tabs>`、`<checklist>`、`<flashcards>`；交互控件 `<input>`、`<choice options=\"A|B\">`、`<date>`、`<time>`、`<toggle>`、`<slider>`、`<rating>`、`<button primary submit action=\"…\">`，支持本地公式 `<calc>`/`{expr}`/`<when>`；仅单道 `<choice>` 且无按钮时点选即答）。",
+  "- 表达流程、状态机、时序或架构关系时可直接写 ` ```mermaid ` 代码块（也可嵌在 `<card>` 内）。",
+  "- 需要完整组件属性、公式或 Mermaid 图类语法时，先调用只读工具 `card_authoring_guide`（`kind: \"cards\" | \"mermaid\"`）。",
+].join("\n");
+
+export function createCardAuthoringGuideTool(): ToolHandler {
+  return {
+    descriptor: {
+      name: "card_authoring_guide",
+      description: "获取内嵌交互卡片（`<card>`）或 Mermaid 图示的完整语法参考，按需调用，不产生外部副作用。",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["cards", "mermaid"] },
+          locale: { type: "string", enum: ["zh", "en"] },
+        },
+        additionalProperties: false,
+      },
+      defaultPermission: "auto_allow",
+      sideEffect: false,
+      egressTarget: "local",
+      resultDataClass: "public",
+    },
+    async execute(args) {
+      const kind = args.kind === "mermaid" ? "mermaid" : "cards";
+      const locale = args.locale === "en" ? "en" : "zh";
+      const guide = kind === "mermaid"
+        ? getMermaidGuide(locale, { mermaid: true })
+        : getCardGuide(locale, { mermaid: true });
+      return {
+        output: { kind, locale, guide },
+        dataClass: "public",
+      };
+    },
+  };
+}
+
+export function extractCardRecords(metadata: Record<string, unknown> | null | undefined): CardRecordsMap | null {
+  const raw = metadata?.cardRecords;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return raw as CardRecordsMap;
+}
+
+/**
+ * Initializes open `CardState` records keyed by `segment.digest` once an assistant turn commits.
+ * Returns `undefined` when the reply has no activatable interactive cards so ordinary messages carry zero overhead.
+ */
+export function initInlineCardRecords(
+  messageId: string,
+  content: string,
+  stopReason?: string,
+): CardRecordsMap | undefined {
+  if (!content || !mayHaveInlineCards(content)) return undefined;
+  const parsed = parseReply(content);
+  const byDigest: CardRecordsMap = {};
+  let cardIndex = 0;
+  let storedCount = 0;
+  for (const seg of parsed.segments) {
+    if (seg.type !== "card") continue;
+    const idx = cardIndex++;
+    if (storedCount >= MAX_CARDS_PER_MESSAGE) break;
+    if (!cardSegmentCanActivate(seg, stopReason) || !cardNeedsRecord(seg.card)) continue;
+    if (Object.prototype.hasOwnProperty.call(byDigest, seg.digest)) continue;
+    const { card, actions } = prepareCardActions(seg.card);
+    byDigest[seg.digest] = {
+      card,
+      actions,
+      source: { itemId: messageId, cardIndex: idx, digest: seg.digest },
+      status: "open",
+      version: 0,
+    };
+    storedCount += 1;
+  }
+  return storedCount > 0 ? byDigest : undefined;
+}
+
+/** Projects assistant history containing `<card>` into compact plain summary for subsequent LLM turns. */
+export function projectAssistantContentForHistory(content: string): string {
+  if (!content || !mayHaveInlineCards(content)) return content;
+  try {
+    return replyHistoryText(content);
+  } catch {
+    return content;
+  }
+}
+
+/**
+ * Freezes any open interactive cards in recent committed assistant messages of a session
+ * (e.g., when the user sends a plain text reply instead of clicking a card button).
+ * Performs zero DB writes when no open cards exist.
+ */
+export function freezeOpenCardsInSession(
+  db: KernelDatabase,
+  sessionId: string,
+  reason: string,
+  emit: (event: RuntimeEvent) => void,
+  exclude?: { messageId: string; digest: string },
+): MessageRecord[] {
+  // O(1) bounded indexed query (R13): never full-scan `listMessages(sessionId)`.
+  const rows = db.raw
+    .query<{ id: string }, [string, number]>(
+      "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND status = 'committed' AND metadata_json LIKE '%\"cardRecords\"%' ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    )
+    .all(sessionId, RECENT_MESSAGES_FREEZE_WINDOW);
+  const updatedMessages: MessageRecord[] = [];
+  for (const row of rows) {
+    const msg = db.getMessage(row.id);
+    if (!msg) continue;
+    const records = extractCardRecords(msg.metadata);
+    if (!records) continue;
+    let changed = false;
+    const nextRecords: CardRecordsMap = { ...records };
+    for (const [digest, rec] of Object.entries(records)) {
+      if (!rec || rec.status !== "open") continue;
+      if (exclude && exclude.messageId === msg.id && exclude.digest === digest) continue;
+      nextRecords[digest] = freezeCard(rec, reason);
+      changed = true;
+    }
+    if (!changed) continue;
+    const updated = db.updateMessage(msg.id, { metadata: { cardRecords: nextRecords } });
+    updatedMessages.push(updated);
+    emit({ type: "message.updated", sessionId, message: updated });
+  }
+  return updatedMessages;
+}
+
+export type UpdateCardValuesOutcome =
+  | { status: 200; record: CardState; message: MessageRecord }
+  | { status: 400 | 404; error: string }
+  | { status: 409; error: string; conflictRecord: CardState };
+
+export type SubmitCardActionOutcome =
+  | {
+      status: 200;
+      record: CardState;
+      message: MessageRecord;
+      userMessage: MessageRecord;
+      answerText: string;
+      traceId: string;
+    }
+  | { status: 400 | 404; error: string }
+  | { status: 409; error: string; conflictRecord: CardState };
+
+export class InlineCardsService {
+  constructor(
+    private readonly db: KernelDatabase,
+    private readonly runtime: AssistantRuntime,
+  ) {}
+
+  private loadCardRecord(
+    sessionId: string,
+    messageId: string,
+    digest: string,
+  ): { message: MessageRecord; records: CardRecordsMap; record: CardState } | { status: 404; error: string } {
+    const msg = this.db.getMessage(messageId);
+    if (!msg || msg.sessionId !== sessionId || msg.role !== "assistant") {
+      return { status: 404, error: "Assistant message not found in session." };
+    }
+    const records = extractCardRecords(msg.metadata);
+    if (!records || !Object.prototype.hasOwnProperty.call(records, digest)) {
+      return { status: 404, error: "Interactive card record not found on message." };
+    }
+    const record = records[digest];
+    if (!record) return { status: 404, error: "Interactive card record not found on message." };
+    return { message: msg, records, record };
+  }
+
+  private assertValuesSafe(payload: unknown): string | null {
+    let serialized = "";
+    try {
+      serialized = JSON.stringify(payload ?? {});
+    } catch {
+      return "Card values payload is not valid JSON.";
+    }
+    if (Buffer.byteLength(serialized, "utf8") > MAX_CARD_VALUES_BYTES) {
+      return "Card values payload exceeds 64 KB limit.";
+    }
+    const scan = classifyLocalSensitivity(serialized);
+    if (scan.level === "secret") {
+      return scan.summary ?? "Card values contain sensitive secret patterns and were rejected.";
+    }
+    return null;
+  }
+
+  public updateCardValues(params: {
+    sessionId: string;
+    messageId: string;
+    digest: string;
+    req: CardValuesRequest;
+  }): UpdateCardValuesOutcome {
+    const loaded = this.loadCardRecord(params.sessionId, params.messageId, params.digest);
+    if ("error" in loaded) return loaded;
+
+    const safetyError = this.assertValuesSafe(params.req?.values);
+    if (safetyError) return { status: 400, error: safetyError };
+
+    const outcome = applyCardValues(loaded.record, loaded.record.card, params.req);
+    if ("conflict" in outcome) {
+      return { status: 409, error: "Card state changed on another client.", conflictRecord: outcome.conflict };
+    }
+
+    const nextRecords: CardRecordsMap = { ...loaded.records, [params.digest]: outcome.record };
+    const updated = this.db.updateMessage(loaded.message.id, { metadata: { cardRecords: nextRecords } });
+    this.runtime.emit({ type: "message.updated", sessionId: params.sessionId, message: updated });
+    return { status: 200, record: outcome.record, message: updated };
+  }
+
+  public submitCardAction(params: {
+    sessionId: string;
+    messageId: string;
+    digest: string;
+    req: CardActionRequest;
+    locale?: "zh" | "en";
+    originDevice?: DeviceContext;
+    clientRequestId?: string;
+    traceId?: string;
+  }): SubmitCardActionOutcome {
+    const loaded = this.loadCardRecord(params.sessionId, params.messageId, params.digest);
+    if ("error" in loaded) return loaded;
+
+    const safetyError = this.assertValuesSafe(params.req?.form_value);
+    if (safetyError) return { status: 400, error: safetyError };
+
+    const outcome = applyCardAction(loaded.record, loaded.record.card, params.req);
+    if ("conflict" in outcome) {
+      return { status: 409, error: "Card state already updated or frozen.", conflictRecord: outcome.conflict };
+    }
+    if ("error" in outcome) {
+      return { status: 400, error: outcome.error };
+    }
+
+    const nextRecords: CardRecordsMap = { ...loaded.records, [params.digest]: outcome.record };
+    const updated = this.db.updateMessage(loaded.message.id, { metadata: { cardRecords: nextRecords } });
+    this.runtime.emit({ type: "message.updated", sessionId: params.sessionId, message: updated });
+
+    // Freeze any other open cards in this session now that the user acted on this card.
+    freezeOpenCardsInSession(
+      this.db,
+      params.sessionId,
+      params.locale === "en" ? "Superseded by another card submission" : "已在其他卡片提交操作",
+      (ev) => this.runtime.emit(ev),
+      { messageId: params.messageId, digest: params.digest },
+    );
+
+    const locale = params.locale === "en" ? "en" : "zh";
+    const answerText = cardAnswerText(loaded.record.card, outcome.record, { locale }).trim()
+      || (params.req.button_text?.trim() || (locale === "en" ? "Submitted card" : "已提交卡片操作"));
+
+    const handle = this.runtime.sendMessage({
+      sessionId: params.sessionId,
+      content: answerText,
+      userAuthored: true,
+      originDevice: params.originDevice,
+      clientRequestId: params.clientRequestId,
+      traceId: params.traceId,
+      skipFreezeOpenCards: true,
+      cardSubmission: {
+        sourceMessageId: params.messageId,
+        digest: params.digest,
+        actionId: params.req.action_id ?? null,
+        buttonText: params.req.button_text ?? null,
+      },
+    });
+
+    return {
+      status: 200,
+      record: outcome.record,
+      message: updated,
+      userMessage: handle.userMessage,
+      answerText,
+      traceId: handle.traceId,
+    };
+  }
+}

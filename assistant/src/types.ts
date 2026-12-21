@@ -1081,6 +1081,7 @@ export interface RuntimeEventEnvelope {
 export type RuntimeEvent = (
   | { type: "messages.superseded"; sessionId: string; messageIds: string[] }
   | { type: "message.created"; sessionId: string; message: MessageRecord }
+  | { type: "message.updated"; sessionId: string; message: MessageRecord }
   | { type: "message.delta"; sessionId: string; messageId: string; delta: string }
   | { type: "message.reasoning_delta"; sessionId: string; messageId: string; delta: string }
   | { type: "message.completed"; sessionId: string; message: MessageRecord; usage?: ModelUsage }
