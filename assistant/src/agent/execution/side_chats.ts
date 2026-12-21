@@ -5,6 +5,8 @@ import type { MemoryModule } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
 import { deriveSafeTitle } from "../core/context_builder.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
+import { buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 
 export const DEFAULT_SIDE_CHAT_TOPIC = "新旁聊";
 
@@ -22,7 +24,8 @@ export class SideChatManager {
     private readonly runtime: AssistantRuntime,
     private readonly memory: MemoryModule,
     private readonly gateway?: KernelGateway,
-    private readonly identity?: IdentityStore
+    private readonly identity?: IdentityStore,
+    private traceStore?: TraceStore,
   ) {
     this.runtime.subscribe((event) => {
       if (event.type === "message.created" && event.message.role === "user") {
@@ -31,6 +34,10 @@ export class SideChatManager {
         this.autoTitleFromFirstMessage(event.sessionId, event.message.content, event.message.dataClass, isSys);
       }
     });
+  }
+
+  public setTraceStore(traceStore: TraceStore): void {
+    this.traceStore = traceStore;
   }
 
   private map(r: RawSide): SideChatRecord {
@@ -98,25 +105,85 @@ export class SideChatManager {
     if (this.isAlreadyDistilledUpToDate(side, summary)) return side;
     const parent = this.db.getSession(side.parentSessionId);
     if (!parent) throw new Error("Side chat not found.");
-    const refs = this.db.listMessages(id).filter((m) => m.status === "committed").map((m) => m.id);
-    const message = this.db.insertMessage({
-      sessionId: side.parentSessionId, role: "assistant", status: "committed", dataClass: parent.dataClass,
-      content: input.parentMessageText?.trim() || `支线「${side.topic}」结论：${summary}`,
-      metadata: { sideChatDistillation: { sessionId: id, anchorMessageId: side.anchorMessageId, messageRefs: refs } },
-    });
-    this.runtime.emit({ type: "message.created", sessionId: parent.id, message });
-    if (input.toMemory) {
-      // R08: Use canonical `message:<id>` provenance refs so T5 forget works cleanly,
-      // and inherit parent's project visibility instead of leaking project conclusions to global!
-      const canonicalRefs = [`side_chat:${id}`, ...refs.map((mid) => `message:${mid}`)];
-      const visibility = parent.projectId ? { kind: "project" as const, id: parent.projectId } : { kind: "global" as const };
-      this.memory.add({ kind: "hypothesis", content: summary, sourceRefs: canonicalRefs, visibility, dataClass: parent.dataClass });
+
+    const activeTrace = getCurrentTraceContext();
+    const ownsRun = Boolean(this.traceStore && (!activeTrace || activeTrace.rootKind !== "side_distill"));
+    const traceId = activeTrace?.rootKind === "side_distill"
+      ? activeTrace.traceId
+      : (this.traceStore ? newTraceId() : activeTrace?.traceId);
+    const commitSpanId = newSpanId();
+    if (this.traceStore && traceId && ownsRun) {
+      this.traceStore.startRun({ traceId, rootKind: "side_distill", sessionId: parent.id });
     }
-    this.db.raw.query("UPDATE side_chats SET status = 'distilled', distilled_summary = ?, distilled_refs_json = ?, updated_at = ? WHERE session_id = ?")
-      .run(summary, JSON.stringify([...refs, message.id]), new Date().toISOString(), id);
-    const updated = this.getSideChat(id)!;
-    this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
-    return updated;
+    if (this.traceStore && traceId) {
+      this.traceStore.startSpan({
+        spanId: commitSpanId,
+        traceId,
+        parentSpanId: ownsRun ? null : (activeTrace?.spanId ?? null),
+        kind: "side_distill",
+        name: "side_distill.commit",
+        status: "running",
+        sessionId: parent.id,
+        summary: { sideChatSessionId: id, topic: side.topic, toMemory: input.toMemory === true },
+      });
+    }
+
+    try {
+      const refs = this.db.listMessages(id).filter((m) => m.status === "committed").map((m) => m.id);
+      const traceMeta = traceId
+        ? {
+            traceId,
+            _trace: buildTraceCarrier({ traceId, originSpanId: commitSpanId, rootKind: "side_distill" }),
+          }
+        : {};
+      const message = this.db.insertMessage({
+        sessionId: side.parentSessionId, role: "assistant", status: "committed", dataClass: parent.dataClass,
+        content: input.parentMessageText?.trim() || `支线「${side.topic}」结论：${summary}`,
+        metadata: {
+          ...traceMeta,
+          sideChatDistillation: { sessionId: id, anchorMessageId: side.anchorMessageId, messageRefs: refs },
+        },
+      });
+      if (this.traceStore && traceId) {
+        this.traceStore.addRef(traceId, commitSpanId, "message", message.id);
+        this.traceStore.addRef(traceId, commitSpanId, "session", id);
+      }
+      this.runtime.emit({ type: "message.created", sessionId: parent.id, message });
+      if (input.toMemory) {
+        // R08: Use canonical `message:<id>` provenance refs so T5 forget works cleanly,
+        // and inherit parent's project visibility instead of leaking project conclusions to global!
+        const canonicalRefs = [`side_chat:${id}`, ...refs.map((mid) => `message:${mid}`)];
+        const visibility = parent.projectId ? { kind: "project" as const, id: parent.projectId } : { kind: "global" as const };
+        this.memory.add({ kind: "hypothesis", content: summary, sourceRefs: canonicalRefs, visibility, dataClass: parent.dataClass });
+      }
+      this.db.raw.query("UPDATE side_chats SET status = 'distilled', distilled_summary = ?, distilled_refs_json = ?, updated_at = ? WHERE session_id = ?")
+        .run(summary, JSON.stringify([...refs, message.id]), new Date().toISOString(), id);
+      const updated = this.getSideChat(id)!;
+      this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
+      if (this.traceStore && traceId) {
+        this.traceStore.finishSpan({
+          spanId: commitSpanId,
+          traceId,
+          status: "ok",
+          summaryPatch: { parentMessageId: message.id, distilledMessageCount: refs.length },
+        });
+        if (ownsRun) this.traceStore.finishRun(traceId, "ok");
+      }
+      return updated;
+    } catch (err) {
+      if (this.traceStore && traceId) {
+        this.traceStore.finishSpan({
+          spanId: commitSpanId,
+          traceId,
+          status: "error",
+          errorCode: "side_distill_commit_failed",
+          errorClass: err instanceof Error ? err.name : "Error",
+          summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 240) },
+        });
+        if (ownsRun) this.traceStore.finishRun(traceId, "error");
+      }
+      throw err;
+    }
   }
 
   public distillSideChatAuto(id: string, input: { summary?: string; toMemory?: boolean }): Promise<SideChatRecord> {
@@ -133,8 +200,43 @@ export class SideChatManager {
     const side = this.getSideChat(id);
     if (!side) throw new Error("Side chat or summary invalid.");
     if (this.isAlreadyDistilledUpToDate(side, input.summary)) return side;
-    const result = await this.previewSummary(id, input.summary);
-    return this.distillSideChat(id, { ...input, ...result });
+    if (!this.traceStore) {
+      const result = await this.previewSummary(id, input.summary);
+      return this.distillSideChat(id, { ...input, ...result });
+    }
+    const traceId = newTraceId();
+    const rootSpanId = newSpanId();
+    this.traceStore.startRun({ traceId, rootKind: "side_distill", sessionId: side.parentSessionId });
+    this.traceStore.startSpan({
+      spanId: rootSpanId,
+      traceId,
+      kind: "side_distill",
+      name: "side_distill.auto",
+      status: "running",
+      sessionId: side.parentSessionId,
+      summary: { sideChatSessionId: id, topic: side.topic },
+    });
+    this.traceStore.addRef(traceId, rootSpanId, "session", id);
+    try {
+      const distilled = await runWithTraceContext({ traceId, spanId: rootSpanId, rootKind: "side_distill" }, async () => {
+        const result = await this.previewSummary(id, input.summary);
+        return this.distillSideChat(id, { ...input, ...result });
+      });
+      this.traceStore.finishSpan({ spanId: rootSpanId, traceId, status: "ok" });
+      this.traceStore.finishRun(traceId, "ok");
+      return distilled;
+    } catch (err) {
+      this.traceStore.finishSpan({
+        spanId: rootSpanId,
+        traceId,
+        status: "error",
+        errorCode: "side_distill_failed",
+        errorClass: err instanceof Error ? err.name : "Error",
+        summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 240) },
+      });
+      this.traceStore.finishRun(traceId, "error");
+      throw err;
+    }
   }
 
   public async previewSummary(id: string, text?: string) {
@@ -145,55 +247,105 @@ export class SideChatManager {
     if (!parent) throw new Error("Side chat not found.");
     const committed = this.db.listMessages(id).filter((m) => m.status === "committed" && m.content.trim());
 
-    let summary = manual, parentMessageText: string | undefined;
-    if (this.gateway && committed.length > 0 && (!summary || !this.gateway.getSlotInfo("companion").isMock)) {
-      try {
-        const scope = this.gateway.getChannelDataScope("companion");
-        if (scope !== "public_only" || parent.dataClass === "public") {
-          const transcript = committed
-            .filter((m) => (scope !== "public_only" || m.dataClass === "public") && m.dataClass !== "restricted")
-            .slice(-24)
-            .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 600)}`).join("\n");
-          if (manual || transcript) {
-            let instructions = this.identity ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot") : COMPANION_PROTOCOL_PREFIX;
-            if (scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
-            const prompt = manual
-              ? `旁聊主题「${side.topic}」已完成，用户确认的结论是：\n${manual}\n\n请用自然口吻写一段承接回主对话的话（1-3 句，直接说结论与下一步）。`
-              : `请将以下关于「${side.topic}」的旁聊记录提炼成清晰简洁的结论要点（2-5 句，保留关键决策与遗留问题）：\n\n${transcript}`;
-            const promptClass: StoredDataClass = parent.dataClass === "public" ? "public" : "personal";
-            let generated = "";
-            let finishReason: string | undefined;
-            for await (const chunk of this.gateway.streamModel({
-              sessionId: parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
-              instructions, messages: [{ role: "user", content: prompt, dataClass: promptClass }], maxOutputTokens: 500,
-              metadata: { cacheLane: "side_distill" }, queryPreview: `distill:${side.topic}`,
-              allowRestrictedModelEgress: false,
-            })) {
-              if (chunk.type === "delta") generated += chunk.text;
-              if (chunk.type === "completed") {
-                generated = chunk.text || generated;
-                finishReason = chunk.finishReason;
+    const activeTrace = getCurrentTraceContext();
+    const ownsRun = Boolean(this.traceStore && (!activeTrace || activeTrace.rootKind !== "side_distill"));
+    const traceId = activeTrace?.rootKind === "side_distill"
+      ? activeTrace.traceId
+      : (this.traceStore ? newTraceId() : activeTrace?.traceId);
+    const previewSpanId = this.traceStore && traceId ? newSpanId() : undefined;
+    if (this.traceStore && traceId && ownsRun) {
+      this.traceStore.startRun({ traceId, rootKind: "side_distill", sessionId: parent.id });
+    }
+    if (this.traceStore && traceId && previewSpanId) {
+      this.traceStore.startSpan({
+        spanId: previewSpanId,
+        traceId,
+        parentSpanId: ownsRun ? null : (activeTrace?.spanId ?? null),
+        kind: "side_distill",
+        name: "side_distill.preview",
+        status: "running",
+        sessionId: parent.id,
+        summary: { sideChatSessionId: id, topic: side.topic, messageCount: committed.length },
+      });
+    }
+
+    const executePreview = async () => {
+      let summary = manual, parentMessageText: string | undefined;
+      if (this.gateway && committed.length > 0 && (!summary || !this.gateway.getSlotInfo("companion").isMock)) {
+        try {
+          const scope = this.gateway.getChannelDataScope("companion");
+          if (scope !== "public_only" || parent.dataClass === "public") {
+            const transcript = committed
+              .filter((m) => (scope !== "public_only" || m.dataClass === "public") && m.dataClass !== "restricted")
+              .slice(-24)
+              .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 600)}`).join("\n");
+            if (manual || transcript) {
+              let instructions = this.identity ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot") : COMPANION_PROTOCOL_PREFIX;
+              if (scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
+              const prompt = manual
+                ? `旁聊主题「${side.topic}」已完成，用户确认的结论是：\n${manual}\n\n请用自然口吻写一段承接回主对话的话（1-3 句，直接说结论与下一步）。`
+                : `请将以下关于「${side.topic}」的旁聊记录提炼成清晰简洁的结论要点（2-5 句，保留关键决策与遗留问题）：\n\n${transcript}`;
+              const promptClass: StoredDataClass = parent.dataClass === "public" ? "public" : "personal";
+              let generated = "";
+              let finishReason: string | undefined;
+              for await (const chunk of this.gateway.streamModel({
+                sessionId: parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
+                traceId, spanId: previewSpanId,
+                instructions, messages: [{ role: "user", content: prompt, dataClass: promptClass }], maxOutputTokens: 500,
+                metadata: { cacheLane: "side_distill" }, queryPreview: `distill:${side.topic}`,
+                allowRestrictedModelEgress: false,
+              })) {
+                if (chunk.type === "delta") generated += chunk.text;
+                if (chunk.type === "completed") {
+                  generated = chunk.text || generated;
+                  finishReason = chunk.finishReason;
+                }
+              }
+              const fr = finishReason?.toLowerCase() ?? "";
+              const truncated = fr === "length" || fr === "max_tokens" || fr === "max_output_tokens" || fr === "model_context_window_exceeded" || fr === "content_filter";
+              // R08: Reject truncated automatic distillation outputs instead of committing half-cut summaries!
+              if (truncated) {
+                throw new Error(`自动总结输出因上限截断（${finishReason}），已保留原旁聊未落盘，请重试或手动填写总结。`);
+              }
+              const cleaned = generated.trim();
+              if (cleaned) {
+                if (!summary) summary = cleaned.slice(0, 4000);
+                parentMessageText = cleaned.slice(0, 4500);
               }
             }
-            const fr = finishReason?.toLowerCase() ?? "";
-            const truncated = fr === "length" || fr === "max_tokens" || fr === "max_output_tokens" || fr === "model_context_window_exceeded" || fr === "content_filter";
-            // R08: Reject truncated automatic distillation outputs instead of committing half-cut summaries!
-            if (truncated) {
-              throw new Error(`自动总结输出因上限截断（${finishReason}），已保留原旁聊未落盘，请重试或手动填写总结。`);
-            }
-            const cleaned = generated.trim();
-            if (cleaned) {
-              if (!summary) summary = cleaned.slice(0, 4000);
-              parentMessageText = cleaned.slice(0, 4500);
-            }
           }
+        } catch (modelErr) {
+          void modelErr;
+          // A confirmed manual summary remains usable if the handoff wording fails.
+          summary = manual;
         }
-      } catch {
-        // A confirmed manual summary remains usable if the handoff wording fails.
-        summary = manual;
       }
+      if (!summary) throw new Error("自动总结失败，原旁聊已保留。请重试或手动填写总结。");
+      return { summary, parentMessageText };
+    };
+
+    try {
+      const result = traceId && previewSpanId
+        ? await runWithTraceContext({ traceId, spanId: previewSpanId, rootKind: "side_distill" }, executePreview)
+        : await executePreview();
+      if (this.traceStore && traceId && previewSpanId) {
+        this.traceStore.finishSpan({ spanId: previewSpanId, traceId, status: "ok" });
+        if (ownsRun) this.traceStore.finishRun(traceId, "ok");
+      }
+      return result;
+    } catch (err) {
+      if (this.traceStore && traceId && previewSpanId) {
+        this.traceStore.finishSpan({
+          spanId: previewSpanId,
+          traceId,
+          status: "error",
+          errorCode: "side_distill_preview_failed",
+          errorClass: err instanceof Error ? err.name : "Error",
+          summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 240) },
+        });
+        if (ownsRun) this.traceStore.finishRun(traceId, "error");
+      }
+      throw err;
     }
-    if (!summary) throw new Error("自动总结失败，原旁聊已保留。请重试或手动填写总结。");
-    return { summary, parentMessageText };
   }
 }

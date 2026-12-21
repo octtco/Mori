@@ -2,6 +2,8 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { DeviceContext, MessageRecord, RuntimeEvent } from "../../types.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
+import { isValidTraceId, newSpanId, newTraceId, parseTraceCarrier } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import {
   cardNeedsRecord,
   cardSegmentCanActivate,
@@ -180,7 +182,19 @@ export class InlineCardsService {
   constructor(
     private readonly db: KernelDatabase,
     private readonly runtime: AssistantRuntime,
+    private traceStore?: TraceStore,
   ) {}
+
+  public setTraceStore(traceStore: TraceStore): void {
+    this.traceStore = traceStore;
+  }
+
+  private resolveMessageTraceId(message: MessageRecord): string | null {
+    const direct = message.metadata?.traceId;
+    if (isValidTraceId(direct)) return direct;
+    const parsed = parseTraceCarrier(message.metadata);
+    return parsed.valid && parsed.carrier ? parsed.carrier.traceId : null;
+  }
 
   private loadCardRecord(
     sessionId: string,
@@ -237,6 +251,45 @@ export class InlineCardsService {
     const nextRecords: CardRecordsMap = { ...loaded.records, [params.digest]: outcome.record };
     const updated = this.db.updateMessage(loaded.message.id, { metadata: { cardRecords: nextRecords } });
     this.runtime.emit({ type: "message.updated", sessionId: params.sessionId, message: updated });
+    if (this.traceStore) {
+      const cardTraceId = newTraceId();
+      const cardSpanId = newSpanId();
+      const now = new Date().toISOString();
+      const parentMsgTraceId = this.resolveMessageTraceId(loaded.message);
+      this.traceStore.startRun({
+        traceId: cardTraceId,
+        rootKind: "card_action",
+        sessionId: params.sessionId,
+        messageId: params.messageId,
+        startedAt: now,
+      });
+      this.traceStore.startSpan({
+        spanId: cardSpanId,
+        traceId: cardTraceId,
+        kind: "card_values",
+        name: "card.values_update",
+        status: "ok",
+        startedAt: now,
+        endedAt: now,
+        sessionId: params.sessionId,
+        messageId: params.messageId,
+        summary: {
+          digest: params.digest,
+          version: outcome.record.version,
+          fieldCount: Object.keys(params.req?.values ?? {}).length,
+        },
+      });
+      if (parentMsgTraceId && parentMsgTraceId !== cardTraceId) {
+        this.traceStore.addLink({
+          fromTraceId: parentMsgTraceId,
+          toTraceId: cardTraceId,
+          toSpanId: cardSpanId,
+          relation: "task_followup",
+          metadata: { digest: params.digest, kind: "card_values" },
+        });
+      }
+      this.traceStore.finishRun(cardTraceId, "ok");
+    }
     return { status: 200, record: outcome.record, message: updated };
   }
 
@@ -264,48 +317,139 @@ export class InlineCardsService {
       return { status: 400, error: outcome.error };
     }
 
-    const nextRecords: CardRecordsMap = { ...loaded.records, [params.digest]: outcome.record };
-    const updated = this.db.updateMessage(loaded.message.id, { metadata: { cardRecords: nextRecords } });
-    this.runtime.emit({ type: "message.updated", sessionId: params.sessionId, message: updated });
+    const parentMsgTraceId = this.resolveMessageTraceId(loaded.message);
+    const cardTraceId = this.traceStore ? newTraceId() : null;
+    const cardSpanId = this.traceStore ? newSpanId() : null;
+    const startedAt = new Date().toISOString();
+    if (this.traceStore && cardTraceId && cardSpanId) {
+      this.traceStore.startRun({
+        traceId: cardTraceId,
+        rootKind: "card_action",
+        clientRequestId: params.clientRequestId ?? null,
+        sessionId: params.sessionId,
+        messageId: params.messageId,
+        startedAt,
+      });
+      this.traceStore.startSpan({
+        spanId: cardSpanId,
+        traceId: cardTraceId,
+        kind: "card_action",
+        name: "card.action",
+        status: "running",
+        startedAt,
+        sessionId: params.sessionId,
+        messageId: params.messageId,
+        summary: {
+          sourceMessageId: params.messageId,
+          digest: params.digest,
+          actionId: params.req.action_id ?? null,
+          buttonText: params.req.button_text ?? null,
+        },
+      });
+      if (parentMsgTraceId && parentMsgTraceId !== cardTraceId) {
+        this.traceStore.addLink({
+          fromTraceId: parentMsgTraceId,
+          toTraceId: cardTraceId,
+          toSpanId: cardSpanId,
+          relation: "task_followup",
+          metadata: { sourceMessageId: params.messageId, digest: params.digest },
+        });
+      }
+    }
 
-    // Freeze any other open cards in this session now that the user acted on this card.
-    freezeOpenCardsInSession(
-      this.db,
-      params.sessionId,
-      params.locale === "en" ? "Superseded by another card submission" : "已在其他卡片提交操作",
-      (ev) => this.runtime.emit(ev),
-      { messageId: params.messageId, digest: params.digest },
-    );
+    try {
+      const nextRecords: CardRecordsMap = { ...loaded.records, [params.digest]: outcome.record };
+      const updated = this.db.updateMessage(loaded.message.id, { metadata: { cardRecords: nextRecords } });
+      this.runtime.emit({ type: "message.updated", sessionId: params.sessionId, message: updated });
 
-    const locale = params.locale === "en" ? "en" : "zh";
-    const answerText = cardAnswerText(loaded.record.card, outcome.record, { locale }).trim()
-      || (params.req.button_text?.trim() || (locale === "en" ? "Submitted card" : "已提交卡片操作"));
+      // Freeze any other open cards in this session now that the user acted on this card.
+      const frozenMessages = freezeOpenCardsInSession(
+        this.db,
+        params.sessionId,
+        params.locale === "en" ? "Superseded by another card submission" : "已在其他卡片提交操作",
+        (ev) => this.runtime.emit(ev),
+        { messageId: params.messageId, digest: params.digest },
+      );
+      if (this.traceStore && cardTraceId && cardSpanId && frozenMessages.length > 0) {
+        const freezeAt = new Date().toISOString();
+        this.traceStore.startSpan({
+          traceId: cardTraceId,
+          parentSpanId: cardSpanId,
+          kind: "card_freeze",
+          name: "card.freeze",
+          status: "ok",
+          startedAt: freezeAt,
+          endedAt: freezeAt,
+          sessionId: params.sessionId,
+          summary: {
+            frozenCount: frozenMessages.length,
+            frozenMessageIds: frozenMessages.map((m) => m.id),
+          },
+        });
+      }
 
-    const handle = this.runtime.sendMessage({
-      sessionId: params.sessionId,
-      content: answerText,
-      userAuthored: true,
-      originDevice: params.originDevice,
-      clientRequestId: params.clientRequestId,
-      traceId: params.traceId,
-      skipFreezeOpenCards: true,
-      cardSubmission: {
-        sourceMessageId: params.messageId,
-        digest: params.digest,
-        actionId: params.req.action_id ?? null,
-        buttonText: params.req.button_text ?? null,
-      },
-    });
-    // Async turn failures are persisted and broadcast via runtime events; observe completion to prevent unhandled rejections.
-    void handle.completion.catch(() => undefined);
+      const locale = params.locale === "en" ? "en" : "zh";
+      const answerText = cardAnswerText(loaded.record.card, outcome.record, { locale }).trim()
+        || (params.req.button_text?.trim() || (locale === "en" ? "Submitted card" : "已提交卡片操作"));
 
-    return {
-      status: 200,
-      record: outcome.record,
-      message: updated,
-      userMessage: handle.userMessage,
-      answerText,
-      traceId: handle.traceId,
-    };
+      const linkFrom = cardTraceId && cardSpanId
+        ? { traceId: cardTraceId, spanId: cardSpanId, relation: "task_followup" as const }
+        : (parentMsgTraceId ? { traceId: parentMsgTraceId, relation: "task_followup" as const } : undefined);
+
+      const handle = this.runtime.sendMessage({
+        sessionId: params.sessionId,
+        content: answerText,
+        userAuthored: true,
+        originDevice: params.originDevice,
+        clientRequestId: params.clientRequestId,
+        traceId: params.traceId,
+        linkFrom,
+        skipFreezeOpenCards: true,
+        cardSubmission: {
+          sourceMessageId: params.messageId,
+          digest: params.digest,
+          actionId: params.req.action_id ?? null,
+          buttonText: params.req.button_text ?? null,
+        },
+      });
+      // Async turn failures are persisted and broadcast via runtime events; observe completion to prevent unhandled rejections.
+      void handle.completion.catch(() => undefined);
+
+      if (this.traceStore && cardTraceId && cardSpanId) {
+        this.traceStore.finishSpan({
+          spanId: cardSpanId,
+          traceId: cardTraceId,
+          status: "ok",
+          summaryPatch: {
+            followupTraceId: handle.traceId,
+            userMessageId: handle.userMessage.id,
+            frozenCount: frozenMessages.length,
+          },
+        });
+        this.traceStore.finishRun(cardTraceId, "ok");
+      }
+
+      return {
+        status: 200,
+        record: outcome.record,
+        message: updated,
+        userMessage: handle.userMessage,
+        answerText,
+        traceId: handle.traceId,
+      };
+    } catch (err) {
+      if (this.traceStore && cardTraceId && cardSpanId) {
+        this.traceStore.finishSpan({
+          spanId: cardSpanId,
+          traceId: cardTraceId,
+          status: "error",
+          errorCode: "card_action_failed",
+          errorClass: err instanceof Error ? err.name : "Error",
+          summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 240) },
+        });
+        this.traceStore.finishRun(cardTraceId, "error");
+      }
+      throw err;
+    }
   }
 }

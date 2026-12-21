@@ -674,7 +674,48 @@ export type TraceRootKind =
   | "work_handoff"
   | "notification_delivery"
   | "client_diagnostic"
-  | "replay";
+  | "replay"
+  | "dreaming"
+  | "self_evolution"
+  | "card_action"
+  | "side_distill";
+
+export type TraceSpanKind =
+  | "turn"
+  | "model"
+  | "provider_retry"
+  | "context_manifest"
+  | "tool"
+  | "tool_policy"
+  | "approval"
+  | "approval_created"
+  | "approval_resolved"
+  | "work_attempt"
+  | "work_handoff"
+  | "acp_execute"
+  | "acp_tool"
+  | "acp_orphan_recovered"
+  | "acp_late_archived"
+  | "learning_packet"
+  | "learning_proposal"
+  | "vault_mutation"
+  | "notification"
+  | "routine"
+  | "dreaming"
+  | "dreaming_collect"
+  | "dreaming_synthesis"
+  | "dreaming_proposals"
+  | "self_evolution"
+  | "evolution_phase"
+  | "card_action"
+  | "card_values"
+  | "card_freeze"
+  | "side_distill"
+  | "client_diagnostic"
+  | "carrier_reconcile"
+  | "orphan_reconciled"
+  | "steer"
+  | (string & {});
 
 export type TraceLinkRelation =
   | "learning_derived_from"
@@ -684,7 +725,8 @@ export type TraceLinkRelation =
   | "notification_for"
   | "retry_of"
   | "replay_of"
-  | "client_reported_for";
+  | "client_reported_for"
+  | "derived_from";
 
 export interface TraceCarrier {
   schemaVersion: 1;

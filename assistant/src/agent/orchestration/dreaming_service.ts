@@ -10,7 +10,9 @@ import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { countIndependentCandidateSupport } from "../cognition/markdown_vault.ts";
 import { redactSecretString } from "../observability/redaction.ts";
+import { getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService, TraceRunRow, TraceSpanRow } from "../observability/trace_queries.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore } from "./acp_capability_store.ts";
 
 export interface DreamGitDiffSummary {
@@ -25,6 +27,7 @@ export interface DreamingServiceDeps {
   feedbackLedger: FeedbackLedger;
   acpCapabilityStore: AcpCapabilityStore;
   traceQueries?: TraceQueryService;
+  traceStore?: TraceStore;
   gateway?: KernelGateway;
   repoRoot?: string;
   now?: () => Date;
@@ -50,6 +53,13 @@ export interface DreamPromotedPreference {
   supportCount: number;
 }
 
+export type DreamPainPointClassification =
+  | "config_or_credential_error"
+  | "expected_human_wait"
+  | "provider_transient_error"
+  | "cache_efficiency_issue"
+  | "runtime_bug";
+
 export interface DreamTracePainPoint {
   key: string;
   traceId: string;
@@ -61,6 +71,8 @@ export interface DreamTracePainPoint {
   count: number;
   avgDurationMs: number | null;
   sampleMessage: string | null;
+  classification?: DreamPainPointClassification;
+  approvalWaitMs?: number | null;
 }
 
 export interface DreamAcpResearchItem {
@@ -148,6 +160,7 @@ export interface DreamReportSummary {
 
 export interface DreamReport {
   runId: string;
+  traceId?: string | null;
   createdAt: string;
   windowHours: number;
   inputFingerprint: string;
@@ -228,6 +241,8 @@ const DEFAULT_WINDOW_HOURS = 24;
 const MAX_WINDOW_HOURS = 168;
 const MAX_GIT_DIFF_BYTES = 6 * 1024;
 const SLOW_TRACE_THRESHOLD_MS = 30_000;
+const ACP_SLOW_ACTIVE_THRESHOLD_MS = 300_000;
+const STUCK_RUNNING_THRESHOLD_MS = 30 * 60_000;
 const MAX_TAIL_NOTICES = 5;
 const MAX_SESSION_CURSORS = 200;
 const MAX_NOTICE_CHARS = 160;
@@ -339,29 +354,140 @@ function extractSpanSampleMessage(span: TraceSpanRow): string | null {
   return null;
 }
 
+function classifyTracePainPoint(input: {
+  errorCode: string;
+  spanKind: string;
+  spanName: string;
+  toolName: string | null;
+  sampleMessage: string | null;
+  httpStatus?: number | null;
+}): DreamPainPointClassification {
+  const code = input.errorCode.toLowerCase();
+  const kind = input.spanKind.toLowerCase();
+  const name = input.spanName.toLowerCase();
+  const msg = (input.sampleMessage ?? "").toLowerCase();
+  const hay = `${code} ${kind} ${name} ${msg}`;
+  const httpStatus = input.httpStatus ?? null;
+
+  if (code === "expected_human_wait") return "expected_human_wait";
+  if (code === "low_prompt_cache_hit_rate" || name.startsWith("prompt_cache.")) {
+    return "cache_efficiency_issue";
+  }
+
+  // Config / credential / device-key / OS-permission errors (NEVER route to agent_code_fix!).
+  const isBarkOrNotification = kind === "notification" || kind === "notification_delivery" || hay.includes("bark");
+  const isConfigHttp = httpStatus === 400 || httpStatus === 401 || httpStatus === 403 || /\bhttp[_\s]?40[013]\b/.test(hay);
+  const hasConfigSignal = /(device[_\s-]?key|device[_\s-]?token|设备密钥|invalid[_\s-]?key|invalid[_\s-]?api[_\s-]?key|authentication_error|unauthorized|missing_secret|forbidden|permission_denied|未授权|暂不可读)/.test(hay);
+  if ((isBarkOrNotification && (isConfigHttp || hasConfigSignal || code.includes("bark_failed"))) || (hasConfigSignal && !hay.includes("tool_policy"))) {
+    if (!(isBarkOrNotification && /\b(50[0234]|network|timeout|econnreset|etimedout)\b/.test(hay))) {
+      return "config_or_credential_error";
+    }
+  }
+  if ((kind === "model" || code.startsWith("gateway.")) && (httpStatus === 401 || httpStatus === 403 || /\bhttp[_\s]?40[13]\b/.test(hay))) {
+    return "config_or_credential_error";
+  }
+
+  // Provider transient / upstream rate-limit / 5xx network errors (not local tool bugs).
+  const isProviderOrNetworkScope = kind === "provider_retry" || kind === "model" || code.startsWith("gateway.") || isBarkOrNotification;
+  if (
+    kind === "provider_retry"
+    || (isProviderOrNetworkScope && (
+      httpStatus === 429 || (httpStatus !== null && httpStatus >= 500 && httpStatus < 600)
+      || /\b(429|500|502|503|504|overloaded|rate_limit|econnreset|etimedout|socket hang up|network_error|temporarily unavailable)\b/.test(hay)
+    ))
+  ) {
+    return "provider_transient_error";
+  }
+
+  return "runtime_bug";
+}
+
 function suggestFilesForPainPoint(painPoint: DreamTracePainPoint): string[] {
   const lowerCode = painPoint.errorCode.toLowerCase();
+  const lowerKind = painPoint.spanKind.toLowerCase();
   const lowerName = painPoint.spanName.toLowerCase();
-  if (painPoint.spanKind === "acp_execute" || lowerCode.includes("acp") || lowerName.includes("acp")) {
+  const lowerTool = (painPoint.toolName ?? "").toLowerCase();
+
+  if (painPoint.classification === "cache_efficiency_issue" || lowerCode === "low_prompt_cache_hit_rate") {
+    return [
+      "assistant/src/agent/core/context_builder.ts",
+      "assistant/src/agent/providers/chat_completions.ts",
+    ];
+  }
+  if (lowerKind === "notification" || lowerKind === "notification_delivery" || lowerCode.includes("bark") || lowerName.includes("notification")) {
+    return ["assistant/src/agent/execution/notifications.ts"];
+  }
+  if (
+    lowerCode === "orphaned_running_trace"
+    || lowerCode === "stuck_running_trace"
+    || lowerCode === "trace_carrier_invalid"
+    || lowerKind === "orphan_reconciled"
+    || lowerKind === "carrier_reconcile"
+  ) {
+    return [
+      "assistant/src/agent/observability/trace_store.ts",
+      "assistant/src/agent/observability/trace_context.ts",
+    ];
+  }
+  if (lowerKind === "acp_execute" || lowerKind === "acp_tool" || lowerKind.startsWith("acp_") || lowerCode.includes("acp") || lowerName.includes("acp")) {
     return [
       "assistant/src/agent/orchestration/executors/acp_executor.ts",
       "assistant/src/agent/orchestration/executors/acp_client.ts",
     ];
   }
-  if (painPoint.spanKind === "tool" || painPoint.toolName) {
+  if (lowerKind === "tool" || lowerTool) {
+    if (lowerTool.startsWith("browser_")) {
+      return ["assistant/src/agent/tools/browser_tools.ts", "assistant/src/agent/core/tool_executor.ts"];
+    }
+    if (lowerTool.startsWith("workspace_")) {
+      return ["assistant/src/agent/tools/workspace.ts"];
+    }
+    if (lowerTool.startsWith("calendar_") || lowerTool.startsWith("reminder_")) {
+      return ["assistant/src/agent/tools/macos_pim.ts"];
+    }
+    if (lowerTool.startsWith("web_")) {
+      return ["assistant/src/agent/tools/web_tools.ts"];
+    }
+    if (lowerTool === "runtime_audit_inspect") {
+      return ["assistant/src/agent/tools/runtime_inspect.ts"];
+    }
     return ["assistant/src/agent/core/tool_executor.ts"];
   }
-  if (painPoint.spanKind === "model" || lowerCode.startsWith("gateway.")) {
+  if (lowerKind === "routine" || lowerKind === "routine_run" || lowerCode.startsWith("routine_")) {
+    return ["assistant/src/agent/execution/routines.ts"];
+  }
+  if (lowerKind === "side_distill") {
+    return ["assistant/src/agent/execution/side_chats.ts"];
+  }
+  if (lowerKind === "card_action" || lowerKind === "card_values") {
+    return ["assistant/src/agent/cards/inline_cards_service.ts"];
+  }
+  if (lowerKind === "work_handoff" || lowerKind === "work_attempt" || lowerCode.startsWith("work_")) {
+    return ["assistant/src/agent/execution/work_sessions.ts"];
+  }
+  if (lowerKind === "learning" || lowerKind === "learning_event" || lowerKind.startsWith("learning_")) {
+    return ["assistant/src/agent/orchestration/learning_worker.ts"];
+  }
+  if (lowerKind === "dreaming" || lowerKind.startsWith("dreaming_")) {
+    return ["assistant/src/agent/orchestration/dreaming_service.ts"];
+  }
+  if (lowerKind === "self_evolution" || lowerKind === "evolution_phase") {
     return [
-      "assistant/src/agent/core/turn_loop.ts",
-      "assistant/src/agent/providers/http_retry.ts",
+      "assistant/src/agent/orchestration/auto_evolution_runner.ts",
+      "assistant/src/agent/orchestration/self_evolution_service.ts",
     ];
   }
-  if (painPoint.spanKind === "context") {
+  if (lowerKind === "client_diagnostic" || lowerCode.startsWith("client.")) {
+    return ["assistant/src/agent/server/routes.ts"];
+  }
+  if (lowerKind === "context" || lowerKind === "context_manifest") {
     return ["assistant/src/agent/core/context_builder.ts"];
   }
-  if (painPoint.spanKind === "learning") {
-    return ["assistant/src/agent/orchestration/learning_worker.ts"];
+  if (lowerKind === "model" || lowerKind === "provider_retry" || lowerCode.startsWith("gateway.")) {
+    return [
+      "assistant/src/agent/providers/http_retry.ts",
+      "assistant/src/agent/core/turn_loop.ts",
+    ];
   }
   return ["assistant/src/agent/core/turn_loop.ts"];
 }
@@ -459,10 +585,12 @@ function renderReportMarkdown(report: DreamReport): string {
     lines.push("- (none)");
   } else {
     for (const tp of report.tracePainPoints) {
+      const clsTag = tp.classification ? ` {${tp.classification}}` : "";
       const toolTag = tp.toolName ? ` tool=\`${tp.toolName}\`` : "";
       const avgTag = tp.avgDurationMs !== null ? ` avg=${tp.avgDurationMs}ms` : "";
+      const waitTag = tp.approvalWaitMs ? ` approvalWait=${tp.approvalWaitMs}ms` : "";
       const sampleTag = tp.sampleMessage ? ` — ${tp.sampleMessage}` : "";
-      lines.push(`- [${tp.errorCode}] (${tp.spanKind}/${tp.spanName}${toolTag}) x${tp.count}${avgTag} | traces: ${tp.traceIds.slice(0, 5).map((id) => `\`${id}\``).join(", ")}${sampleTag}`);
+      lines.push(`- [${tp.errorCode}]${clsTag} (${tp.spanKind}/${tp.spanName}${toolTag}) x${tp.count}${avgTag}${waitTag} | traces: ${tp.traceIds.slice(0, 5).map((id) => `\`${id}\``).join(", ")}${sampleTag}`);
     }
   }
   lines.push("");
@@ -556,6 +684,7 @@ export class DreamingService {
   private readonly feedbackLedger: FeedbackLedger;
   private readonly acpCapabilityStore: AcpCapabilityStore;
   private readonly traceQueries?: TraceQueryService;
+  private readonly traceStore?: TraceStore;
   private readonly gateway?: KernelGateway;
   private readonly repoRoot?: string;
   private readonly nowFn: () => Date;
@@ -572,6 +701,7 @@ export class DreamingService {
     this.feedbackLedger = deps.feedbackLedger;
     this.acpCapabilityStore = deps.acpCapabilityStore;
     this.traceQueries = deps.traceQueries;
+    this.traceStore = deps.traceStore ?? deps.traceQueries?.getStore();
     this.gateway = deps.gateway;
     this.repoRoot = deps.repoRoot ? path.resolve(deps.repoRoot) : undefined;
     this.nowFn = deps.now ?? (() => new Date());
@@ -580,6 +710,10 @@ export class DreamingService {
       ? deps.cooldownHours
       : DEFAULT_COOLDOWN_HOURS;
     this.enabled = deps.enabled !== false;
+  }
+
+  public getTraceStore(): TraceStore | undefined {
+    return this.traceStore;
   }
 
   private loadState(): PersistedDreamingState {
@@ -930,6 +1064,8 @@ export class DreamingService {
   private collectTracePainPoints(
     windowStartIso: string,
     excludedCache: Map<string, boolean>,
+    nowMs = Date.now(),
+    windowHours = DEFAULT_WINDOW_HOURS,
   ): {
     painPoints: DreamTracePainPoint[];
     slowOrFailedTraceCount: number;
@@ -950,7 +1086,10 @@ export class DreamingService {
       count: number;
       durationSum: number;
       durationCount: number;
+      approvalWaitSum: number;
+      approvalWaitCount: number;
       sampleMessage: string | null;
+      classification: DreamPainPointClassification;
     };
 
     const clusters = new Map<string, Cluster>();
@@ -965,9 +1104,20 @@ export class DreamingService {
       spanKind: string;
       spanName: string;
       durationMs: number | null;
+      approvalWaitMs?: number | null;
       sampleMessage: string | null;
+      httpStatus?: number | null;
+      classification?: DreamPainPointClassification;
     }) => {
-      const key = `${input.errorCode}|${input.toolName ?? input.spanName}|${input.spanKind}`;
+      const classification = input.classification ?? classifyTracePainPoint({
+        errorCode: input.errorCode,
+        spanKind: input.spanKind,
+        spanName: input.spanName,
+        toolName: input.toolName,
+        sampleMessage: input.sampleMessage,
+        httpStatus: input.httpStatus,
+      });
+      const key = `${classification}|${input.errorCode}|${input.toolName ?? input.spanName}|${input.spanKind}`;
       let c = clusters.get(key);
       if (!c) {
         c = {
@@ -981,7 +1131,10 @@ export class DreamingService {
           count: 0,
           durationSum: 0,
           durationCount: 0,
+          approvalWaitSum: 0,
+          approvalWaitCount: 0,
           sampleMessage: input.sampleMessage,
+          classification,
         };
         clusters.set(key, c);
       }
@@ -991,6 +1144,10 @@ export class DreamingService {
         c.durationSum += input.durationMs;
         c.durationCount += 1;
       }
+      if (input.approvalWaitMs != null && Number.isFinite(input.approvalWaitMs) && input.approvalWaitMs > 0) {
+        c.approvalWaitSum += input.approvalWaitMs;
+        c.approvalWaitCount += 1;
+      }
       if (!c.sampleMessage && input.sampleMessage) {
         c.sampleMessage = input.sampleMessage;
       }
@@ -999,8 +1156,8 @@ export class DreamingService {
     let recentTraces: Array<TraceRunRow & { spanCount: number; errorCount: number; lastErrorCode: string | null }> = [];
     try {
       recentTraces = this.traceQueries.findTraces({ since: windowStartIso, limit: 100 });
-    } catch {
-      // Fail-open if trace sidecar is temporarily unavailable.
+    } catch (err) {
+      void err;
       recentTraces = [];
     }
 
@@ -1028,8 +1185,8 @@ export class DreamingService {
             isRunExcluded(tl.run)
             || tl.blobs.some((b) => b.dataClass === "restricted");
         }
-      } catch {
-        // Fail-open if single-trace lookup fails.
+      } catch (err) {
+        void err;
       }
       traceExcludedCache.set(traceId, excluded);
       return excluded;
@@ -1038,8 +1195,8 @@ export class DreamingService {
     let recentErrors: Array<TraceSpanRow & { rootKind: string; fingerprintId: string | null }> = [];
     try {
       recentErrors = this.traceQueries.listRecentErrors({ since: windowStartIso, limit: 100 });
-    } catch {
-      // Fail-open if trace sidecar is temporarily unavailable.
+    } catch (err) {
+      void err;
       recentErrors = [];
     }
 
@@ -1055,6 +1212,9 @@ export class DreamingService {
       errorCoveredTraceIds.add(span.traceId);
       slowOrFailedTraceIds.add(span.traceId);
       if (span.taskId) observedTaskIds.add(span.taskId);
+      const httpStatus = typeof span.summary.httpStatus === "number"
+        ? span.summary.httpStatus
+        : (typeof span.summary.statusCode === "number" ? span.summary.statusCode : null);
       upsertCluster({
         traceId: span.traceId,
         errorCode: sanitizeSingleLine(span.errorCode || span.errorClass || "span_error", 80) || "span_error",
@@ -1063,9 +1223,40 @@ export class DreamingService {
         spanName: sanitizeSingleLine(span.name, 80) || span.kind,
         durationMs: span.durationMs,
         sampleMessage: extractSpanSampleMessage(span),
+        httpStatus,
       });
     }
 
+    // Detect stuck/orphaned running traces (missed by error-only queries).
+    try {
+      const stuckRuns = this.traceQueries.listStuckRunningTraces({ olderThanMs: STUCK_RUNNING_THRESHOLD_MS, limit: 20, nowMs });
+      for (const st of stuckRuns) {
+        if (
+          this.isSessionExcludedFromGlobalDreaming(st.sessionId, excludedCache)
+          || this.isSessionExcludedFromGlobalDreaming(st.taskId, excludedCache)
+          || this.isMessageExcludedFromGlobalDreaming(st.messageId, excludedCache)
+          || isTraceExcluded(st.traceId)
+        ) {
+          continue;
+        }
+        errorCoveredTraceIds.add(st.traceId);
+        slowOrFailedTraceIds.add(st.traceId);
+        upsertCluster({
+          traceId: st.traceId,
+          errorCode: "stuck_running_trace",
+          toolName: null,
+          spanKind: st.openSpanKind ?? st.rootKind,
+          spanName: st.openSpanName ?? "trace.stuck_running",
+          durationMs: st.ageMs,
+          sampleMessage: `Stuck running trace (${st.rootKind}) open for ${Math.round(st.ageMs / 60_000)}m without finish`,
+          classification: "runtime_bug",
+        });
+      }
+    } catch (err) {
+      void err;
+    }
+
+    // Inspect recent traces for failures & approval-adjusted slowness.
     for (const run of recentTraces) {
       if (traceExcludedCache.get(run.traceId) === true) continue;
       if (run.taskId) observedTaskIds.add(run.taskId);
@@ -1075,7 +1266,7 @@ export class DreamingService {
         ? endMs - startMs
         : null;
       const isFailed = run.status === "error" || run.errorCount > 0;
-      const isSlow = runDurationMs !== null && runDurationMs >= SLOW_TRACE_THRESHOLD_MS;
+      const isPotentiallySlow = run.rootKind !== "dreaming" && runDurationMs !== null && runDurationMs >= SLOW_TRACE_THRESHOLD_MS;
 
       if (isFailed) {
         slowOrFailedTraceIds.add(run.traceId);
@@ -1091,18 +1282,122 @@ export class DreamingService {
           });
         }
       }
-      if (isSlow && !isFailed) {
-        slowOrFailedTraceIds.add(run.traceId);
-        upsertCluster({
-          traceId: run.traceId,
-          errorCode: "slow_trace",
-          toolName: null,
-          spanKind: run.rootKind,
-          spanName: run.rootKind,
-          durationMs: runDurationMs,
-          sampleMessage: `Slow trace duration=${runDurationMs}ms (>= ${SLOW_TRACE_THRESHOLD_MS}ms)`,
-        });
+      if (isPotentiallySlow && !isFailed) {
+        let approvalWaitMs = 0;
+        let hasAcpSpan = false;
+        let hasApprovalActivity = false;
+        try {
+          const tl = this.traceQueries.getTimeline(run.traceId, { depth: 1, maxSpans: 60, includePayloads: false });
+          if (tl) {
+            let earliestApprovalCreatedMs: number | null = null;
+            let latestApprovalResolvedMs: number | null = null;
+            for (const sp of tl.spans) {
+              if (sp.kind === "acp_execute" || sp.kind === "acp_tool") {
+                hasAcpSpan = true;
+                if (typeof sp.summary.approvalWaitMs === "number" && sp.summary.approvalWaitMs > 0) {
+                  approvalWaitMs += sp.summary.approvalWaitMs;
+                  hasApprovalActivity = true;
+                }
+                if (typeof sp.summary.permissionRequestCount === "number" && sp.summary.permissionRequestCount > 0) {
+                  hasApprovalActivity = true;
+                }
+              }
+              if (sp.kind === "approval_created") {
+                hasApprovalActivity = true;
+                const ms = Date.parse(sp.startedAt);
+                if (Number.isFinite(ms)) earliestApprovalCreatedMs = earliestApprovalCreatedMs === null ? ms : Math.min(earliestApprovalCreatedMs, ms);
+              }
+              if (sp.kind === "approval_resolved" || sp.kind === "approval") {
+                hasApprovalActivity = true;
+                const w = Number(sp.summary.approvalWaitMs ?? sp.summary.waitMs ?? 0);
+                if (Number.isFinite(w) && w > 0) approvalWaitMs += w;
+                const ms = Date.parse(sp.startedAt);
+                if (Number.isFinite(ms)) latestApprovalResolvedMs = latestApprovalResolvedMs === null ? ms : Math.max(latestApprovalResolvedMs, ms);
+              }
+            }
+            // Check outgoing approval_resolution links for human wait durations.
+            for (const lt of tl.linkedTraces) {
+              if (lt.relation === "approval_resolution") {
+                hasApprovalActivity = true;
+                const resTl = this.traceQueries.getTimeline(lt.run.traceId, { depth: 0, maxSpans: 10, includePayloads: false });
+                if (resTl) {
+                  for (const rsp of resTl.spans) {
+                    const w = Number(rsp.summary.approvalWaitMs ?? rsp.summary.waitMs ?? 0);
+                    if (Number.isFinite(w) && w > 0) approvalWaitMs += w;
+                  }
+                }
+                const ms = Date.parse(lt.run.rootAt);
+                if (Number.isFinite(ms)) latestApprovalResolvedMs = latestApprovalResolvedMs === null ? ms : Math.max(latestApprovalResolvedMs, ms);
+              }
+            }
+            if (approvalWaitMs === 0 && earliestApprovalCreatedMs !== null && latestApprovalResolvedMs !== null && latestApprovalResolvedMs > earliestApprovalCreatedMs) {
+              approvalWaitMs = latestApprovalResolvedMs - earliestApprovalCreatedMs;
+            }
+            if (approvalWaitMs === 0 && hasApprovalActivity && earliestApprovalCreatedMs !== null && Number.isFinite(endMs) && endMs > earliestApprovalCreatedMs) {
+              approvalWaitMs = endMs - earliestApprovalCreatedMs;
+            }
+          }
+        } catch (err) {
+          void err;
+        }
+
+        const activeDurationMs = Math.max(0, runDurationMs - approvalWaitMs);
+        const slowThreshold = hasAcpSpan ? ACP_SLOW_ACTIVE_THRESHOLD_MS : SLOW_TRACE_THRESHOLD_MS;
+
+        if (hasApprovalActivity && activeDurationMs < slowThreshold) {
+          upsertCluster({
+            traceId: run.traceId,
+            errorCode: "expected_human_wait",
+            toolName: null,
+            spanKind: hasAcpSpan ? "acp_execute" : run.rootKind,
+            spanName: hasAcpSpan ? "acp.human_approval_wait" : run.rootKind,
+            durationMs: activeDurationMs,
+            approvalWaitMs,
+            sampleMessage: `包含人工审批等待 ${approvalWaitMs}ms（活跃执行 ${activeDurationMs}ms），属正常等待而非性能缺陷`,
+            classification: "expected_human_wait",
+          });
+        } else if (activeDurationMs >= slowThreshold) {
+          slowOrFailedTraceIds.add(run.traceId);
+          upsertCluster({
+            traceId: run.traceId,
+            errorCode: "slow_trace",
+            toolName: null,
+            spanKind: hasAcpSpan ? "acp_execute" : run.rootKind,
+            spanName: hasAcpSpan ? "acp_execute" : run.rootKind,
+            durationMs: activeDurationMs,
+            approvalWaitMs: approvalWaitMs > 0 ? approvalWaitMs : null,
+            sampleMessage: `Slow trace active duration=${activeDurationMs}ms (>= ${slowThreshold}ms${approvalWaitMs > 0 ? `, excluded approvalWait=${approvalWaitMs}ms` : ""})`,
+            classification: "runtime_bug",
+          });
+        }
       }
+    }
+
+    // Detect sustained prompt cache inefficiency across non-mock model calls.
+    try {
+      const cacheSummary = this.traceQueries.computeCacheSummary({ windowHours, since: windowStartIso });
+      if (
+        cacheSummary.totalCalls >= 4
+        && cacheSummary.totalInputTokens >= 4000
+        && cacheSummary.overallHitPct < 35
+        && cacheSummary.recentZeroCacheTraceIds.length > 0
+      ) {
+        for (const tid of cacheSummary.recentZeroCacheTraceIds) {
+          if (isTraceExcluded(tid)) continue;
+          upsertCluster({
+            traceId: tid,
+            errorCode: "low_prompt_cache_hit_rate",
+            toolName: null,
+            spanKind: "model",
+            spanName: "prompt_cache.window",
+            durationMs: null,
+            sampleMessage: `窗口期内 Prompt Cache 命中率仅 ${cacheSummary.overallHitPct}%（${cacheSummary.totalCachedTokens}/${cacheSummary.totalInputTokens} tokens，0% 命中 ${cacheSummary.zeroCacheCalls} 次）`,
+            classification: "cache_efficiency_issue",
+          });
+        }
+      }
+    } catch (err) {
+      void err;
     }
 
     const painPoints: DreamTracePainPoint[] = Array.from(clusters.values())
@@ -1119,6 +1414,8 @@ export class DreamingService {
           count: c.count,
           avgDurationMs: c.durationCount > 0 ? Math.round(c.durationSum / c.durationCount) : null,
           sampleMessage: c.sampleMessage,
+          classification: c.classification,
+          ...(c.approvalWaitCount > 0 ? { approvalWaitMs: Math.round(c.approvalWaitSum / c.approvalWaitCount) } : {}),
         };
       })
       .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
@@ -1383,9 +1680,36 @@ export class DreamingService {
   private buildDeterministicProposals(snapshot: DreamFrozenSnapshot): DreamEvolutionProposalDraft[] {
     const proposals: DreamEvolutionProposalDraft[] = [];
 
-    for (const tp of snapshot.tracePainPoints.slice(0, 5)) {
+    let emittedTraceProposals = 0;
+    for (const tp of snapshot.tracePainPoints) {
+      if (emittedTraceProposals >= 5) break;
+      const cls = tp.classification ?? "runtime_bug";
+      // NEVER route user config/credential errors, normal approval waits, or transient provider flakes to `agent_code_fix`!
+      if (cls === "config_or_credential_error" || cls === "expected_human_wait" || cls === "provider_transient_error") {
+        continue;
+      }
       const evidenceRefs = tp.traceIds.slice(0, 5).map((id) => `trace:${id}`);
       if (evidenceRefs.length === 0) continue;
+
+      if (cls === "cache_efficiency_issue") {
+        proposals.push({
+          title: sanitizeSingleLine(`优化 Prompt Cache 前缀稳定性（${tp.spanName}）`, 120),
+          category: "memory_or_prompt",
+          summary: sanitizeText(
+            tp.sampleMessage ?? `过去 ${snapshot.windowHours} 小时 Prompt Cache 命中率偏低（关联 ${tp.traceIds.length} 条 trace）。`,
+            280,
+          ),
+          rationale: sanitizeText(
+            "排查动态上下文块、prompt_cache_key 透传或跨回合前缀漂移，提升缓存命中率并降低 token 成本。",
+            360,
+          ),
+          evidenceRefs,
+          suggestedFiles: suggestFilesForPainPoint(tp),
+        });
+        emittedTraceProposals += 1;
+        continue;
+      }
+
       const targetLabel = tp.toolName ? `工具 ${tp.toolName}` : `${tp.spanKind}/${tp.spanName}`;
       proposals.push({
         title: sanitizeSingleLine(`修复高频运行痛点：${tp.errorCode}（${targetLabel}）`, 120),
@@ -1403,6 +1727,7 @@ export class DreamingService {
         evidenceRefs,
         suggestedFiles: suggestFilesForPainPoint(tp),
       });
+      emittedTraceProposals += 1;
     }
 
     for (const acp of snapshot.acpResearchNeeded) {
@@ -1538,8 +1863,15 @@ export class DreamingService {
     } else if (params.mergedCandidateGroups > 0) {
       parts.push(`合并 ${params.mergedCandidateGroups} 组重复候选记忆`);
     }
-    if (params.tracePainPoints.length > 0) {
-      parts.push(`发现 ${params.tracePainPoints.length} 类运行痛点`);
+    const configIssues = params.tracePainPoints.filter((tp) => tp.classification === "config_or_credential_error");
+    const actionableRuntimePains = params.tracePainPoints.filter(
+      (tp) => tp.classification !== "config_or_credential_error" && tp.classification !== "expected_human_wait",
+    );
+    if (configIssues.length > 0) {
+      parts.push(`检测到 ${configIssues.length} 项配置/凭证异常待检查`);
+    }
+    if (actionableRuntimePains.length > 0) {
+      parts.push(`发现 ${actionableRuntimePains.length} 类运行痛点`);
     }
     if (params.acpResearchNeeded.length > 0) {
       const ids = params.acpResearchNeeded.slice(0, 2).map((a) => a.agentId).join("/");
@@ -1570,11 +1902,14 @@ export class DreamingService {
       );
       if (!prompt || detectInlineSecretPattern([prompt])) return null;
       let text = "";
+      const activeTrace = getCurrentTraceContext();
       for await (const chunk of this.gateway.streamModel({
         sessionId: primary.id,
         roleSlot: "companion",
         taskKind: "other",
         pool: "background_research",
+        traceId: activeTrace?.traceId,
+        spanId: activeTrace?.spanId,
         instructions: "你是谨慎的系统运维诊断助手，只输出一句简洁中文总结。",
         messages: [{ role: "user", content: prompt, dataClass: "personal" }],
         maxOutputTokens: 120,
@@ -1632,7 +1967,7 @@ export class DreamingService {
 
     const excludedCache = new Map<string, boolean>();
     const windowStartIso = new Date(nowMs - windowHours * 3_600_000).toISOString();
-    const { painPoints, slowOrFailedTraceCount, observedTaskIds } = this.collectTracePainPoints(windowStartIso, excludedCache);
+    const { painPoints, slowOrFailedTraceCount, observedTaskIds } = this.collectTracePainPoints(windowStartIso, excludedCache, nowMs, windowHours);
     const recentFeedback = this.collectRecentFeedback(windowStartIso, observedTaskIds, excludedCache);
     const activeCandidates = this.readActiveCandidateSnapshot();
     const { acpResearchNeeded, acpLowPassAgents } = this.collectAcpSignals();
@@ -1657,163 +1992,308 @@ export class DreamingService {
       return { ran: false, skippedReason: "unchanged_fingerprint", inputFingerprint };
     }
 
-    // Passed all no-op gates — now perform candidate consolidation & promotion.
-    const consolidation = this.cognitiveIndex.consolidateCandidatesAndPromote({ minSupport: 2 });
-    const promotedPreferences: DreamPromotedPreference[] = consolidation.promoted
-      .filter((p) => {
-        const doc = this.cognitiveIndex.vault.readDocumentById(p.wikiId);
-        return !doc || (doc.classification !== "restricted" && doc.visibility.kind !== "side_chat");
-      })
-      .map((p) => ({
-        candidateId: p.candidateId,
-        wikiId: p.wikiId,
-        title: sanitizeSingleLine(p.title, 120),
-        supportCount: p.supportCount,
-      }));
+    // Passed all no-op gates — start a first-class `rootKind: "dreaming"` trace!
+    const dreamTraceId = this.traceStore ? newTraceId() : null;
+    const dreamRootSpanId = this.traceStore ? newSpanId() : null;
+    if (this.traceStore && dreamTraceId && dreamRootSpanId) {
+      this.traceStore.startRun({ traceId: dreamTraceId, rootKind: "dreaming", startedAt: nowIso });
+      this.traceStore.startSpan({
+        spanId: dreamRootSpanId,
+        traceId: dreamTraceId,
+        kind: "dreaming",
+        name: "dreaming.run",
+        status: "running",
+        startedAt: nowIso,
+        summary: { windowHours, force, inputFingerprint },
+      });
+      this.traceStore.startSpan({
+        traceId: dreamTraceId,
+        parentSpanId: dreamRootSpanId,
+        kind: "dreaming_collect",
+        name: "dreaming.collect_signals",
+        status: "ok",
+        startedAt: nowIso,
+        endedAt: nowIso,
+        summary: {
+          painPointCount: painPoints.length,
+          configErrorCount: painPoints.filter((p) => p.classification === "config_or_credential_error").length,
+          expectedHumanWaitCount: painPoints.filter((p) => p.classification === "expected_human_wait").length,
+          runtimeBugCount: painPoints.filter((p) => (p.classification ?? "runtime_bug") === "runtime_bug").length,
+          feedbackCount: recentFeedback.length,
+          candidateCount: activeCandidates.length,
+          acpResearchCount: acpResearchNeeded.length,
+        },
+      });
+    }
 
-    let evolutionProposals = this.buildDeterministicProposals(snapshot);
-    let customNotice: string | null | undefined;
-    const notes: string[] = [];
+    const executeBody = async (): Promise<DreamRunResult> => {
+      // Perform candidate consolidation & promotion.
+      const consolidation = this.cognitiveIndex.consolidateCandidatesAndPromote({ minSupport: 2 });
+      const promotedPreferences: DreamPromotedPreference[] = consolidation.promoted
+        .filter((p) => {
+          const doc = this.cognitiveIndex.vault.readDocumentById(p.wikiId);
+          return !doc || (doc.classification !== "restricted" && doc.visibility.kind !== "side_chat");
+        })
+        .map((p) => ({
+          candidateId: p.candidateId,
+          wikiId: p.wikiId,
+          title: sanitizeSingleLine(p.title, 120),
+          supportCount: p.supportCount,
+        }));
 
-    if (options.synthesizer) {
-      try {
-        const synth = await options.synthesizer(snapshot);
-        if (synth) {
-          if (Array.isArray(synth.evolutionProposals)) {
-            const extra = this.sanitizeProposalDrafts(synth.evolutionProposals);
-            const seenTitles = new Set(evolutionProposals.map((p) => p.title));
-            for (const p of extra) {
-              if (!seenTitles.has(p.title)) {
-                seenTitles.add(p.title);
-                evolutionProposals.push(p);
-              }
-            }
-          }
-          if (synth.oneLineNotice !== undefined) {
-            customNotice = synth.oneLineNotice === null
-              ? null
-              : (sanitizeSingleLine(synth.oneLineNotice, MAX_NOTICE_CHARS) || null);
-          }
-          if (Array.isArray(synth.notes)) {
-            for (const n of synth.notes) {
-              const cleaned = sanitizeSingleLine(typeof n === "string" ? n : "", 240);
-              if (cleaned) notes.push(cleaned);
-            }
-          }
-        }
-      } catch (err) {
-        notes.push(`Synthesizer hook failed open: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), 160)}`);
+      let evolutionProposals = this.buildDeterministicProposals(snapshot);
+      let customNotice: string | null | undefined;
+      const notes: string[] = [];
+
+      for (const cfg of painPoints.filter((p) => p.classification === "config_or_credential_error")) {
+        notes.push(
+          sanitizeSingleLine(
+            `配置/凭证异常（非代码缺陷，不生成代码修复提案）：[${cfg.errorCode}] x${cfg.count}${cfg.sampleMessage ? ` — ${cfg.sampleMessage}` : ""}`,
+            240,
+          ),
+        );
       }
-    } else if (
-      painPoints.length > 0
-      || acpResearchNeeded.length > 0
-      || promotedPreferences.length > 0
-    ) {
-      const gatewayNote = await this.runOptionalGatewayNote(snapshot);
-      if (gatewayNote) notes.push(gatewayNote);
-    }
 
-    evolutionProposals = this.sanitizeProposalDrafts(evolutionProposals);
-    const defaultNotice = this.buildOneLineNotice({
-      promotedPreferences,
-      mergedCandidateGroups: consolidation.mergedGroups,
-      tracePainPoints: painPoints,
-      acpResearchNeeded,
-      acpLowPassAgents,
-      evolutionProposals,
-    });
-    const oneLineNotice = customNotice !== undefined ? customNotice : defaultNotice;
-
-    const compactStamp = nowIso.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-    const runId = `dream_${compactStamp}_${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`;
-    const reportJsonPath = path.join(this.reportsDir, `${runId}.json`);
-    const reportMarkdownPath = path.join(this.reportsDir, `${runId}.md`);
-
-    const report: DreamReport = {
-      runId,
-      createdAt: nowIso,
-      windowHours,
-      inputFingerprint,
-      headSha: gitSummary.headSha,
-      gitDiffStat: gitSummary.diffStat,
-      promotedPreferences,
-      mergedCandidateGroups: consolidation.mergedGroups,
-      supersededCandidateIds: consolidation.supersededIds,
-      tracePainPoints: painPoints,
-      feedbackSignals: recentFeedback,
-      acpResearchNeeded,
-      acpLowPassAgents,
-      evolutionProposals,
-      oneLineNotice,
-      notes,
-      reportJsonPath,
-      reportMarkdownPath,
-    };
-
-    atomicWriteText(reportJsonPath, JSON.stringify(report, null, 2));
-    atomicWriteText(reportMarkdownPath, renderReportMarkdown(report));
-
-    // Recompute post-run steady-state fingerprint so a follow-up run after cooldown with
-    // zero new activity cleanly skips with `unchanged_fingerprint` even if candidates were promoted.
-    const postRunCandidates = promotedPreferences.length > 0 || consolidation.mergedGroups > 0
-      ? this.readActiveCandidateSnapshot()
-      : activeCandidates;
-    const postRunFingerprint = postRunCandidates === activeCandidates
-      ? inputFingerprint
-      : this.computeSnapshotFingerprint({ ...snapshot, activeCandidates: postRunCandidates });
-
-    // Reload latest persisted state AFTER async synthesis/gateway awaits so concurrent
-    // enqueueTailNotice / consumePendingTailNotices mutations are never overwritten.
-    const latestState = this.loadState();
-    latestState.lastRunAt = nowIso;
-    latestState.lastFingerprint = inputFingerprint;
-    latestState.lastPostRunFingerprint = postRunFingerprint;
-    latestState.lastReportId = runId;
-    if (gitSummary.headSha) {
-      latestState.lastHeadSha = gitSummary.headSha;
-    }
-
-    if (oneLineNotice) {
-      const dupNotice = latestState.tailNotices.some((n) => n.source === "dreaming" && n.text === oneLineNotice);
-      if (!dupNotice) {
-        const seq = latestState.nextNoticeSeq;
-        latestState.nextNoticeSeq = seq + 1;
-        latestState.tailNotices.push({
-          id: `dream_${runId}`,
-          seq,
-          source: "dreaming",
-          text: oneLineNotice,
-          visibility: "primary_bot",
-          createdAt: nowIso,
+      const synthSpanId = this.traceStore && dreamTraceId ? newSpanId() : null;
+      const clockStamp = () => (options.now ? nowIso : new Date().toISOString());
+      if (this.traceStore && dreamTraceId && synthSpanId) {
+        this.traceStore.startSpan({
+          spanId: synthSpanId,
+          traceId: dreamTraceId,
+          parentSpanId: dreamRootSpanId,
+          kind: "dreaming_synthesis",
+          name: "dreaming.synthesis",
+          status: "running",
+          startedAt: clockStamp(),
+          summary: { hasCustomSynthesizer: Boolean(options.synthesizer), promotedCount: promotedPreferences.length },
         });
       }
-    }
 
-    this.saveState(latestState, nowIso);
+      const runSynthesis = async () => {
+        if (options.synthesizer) {
+          try {
+            const synth = await options.synthesizer(snapshot);
+            if (synth) {
+              if (Array.isArray(synth.evolutionProposals)) {
+                const extra = this.sanitizeProposalDrafts(synth.evolutionProposals);
+                const seenTitles = new Set(evolutionProposals.map((p) => p.title));
+                for (const p of extra) {
+                  if (!seenTitles.has(p.title)) {
+                    seenTitles.add(p.title);
+                    evolutionProposals.push(p);
+                  }
+                }
+              }
+              if (synth.oneLineNotice !== undefined) {
+                customNotice = synth.oneLineNotice === null
+                  ? null
+                  : (sanitizeSingleLine(synth.oneLineNotice, MAX_NOTICE_CHARS) || null);
+              }
+              if (Array.isArray(synth.notes)) {
+                for (const n of synth.notes) {
+                  const cleaned = sanitizeSingleLine(typeof n === "string" ? n : "", 240);
+                  if (cleaned) notes.push(cleaned);
+                }
+              }
+            }
+          } catch (err) {
+            notes.push(`Synthesizer hook failed open: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), 160)}`);
+          }
+        } else if (
+          painPoints.length > 0
+          || acpResearchNeeded.length > 0
+          || promotedPreferences.length > 0
+        ) {
+          const gatewayNote = await this.runOptionalGatewayNote(snapshot);
+          if (gatewayNote) notes.push(gatewayNote);
+        }
+      };
 
-    this.db.appendAuditEvent({
-      eventType: "dreaming.completed",
-      actor: "system",
-      dataClass: "public",
-      payload: {
+      try {
+        if (dreamTraceId && synthSpanId) {
+          await runWithTraceContext({ traceId: dreamTraceId, spanId: synthSpanId, rootKind: "dreaming" }, runSynthesis);
+        } else {
+          await runSynthesis();
+        }
+        if (this.traceStore && dreamTraceId && synthSpanId) {
+          this.traceStore.finishSpan({ spanId: synthSpanId, traceId: dreamTraceId, status: "ok", endedAt: clockStamp(), summaryPatch: { noteCount: notes.length } });
+        }
+      } catch (synthErr) {
+        if (this.traceStore && dreamTraceId && synthSpanId) {
+          this.traceStore.finishSpan({
+            spanId: synthSpanId,
+            traceId: dreamTraceId,
+            status: "error",
+            endedAt: clockStamp(),
+            errorCode: "dreaming_synthesis_error",
+            errorClass: synthErr instanceof Error ? synthErr.name : "Error",
+          });
+        }
+        throw synthErr;
+      }
+
+      evolutionProposals = this.sanitizeProposalDrafts(evolutionProposals);
+      const defaultNotice = this.buildOneLineNotice({
+        promotedPreferences,
+        mergedCandidateGroups: consolidation.mergedGroups,
+        tracePainPoints: painPoints,
+        acpResearchNeeded,
+        acpLowPassAgents,
+        evolutionProposals,
+      });
+      const oneLineNotice = customNotice !== undefined ? customNotice : defaultNotice;
+
+      const compactStamp = nowIso.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+      const runId = `dream_${compactStamp}_${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`;
+      const reportJsonPath = path.join(this.reportsDir, `${runId}.json`);
+      const reportMarkdownPath = path.join(this.reportsDir, `${runId}.md`);
+
+      const report: DreamReport = {
         runId,
+        ...(dreamTraceId ? { traceId: dreamTraceId } : {}),
+        createdAt: nowIso,
         windowHours,
         inputFingerprint,
         headSha: gitSummary.headSha,
-        promotedCount: promotedPreferences.length,
+        gitDiffStat: gitSummary.diffStat,
+        promotedPreferences,
         mergedCandidateGroups: consolidation.mergedGroups,
-        painPointCount: painPoints.length,
-        acpResearchCount: acpResearchNeeded.length,
-        acpLowPassCount: acpLowPassAgents.length,
-        proposalCount: evolutionProposals.length,
-        hasNotice: Boolean(oneLineNotice),
-      },
-    });
+        supersededCandidateIds: consolidation.supersededIds,
+        tracePainPoints: painPoints,
+        feedbackSignals: recentFeedback,
+        acpResearchNeeded,
+        acpLowPassAgents,
+        evolutionProposals,
+        oneLineNotice,
+        notes,
+        reportJsonPath,
+        reportMarkdownPath,
+      };
 
-    return {
-      ran: true,
-      report,
-      inputFingerprint,
+      atomicWriteText(reportJsonPath, JSON.stringify(report, null, 2));
+      atomicWriteText(reportMarkdownPath, renderReportMarkdown(report));
+
+      if (this.traceStore && dreamTraceId) {
+        const emitAt = clockStamp();
+        this.traceStore.startSpan({
+          traceId: dreamTraceId,
+          parentSpanId: dreamRootSpanId,
+          kind: "dreaming_proposals",
+          name: "dreaming.emit_proposals",
+          status: "ok",
+          startedAt: emitAt,
+          endedAt: emitAt,
+          summary: {
+            runId,
+            proposalCount: evolutionProposals.length,
+            categories: evolutionProposals.map((p) => p.category),
+            promotedCount: promotedPreferences.length,
+          },
+        });
+      }
+
+      // Recompute post-run steady-state fingerprint so a follow-up run after cooldown with
+      // zero new activity cleanly skips with `unchanged_fingerprint` even if candidates were promoted.
+      const postRunCandidates = promotedPreferences.length > 0 || consolidation.mergedGroups > 0
+        ? this.readActiveCandidateSnapshot()
+        : activeCandidates;
+      const postRunFingerprint = postRunCandidates === activeCandidates
+        ? inputFingerprint
+        : this.computeSnapshotFingerprint({ ...snapshot, activeCandidates: postRunCandidates });
+
+      // Reload latest persisted state AFTER async synthesis/gateway awaits so concurrent
+      // enqueueTailNotice / consumePendingTailNotices mutations are never overwritten.
+      const latestState = this.loadState();
+      latestState.lastRunAt = nowIso;
+      latestState.lastFingerprint = inputFingerprint;
+      latestState.lastPostRunFingerprint = postRunFingerprint;
+      latestState.lastReportId = runId;
+      if (gitSummary.headSha) {
+        latestState.lastHeadSha = gitSummary.headSha;
+      }
+
+      if (oneLineNotice) {
+        const dupNotice = latestState.tailNotices.some((n) => n.source === "dreaming" && n.text === oneLineNotice);
+        if (!dupNotice) {
+          const seq = latestState.nextNoticeSeq;
+          latestState.nextNoticeSeq = seq + 1;
+          latestState.tailNotices.push({
+            id: `dream_${runId}`,
+            seq,
+            source: "dreaming",
+            text: oneLineNotice,
+            visibility: "primary_bot",
+            createdAt: nowIso,
+          });
+        }
+      }
+
+      this.saveState(latestState, nowIso);
+
+      this.db.appendAuditEvent({
+        eventType: "dreaming.completed",
+        actor: "system",
+        dataClass: "public",
+        traceId: dreamTraceId,
+        spanId: dreamRootSpanId,
+        payload: {
+          runId,
+          windowHours,
+          inputFingerprint,
+          headSha: gitSummary.headSha,
+          promotedCount: promotedPreferences.length,
+          mergedCandidateGroups: consolidation.mergedGroups,
+          painPointCount: painPoints.length,
+          acpResearchCount: acpResearchNeeded.length,
+          acpLowPassCount: acpLowPassAgents.length,
+          proposalCount: evolutionProposals.length,
+          hasNotice: Boolean(oneLineNotice),
+        },
+      });
+
+      return {
+        ran: true,
+        report,
+        inputFingerprint,
+      };
     };
+
+    try {
+      const result = dreamTraceId && dreamRootSpanId
+        ? await runWithTraceContext({ traceId: dreamTraceId, spanId: dreamRootSpanId, rootKind: "dreaming" }, executeBody)
+        : await executeBody();
+      if (this.traceStore && dreamTraceId && dreamRootSpanId) {
+        const endStamp = options.now ? nowIso : new Date().toISOString();
+        this.traceStore.finishSpan({
+          spanId: dreamRootSpanId,
+          traceId: dreamTraceId,
+          status: "ok",
+          endedAt: endStamp,
+          summaryPatch: {
+            runId: result.report?.runId ?? null,
+            proposalCount: result.report?.evolutionProposals.length ?? 0,
+            painPointCount: painPoints.length,
+          },
+        });
+        this.traceStore.finishRun(dreamTraceId, "ok", endStamp);
+      }
+      return result;
+    } catch (err) {
+      if (this.traceStore && dreamTraceId && dreamRootSpanId) {
+        const endStamp = options.now ? nowIso : new Date().toISOString();
+        const msg = err instanceof Error ? err.message : String(err);
+        this.traceStore.finishSpan({
+          spanId: dreamRootSpanId,
+          traceId: dreamTraceId,
+          status: "error",
+          endedAt: endStamp,
+          errorCode: "dreaming_failed",
+          errorClass: err instanceof Error ? err.name : "Error",
+          summaryPatch: { error: sanitizeSingleLine(msg, 240) },
+        });
+        this.traceStore.finishRun(dreamTraceId, "error", endStamp);
+      }
+      throw err;
+    }
   }
 }

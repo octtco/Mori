@@ -2,30 +2,46 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { TraceCarrier, TraceLinkRelation, TraceRootKind } from "../../types.ts";
 
-export const TRACE_LINK_RELATIONS = new Set<TraceLinkRelation>([
-  "learning_derived_from",
-  "approval_resolution",
-  "task_followup",
-  "handoff_from",
-  "notification_for",
-  "retry_of",
-  "replay_of",
-  "client_reported_for",
-]);
+// Compile-time exhaustiveness guards: adding a member to `TraceLinkRelation` or
+// `TraceRootKind` in `types.ts` MUST update these maps or typecheck fails.
+const TRACE_LINK_RELATION_EXHAUSTIVE: Record<TraceLinkRelation, true> = {
+  learning_derived_from: true,
+  approval_resolution: true,
+  task_followup: true,
+  handoff_from: true,
+  notification_for: true,
+  retry_of: true,
+  replay_of: true,
+  client_reported_for: true,
+  derived_from: true,
+};
 
-export const TRACE_ROOT_KINDS = new Set<TraceRootKind>([
-  "user_turn",
-  "http_request",
-  "ws_connect",
-  "approval_resolution",
-  "routine_run",
-  "watchdog_recovery",
-  "learning_event",
-  "work_handoff",
-  "notification_delivery",
-  "client_diagnostic",
-  "replay",
-]);
+export const TRACE_LINK_RELATIONS = new Set<TraceLinkRelation>(
+  Object.keys(TRACE_LINK_RELATION_EXHAUSTIVE) as TraceLinkRelation[],
+);
+
+const TRACE_ROOT_KIND_EXHAUSTIVE: Record<TraceRootKind, true> = {
+  user_turn: true,
+  http_request: true,
+  ws_connect: true,
+  approval_resolution: true,
+  task_followup: true,
+  routine_run: true,
+  watchdog_recovery: true,
+  learning_event: true,
+  work_handoff: true,
+  notification_delivery: true,
+  client_diagnostic: true,
+  replay: true,
+  dreaming: true,
+  self_evolution: true,
+  card_action: true,
+  side_distill: true,
+};
+
+export const TRACE_ROOT_KINDS = new Set<TraceRootKind>(
+  Object.keys(TRACE_ROOT_KIND_EXHAUSTIVE) as TraceRootKind[],
+);
 
 export interface ActiveTraceContext {
   traceId: string;

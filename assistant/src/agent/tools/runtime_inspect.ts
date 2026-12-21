@@ -2,7 +2,13 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, toStoredDataClass } from "../../kernel/gateway.ts";
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { DataClass } from "../../types.ts";
-import type { TraceQueryService } from "../observability/trace_queries.ts";
+import { getCurrentTraceContext } from "../observability/trace_context.ts";
+import type {
+  ActiveWorkBriefItem,
+  PendingApprovalBriefItem,
+  TraceQueryService,
+  TraceViewMode,
+} from "../observability/trace_queries.ts";
 
 export interface RuntimeInspectToolDeps {
   db: KernelDatabase;
@@ -10,21 +16,84 @@ export interface RuntimeInspectToolDeps {
   traceQueries?: TraceQueryService;
 }
 
-/** Read-only local observability tool letting Companion verify audit/trigger logs, tool executions, approvals, and turn traces. */
+const COMPACT_CHAR_BUDGET = 4_400;
+
+function parsePauseReason(taskSpecJson: string | null): string | null {
+  if (!taskSpecJson) return null;
+  try {
+    const parsed = JSON.parse(taskSpecJson) as { pauseReason?: unknown; waitingForDeviceReason?: unknown; pendingClarification?: { question?: unknown } };
+    const candidate = parsed.pauseReason ?? parsed.waitingForDeviceReason ?? parsed.pendingClarification?.question;
+    return typeof candidate === "string" && candidate.trim() ? candidate.trim().slice(0, 140) : null;
+  } catch (err) {
+    void err;
+    return null;
+  }
+}
+
+function enforceCompactBudget(out: Record<string, unknown>, maxChars = COMPACT_CHAR_BUDGET): Record<string, unknown> {
+  if (JSON.stringify(out).length <= maxChars) return out;
+  const trimTarget = (obj: Record<string, unknown>, keys: string[]) => {
+    for (const k of keys) {
+      const arr = obj[k];
+      if (!Array.isArray(arr)) continue;
+      while (arr.length > 0 && JSON.stringify(out).length > maxChars) {
+        arr.pop();
+        out.truncated = true;
+      }
+      if (JSON.stringify(out).length <= maxChars) return true;
+    }
+    return JSON.stringify(out).length <= maxChars;
+  };
+
+  if (out.traceTimeline && typeof out.traceTimeline === "object" && !Array.isArray(out.traceTimeline)) {
+    if (trimTarget(out.traceTimeline as Record<string, unknown>, ["auditEvents", "blobSummary", "spans", "stepDiffs", "linkedTraces", "errors", "acpSpans"])) {
+      return out;
+    }
+  }
+  if (out.diagnosis && typeof out.diagnosis === "object" && !Array.isArray(out.diagnosis)) {
+    const diag = out.diagnosis as Record<string, unknown>;
+    if (trimTarget(diag, ["activeOrWaitingWork", "pendingApprovals", "recentErrors", "recentRuns", "likelyCauses"])) {
+      return out;
+    }
+    if (diag.cacheHealth && typeof diag.cacheHealth === "object") {
+      (diag.cacheHealth as Record<string, unknown>).byLane = {};
+      out.truncated = true;
+    }
+  }
+  trimTarget(out, ["auditEvents", "recentErrorSpans", "recentAuditErrors", "matchedTraces", "executions", "approvals", "turnTraces"]);
+  return out;
+}
+
+/**
+ * Read-only local observability & self-diagnosis tool.
+ * Lets Alcor answer casual user complaints ("刚才怎么卡了一下？", "你是不是又出问题了？", "那个任务怎么没动静了？")
+ * in 1 zero-spill call (< 4.5 KB) without requiring traceIds or errorCodes.
+ */
 export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHandler[] {
   return [
     {
       descriptor: {
         name: "runtime_audit_inspect",
         description:
-          "只读查询本机运行与全链路可回溯日志：可查 audit（审计事件）、executions（工具账本）、approvals（审批单）、traces（模型轨迹）、trace（按 traceId/messageId/taskId/approvalId/errorCode 查完整因果时间线与报错现场）或 summary（综合概览）。",
+          "只读自检与全链路排障工具。当用户口语化询问“刚才怎么卡了一下/变慢了/失败了/没推送/任务没动静/你刚才为什么这么选或忘了什么”时，无需用户提供 traceId 或 errorCode，优先直接调用 section=\"diagnose\"（单次调用 <4.5KB，零落盘，自动排除当前排障回合，汇总最近回合 token/缓存命中率、ACP/工具摘要、depth=3 关联链、trace+audit 报错、待审批/阻塞任务及根因分类）；排查上一回合具体上下文快照时调用 section=\"trace\", traceId=\"previous\", view=\"context_diff\"。也支持 section: errors / trace / summary / audit / executions / approvals / traces。",
         parameters: {
           type: "object",
           properties: {
             section: {
               type: "string",
-              enum: ["summary", "audit", "executions", "approvals", "traces", "trace"],
-              description: "查询维度，默认 summary。",
+              enum: ["diagnose", "summary", "trace", "errors", "audit", "executions", "approvals", "traces"],
+              description: "查询维度：排查异常/卡顿/慢/失败优先用 diagnose；单条轨迹用 trace；全局报错用 errors；兼容概览默认 summary。",
+            },
+            view: {
+              type: "string",
+              enum: ["summary", "context_diff", "acp_summary", "raw"],
+              description: "仅 section=\"trace\" 生效：默认 summary（紧凑 <4.5KB 零落盘）；context_diff 看当时上下文与步间变化；acp_summary 看 ACP 帧与工具摘要；仅确需原始 blob 时才传 raw。",
+            },
+            depth: {
+              type: "integer",
+              minimum: 0,
+              maximum: 4,
+              description: "可选：trace 关联链追踪深度，默认 3。",
             },
             limit: {
               type: "integer",
@@ -36,13 +105,13 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
               type: "string",
               minLength: 3,
               maxLength: 80,
-              description: "可选：按会话 ID 过滤执行记录与轨迹。",
+              description: "可选：按会话 ID 过滤（diagnose 与 latest/previous 默认自动绑定当前会话）。",
             },
             traceId: {
               type: "string",
               minLength: 3,
               maxLength: 100,
-              description: "可选：精确查询某条 trace 的完整因果时间线。",
+              description: "可选：精确 traceId，或传 \"latest\" / \"previous\" 自动定位当前会话最近/上一条非活跃轨迹。",
             },
             messageId: {
               type: "string",
@@ -66,7 +135,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
               type: "string",
               minLength: 2,
               maxLength: 80,
-              description: "可选：按错误码过滤（例如 gateway.model_error）。",
+              description: "可选：按错误码过滤（留空则返回全部近期报错）。",
             },
             since: {
               type: "string",
@@ -82,7 +151,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
             },
             includePayload: {
               type: "boolean",
-              description: "可选：查询 trace 时间线时是否附带脱敏后的 blob 载荷，默认 false。",
+              description: "兼容参数：仅配合 view=\"raw\" 返回完整原始 blob；默认仍返回紧凑摘要防落盘。",
             },
           },
           additionalProperties: false,
@@ -92,18 +161,25 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
         egressTarget: "local",
         resultDataClass: "personal",
       },
-      execute: async (args) => {
+      execute: async (args, ctx) => {
         const section = typeof args.section === "string" ? args.section : "summary";
+        const view: TraceViewMode = (args.view === "summary" || args.view === "context_diff" || args.view === "acp_summary" || args.view === "raw")
+          ? args.view
+          : "summary";
+        const depth = typeof args.depth === "number" && Number.isFinite(args.depth)
+          ? Math.min(4, Math.max(0, Math.trunc(args.depth)))
+          : 3;
         const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.min(Math.max(1, Math.floor(args.limit)), 50) : 15;
-        const sessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : undefined;
-        const traceId = typeof args.traceId === "string" && args.traceId.trim() ? args.traceId.trim() : undefined;
+        const explicitSessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+        const effectiveSessionId = explicitSessionId ?? (ctx?.sessionId?.trim() || undefined);
+        const rawTraceId = typeof args.traceId === "string" && args.traceId.trim() ? args.traceId.trim() : undefined;
         const messageId = typeof args.messageId === "string" && args.messageId.trim() ? args.messageId.trim() : undefined;
         const taskId = typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : undefined;
         const approvalId = typeof args.approvalId === "string" && args.approvalId.trim() ? args.approvalId.trim() : undefined;
         const errorCode = typeof args.errorCode === "string" && args.errorCode.trim() ? args.errorCode.trim() : undefined;
         const since = typeof args.since === "string" && args.since.trim() ? args.since.trim() : undefined;
         const until = typeof args.until === "string" && args.until.trim() ? args.until.trim() : undefined;
-        const includePayload = args.includePayload === true;
+        const activeTraceId = getCurrentTraceContext()?.traceId;
 
         const classes: DataClass[] = ["personal"];
         const out: Record<string, unknown> = {
@@ -115,16 +191,154 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
           },
         };
 
+        // Resolve "latest" | "previous" aliases cleanly while skipping the active diagnostic trace.
+        let resolvedTraceId = rawTraceId;
+        if (rawTraceId && (rawTraceId === "latest" || rawTraceId === "previous") && deps.traceQueries) {
+          const aliasRes = deps.traceQueries.resolveTraceAlias(rawTraceId, {
+            sessionId: effectiveSessionId,
+            excludeTraceId: activeTraceId,
+          });
+          resolvedTraceId = aliasRes.traceId ?? undefined;
+          out.resolvedAlias = {
+            requested: rawTraceId,
+            resolvedTraceId: aliasRes.traceId,
+            availableRecentTraceIds: aliasRes.availableRecentTraceIds,
+          };
+        }
+
+        if (section === "diagnose") {
+          const pendingApps = deps.sideEffectLedger.listApprovals("pending");
+          const pendingByTask = new Set(pendingApps.map((a) => a.taskId).filter((id): id is string => Boolean(id)));
+          const pendingApprovals: PendingApprovalBriefItem[] = pendingApps.slice(0, 5).map((a) => ({
+            id: a.id,
+            kind: a.kind,
+            title: a.title.slice(0, 80),
+            sessionId: a.sessionId,
+            taskId: a.taskId ?? null,
+            createdAt: a.createdAt,
+            expiresAt: a.expiresAt ?? null,
+          }));
+
+          const activeOrWaitingWork: ActiveWorkBriefItem[] = deps.db
+            .listSessions("work")
+            .filter((s) => s.status === "active" || s.status === "paused")
+            .slice(0, 5)
+            .map((s) => {
+              const latestAttempt = deps.db.listWorkAttempts(s.id, 1)[0];
+              return {
+                workSessionId: s.id,
+                title: s.title.slice(0, 80),
+                status: s.status,
+                pauseReason: parsePauseReason(s.taskSpecJson),
+                waitingForApproval: pendingByTask.has(s.id),
+                latestAttemptStatus: latestAttempt?.status ?? null,
+                latestAttemptError: latestAttempt?.errorText ? latestAttempt.errorText.slice(0, 140) : null,
+              };
+            });
+
+          if (deps.traceQueries) {
+            out.diagnosis = deps.traceQueries.buildDiagnosticBrief({
+              sessionId: effectiveSessionId,
+              excludeTraceId: activeTraceId,
+              windowHours: 24,
+              limit: Math.min(limit, 5),
+              activeOrWaitingWork,
+              pendingApprovals,
+              maxChars: 3900,
+            });
+          } else {
+            out.diagnosis = {
+              available: false,
+              reason: "Trace query service not initialized.",
+              activeOrWaitingWork,
+              pendingApprovals,
+            };
+          }
+          return {
+            output: enforceCompactBudget(out, COMPACT_CHAR_BUDGET),
+            dataClass: toStoredDataClass(resolveEffectiveDataClass(classes)),
+          };
+        }
+
+        if (section === "errors") {
+          if (deps.traceQueries) {
+            out.recentErrorSpans = deps.traceQueries
+              .listRecentErrors({ code: errorCode, since, limit: Math.min(limit, 20) })
+              .filter((e) => !activeTraceId || e.traceId !== activeTraceId)
+              .map((s) => ({
+                traceId: s.traceId,
+                spanId: s.spanId,
+                rootKind: s.rootKind,
+                kind: s.kind,
+                name: s.name,
+                status: s.status,
+                startedAt: s.startedAt,
+                durationMs: s.durationMs,
+                errorCode: s.errorCode,
+                errorClass: s.errorClass,
+                message: typeof s.summary.errorMessage === "string"
+                  ? s.summary.errorMessage.slice(0, 200)
+                  : typeof s.summary.error === "string"
+                    ? s.summary.error.slice(0, 200)
+                    : typeof s.summary.reason === "string"
+                      ? s.summary.reason.slice(0, 200)
+                      : null,
+              }));
+            out.stuckRunningTraces = deps.traceQueries.listStuckRunningTraces({
+              olderThanMs: 10 * 60_000,
+              limit: 10,
+              excludeTraceIds: activeTraceId ? [activeTraceId] : [],
+            });
+            out.recentAuditErrors = deps.traceQueries.listRecentAuditErrors({
+              since,
+              traceId: resolvedTraceId,
+              sessionId: explicitSessionId,
+              limit: Math.min(limit, 15),
+            }).map((e) => ({
+              id: e.id,
+              eventType: e.eventType,
+              actor: e.actor,
+              sessionId: e.sessionId,
+              traceId: e.traceId ?? null,
+              spanId: e.spanId ?? null,
+              payload: e.payload,
+              createdAt: e.createdAt,
+            }));
+          } else {
+            out.recentErrorSpans = [];
+            out.stuckRunningTraces = [];
+            out.recentAuditErrors = deps.db
+              .listAuditEvents(Math.min(limit * 4, 150))
+              .filter((e) => /(?:fail|error|reject|block|abort|timeout)/i.test(e.eventType))
+              .slice(0, limit);
+          }
+          return {
+            output: enforceCompactBudget(out, COMPACT_CHAR_BUDGET),
+            dataClass: toStoredDataClass(resolveEffectiveDataClass(classes)),
+          };
+        }
+
         if (section === "summary" || section === "audit") {
-          const allAudit = deps.db.listAuditEvents(Math.min(limit * 3, 150));
-          const filtered = sessionId ? allAudit.filter((e) => !e.sessionId || e.sessionId === sessionId) : allAudit;
-          const items = filtered.slice(0, limit);
+          let items = resolvedTraceId && deps.traceQueries
+            ? deps.traceQueries.findAuditEventsByTraceId(resolvedTraceId, limit)
+            : (() => {
+                const allAudit = deps.db.listAuditEvents(Math.min(limit * 3, 150));
+                const filtered = explicitSessionId
+                  ? allAudit.filter((e) => !e.sessionId || e.sessionId === explicitSessionId)
+                  : allAudit;
+                return filtered.slice(0, limit);
+              })();
+          if (resolvedTraceId && !deps.traceQueries) {
+            items = items.filter((e) => e.traceId === resolvedTraceId);
+          }
           for (const item of items) classes.push(item.dataClass);
           out.auditEvents = items.map((e) => ({
             id: e.id,
             eventType: e.eventType,
             actor: e.actor,
             sessionId: e.sessionId,
+            traceId: e.traceId ?? null,
+            spanId: e.spanId ?? null,
             dataClass: e.dataClass,
             payload: e.payload,
             createdAt: e.createdAt,
@@ -132,11 +346,14 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
         }
 
         if (section === "summary" || section === "executions") {
-          const execs = deps.sideEffectLedger.listExecutions(sessionId, limit);
+          const execs = deps.sideEffectLedger.listExecutions(explicitSessionId, limit);
           for (const ex of execs) classes.push(ex.dataClass);
           out.executions = execs.map((e) => ({
             id: e.id,
             sessionId: e.sessionId,
+            messageId: e.messageId,
+            taskId: e.taskId ?? null,
+            attemptId: e.attemptId ?? null,
             toolName: e.toolName,
             status: e.status,
             sideEffect: e.sideEffect,
@@ -149,11 +366,12 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
 
         if (section === "summary" || section === "approvals") {
           const allApps = deps.sideEffectLedger.listApprovals();
-          const filtered = sessionId ? allApps.filter((a) => a.sessionId === sessionId) : allApps;
+          const filtered = explicitSessionId ? allApps.filter((a) => a.sessionId === explicitSessionId) : allApps;
           out.approvals = filtered.slice(0, limit).map((a) => ({
             id: a.id,
             kind: a.kind,
             sessionId: a.sessionId,
+            taskId: a.taskId ?? null,
             toolExecutionId: a.toolExecutionId,
             title: a.title,
             status: a.status,
@@ -164,35 +382,93 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
         }
 
         if (section === "summary" || section === "traces") {
-          const traces = deps.db.listTurnTraces(limit, sessionId);
+          const traces = deps.db.listTurnTraces(limit, explicitSessionId);
           for (const t of traces) classes.push(t.dataClass);
-          out.turnTraces = traces.map((t) => ({
-            id: t.id,
-            sessionId: t.sessionId,
-            messageId: t.messageId,
-            roleSlot: t.roleSlot,
-            provider: t.provider,
-            model: t.model,
-            dataClass: t.dataClass,
-            outcomeSignal: t.outcomeSignal,
-            latencyMs: t.latencyMs,
-            createdAt: t.createdAt,
-          }));
+          out.turnTraces = traces.map((t) => {
+            const meta = t.metadata ?? {};
+            const hitPct = t.inputTokens > 0 ? Math.round((t.cachedTokens / t.inputTokens) * 1000) / 10 : null;
+            return {
+              id: t.id,
+              sessionId: t.sessionId,
+              messageId: t.messageId,
+              traceId: typeof meta.traceId === "string" ? meta.traceId : null,
+              spanId: typeof meta.spanId === "string" ? meta.spanId : null,
+              roleSlot: t.roleSlot,
+              provider: t.provider,
+              model: t.model,
+              dataClass: t.dataClass,
+              outcomeSignal: t.outcomeSignal,
+              latencyMs: t.latencyMs,
+              inputTokens: t.inputTokens,
+              cachedTokens: t.cachedTokens,
+              cacheHitPct: hitPct,
+              outputTokens: t.outputTokens,
+              costUsd: t.costUsd,
+              ttftMs: typeof meta.ttftMs === "number" ? meta.ttftMs : null,
+              finishReason: typeof meta.finishReason === "string" ? meta.finishReason : null,
+              retryCount: typeof meta.retryCount === "number" ? meta.retryCount : 0,
+              errorCode: typeof meta.errorCode === "string" ? meta.errorCode : null,
+              cachePrefixDrift: meta.cachePrefixDrift ?? null,
+              createdAt: t.createdAt,
+            };
+          });
         }
 
-        if (section === "trace" || traceId || messageId || taskId || approvalId || errorCode) {
+        if (section === "summary" && deps.traceQueries) {
+          const health = deps.traceQueries.getHealth();
+          const recentErrs = deps.traceQueries.listRecentErrors({ limit: 5 })
+            .filter((e) => !activeTraceId || e.traceId !== activeTraceId);
+          const stuck = deps.traceQueries.listStuckRunningTraces({
+            olderThanMs: 10 * 60_000,
+            limit: 5,
+            excludeTraceIds: activeTraceId ? [activeTraceId] : [],
+          });
+          out.traceHealth = {
+            ok: health.ok,
+            degraded: health.degraded,
+            droppedOps: health.droppedOps,
+            recentErrorCount: recentErrs.length,
+            stuckRunningCount: stuck.length,
+          };
+        }
+
+        const isTraceQuery = section === "trace" || Boolean(rawTraceId || messageId || taskId || approvalId || errorCode);
+        if (isTraceQuery && section !== "audit") {
           if (!deps.traceQueries) {
             out.trace = { available: false, reason: "Trace query service not initialized." };
-          } else if (traceId) {
-            const historicalContextSummary = deps.traceQueries.getHistoricalContextSummary(traceId);
-            if (historicalContextSummary) out.historicalContextSummary = historicalContextSummary;
-            out.traceTimeline = deps.traceQueries.getTimeline(traceId, { depth: 1, maxSpans: Math.min(limit * 4, 100), includePayloads: includePayload });
+          } else if (resolvedTraceId) {
+            const historicalContextSummary = deps.traceQueries.getHistoricalContextSummary(resolvedTraceId);
+            if (historicalContextSummary && view !== "acp_summary") {
+              out.historicalContextSummary = historicalContextSummary;
+            }
+            const timelineBudget = view === "raw" ? 200_000 : (historicalContextSummary ? 3_100 : 3_900);
+            out.traceTimeline = deps.traceQueries.getCompactTimeline(resolvedTraceId, {
+              view,
+              depth,
+              maxSpans: Math.min(limit * 4, 100),
+              maxChars: timelineBudget,
+            });
+            if (view !== "raw") {
+              enforceCompactBudget(out, COMPACT_CHAR_BUDGET);
+            }
+          } else if (rawTraceId && (rawTraceId === "latest" || rawTraceId === "previous")) {
+            out.traceTimeline = null;
           } else {
             out.matchedTraces = deps.traceQueries.findTraces({
-              sessionId, messageId, taskId, approvalId, errorCode, since, until, limit,
+              sessionId: explicitSessionId,
+              messageId,
+              taskId,
+              approvalId,
+              errorCode,
+              since,
+              until,
+              excludeTraceIds: activeTraceId ? [activeTraceId] : undefined,
+              limit,
             });
-            if (errorCode && !messageId && !taskId && !approvalId) {
-              out.recentErrorSpans = deps.traceQueries.listRecentErrors({ code: errorCode, since, limit });
+            if (!messageId && !taskId && !approvalId) {
+              out.recentErrorSpans = deps.traceQueries
+                .listRecentErrors({ code: errorCode, since, limit: Math.min(limit, 15) })
+                .filter((e) => !activeTraceId || e.traceId !== activeTraceId);
             }
           }
         }

@@ -208,14 +208,74 @@ export class RoutineManager {
         const { workSession, completion } = workSessions.spawnWorkSession({
           parentSessionId: db.getOrCreatePrimaryBotSession().id, title: r.title, goal: r.goal, dataClass: r.dataClass, fromCompanionTool: true,
         });
-        void completion.catch(() => undefined);
         claimed = { ...claimed, lastWorkSessionId: workSession.id };
         const routine = this.replace(claimed);
         db.appendAuditEvent({ eventType: "routine.triggered", actor: "system", dataClass: r.dataClass, payload: { ...payload, workSessionId: workSession.id } });
         runtime.emit({ type: "system.status", status: { routineId: r.id, workSessionId: workSession.id } });
         traceStore?.addRef(traceId, spanId, "task", workSession.id);
-        traceStore?.finishSpan({ spanId, traceId, status: "ok", summaryPatch: { workSessionId: workSession.id } });
-        traceStore?.finishRun(traceId, "ok");
+
+        // Defer routine_run trace closure until the spawned async work session actually settles,
+        // so paused/failed/cancelled work sessions never leave a misleading status="ok" trace.
+        const finalizeRoutineTrace = (
+          outcomeStatus: "ok" | "error" | "aborted",
+          summaryPatch: Record<string, unknown>,
+          errorCode?: string | null,
+          errorClass?: string | null,
+        ) => {
+          try {
+            traceStore?.finishSpan({
+              spanId,
+              traceId,
+              status: outcomeStatus,
+              errorCode: errorCode ?? null,
+              errorClass: errorClass ?? null,
+              summaryPatch: { workSessionId: workSession.id, ...summaryPatch },
+            });
+            traceStore?.finishRun(traceId, outcomeStatus);
+          } catch (traceErr) {
+            void traceErr;
+          }
+        };
+
+        void Promise.resolve(completion).then(
+          () => {
+            let finalWorkStatus: string | null = null;
+            let attemptStatus: string | null = null;
+            let attemptError: string | null = null;
+            try {
+              finalWorkStatus = db.getSession(workSession.id)?.status ?? null;
+              const latestAttempt = db.listWorkAttempts(workSession.id, 1)[0];
+              attemptStatus = latestAttempt?.status ?? null;
+              attemptError = latestAttempt?.errorText ?? null;
+            } catch (dbErr) {
+              void dbErr;
+            }
+            if (finalWorkStatus === "cancelled" || attemptStatus === "cancelled") {
+              finalizeRoutineTrace("aborted", { finalWorkStatus: finalWorkStatus ?? "cancelled" }, "routine_work_cancelled");
+            } else if (finalWorkStatus === "paused" || attemptStatus === "failed" || Boolean(attemptError)) {
+              finalizeRoutineTrace(
+                "error",
+                {
+                  finalWorkStatus: finalWorkStatus ?? attemptStatus ?? "failed",
+                  ...(attemptError ? { error: attemptError.slice(0, 300) } : {}),
+                },
+                finalWorkStatus === "paused" ? "routine_work_paused" : "routine_work_failed",
+              );
+            } else {
+              finalizeRoutineTrace("ok", { finalWorkStatus: finalWorkStatus ?? "completed" });
+            }
+          },
+          (err) => {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            finalizeRoutineTrace(
+              "error",
+              { finalWorkStatus: "failed", error: errMsg.slice(0, 300) },
+              "routine_work_exception",
+              err instanceof Error ? err.name : "Error",
+            );
+          },
+        );
+
         return { routine, workSession };
       } catch (error) {
         const lastError = error instanceof Error ? error.message : String(error);

@@ -111,45 +111,142 @@ export function redactSecretString(input: string, extraSecrets?: readonly string
 
 export function redactUnknown(
   input: unknown,
-  options: { extraSecrets?: readonly string[]; maxDepth?: number; maxStringChars?: number } = {},
+  options: {
+    extraSecrets?: readonly string[];
+    maxDepth?: number;
+    maxStringChars?: number;
+    markTruncated?: boolean;
+    maxArrayItems?: number;
+  } = {},
 ): RedactResult<unknown> {
   const maxDepth = options.maxDepth ?? 8;
   const maxStringChars = options.maxStringChars ?? 16_384;
+  const markTruncated = options.markTruncated === true;
+  const maxArrayItems = options.maxArrayItems ?? 200;
   let replacedCount = 0;
 
-  const walk = (val: unknown, depth: number, keyHint?: string): unknown => {
-    if (val === null || val === undefined) return val;
+  const walk = (val: unknown, depth: number, keyHint?: string): { value: unknown; truncated: boolean } => {
+    if (val === null || val === undefined) return { value: val, truncated: false };
     if (keyHint && SENSITIVE_KEY_PATTERN.test(keyHint)) {
       if (typeof val === "string" && val.length > 0) {
         replacedCount += 1;
-        return "[REDACTED:KEY]";
+        return { value: "[REDACTED:KEY]", truncated: false };
       }
       if (typeof val === "object") {
         replacedCount += 1;
-        return "[REDACTED:OBJECT]";
+        return { value: "[REDACTED:OBJECT]", truncated: false };
       }
     }
     if (typeof val === "string") {
-      const clipped = val.length > maxStringChars ? `${val.slice(0, maxStringChars)}…[truncated:${val.length}]` : val;
+      const wasTruncated = val.length > maxStringChars;
+      const clipped = wasTruncated ? `${val.slice(0, maxStringChars)}…[truncated:${val.length}]` : val;
       const r = redactSecretString(clipped, options.extraSecrets);
       replacedCount += r.replacedCount;
-      return r.value;
+      return { value: r.value, truncated: wasTruncated };
     }
-    if (typeof val === "number" || typeof val === "boolean") return val;
-    if (depth >= maxDepth) return "[TRUNCATED:DEPTH]";
+    if (typeof val === "number" || typeof val === "boolean") return { value: val, truncated: false };
+    if (depth >= maxDepth) return { value: "[TRUNCATED:DEPTH]", truncated: true };
     if (Array.isArray(val)) {
-      return val.slice(0, 200).map((item) => walk(item, depth + 1));
+      const sliced = val.length > maxArrayItems;
+      let anyTruncated = sliced;
+      const mapped = val.slice(0, maxArrayItems).map((item) => {
+        const res = walk(item, depth + 1);
+        if (res.truncated) anyTruncated = true;
+        return res.value;
+      });
+      return { value: mapped, truncated: anyTruncated };
     }
     if (typeof val === "object") {
       const out: Record<string, unknown> = {};
+      let childTruncated = false;
       for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
         if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-        out[k] = walk(v, depth + 1, k);
+        const res = walk(v, depth + 1, k);
+        out[k] = res.value;
+        if (res.truncated) childTruncated = true;
       }
-      return out;
+      if (markTruncated && childTruncated && !Object.prototype.hasOwnProperty.call(out, "_truncated")) {
+        out._truncated = true;
+      }
+      return { value: out, truncated: childTruncated };
     }
-    return String(val);
+    return { value: String(val), truncated: false };
   };
 
-  return { value: walk(input, 0), replacedCount };
+  return { value: walk(input, 0).value, replacedCount };
+}
+
+export interface RedactNdjsonResult extends RedactResult<string> {
+  validLineCount: number;
+  repairedLineCount: number;
+  truncatedLineCount: number;
+}
+
+/**
+ * Redacts NDJSON archives line-by-line so valid JSON per line is strictly preserved:
+ * - Never slices the entire NDJSON string mid-line at 16KB.
+ * - Redacts secrets inside each parsed JSON frame and truncates only oversized nested strings
+ *   (stamping `"_truncated": true` on frames whose nested strings exceeded `maxNestedStringChars`).
+ * - Repairs any malformed partial tail line into a valid JSON object so archive readers never crash.
+ */
+export function redactNdjsonLines(
+  ndjson: string,
+  options: {
+    extraSecrets?: readonly string[];
+    maxNestedStringChars?: number;
+    maxDepth?: number;
+  } = {},
+): RedactNdjsonResult {
+  if (!ndjson) {
+    return { value: "", replacedCount: 0, validLineCount: 0, repairedLineCount: 0, truncatedLineCount: 0 };
+  }
+  const maxNestedStringChars = options.maxNestedStringChars ?? 8_192;
+  const maxDepth = options.maxDepth ?? 10;
+  const lines = ndjson.split(/\r?\n/);
+  const outLines: string[] = [];
+  let replacedCount = 0;
+  let validLineCount = 0;
+  let repairedLineCount = 0;
+  let truncatedLineCount = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      const red = redactUnknown(parsed, {
+        extraSecrets: options.extraSecrets,
+        maxStringChars: maxNestedStringChars,
+        maxDepth,
+        markTruncated: true,
+      });
+      replacedCount += red.replacedCount;
+      if (red.value && typeof red.value === "object" && !Array.isArray(red.value) && (red.value as Record<string, unknown>)._truncated === true) {
+        truncatedLineCount += 1;
+      }
+      outLines.push(JSON.stringify(red.value));
+      validLineCount += 1;
+    } catch (parseErr) {
+      void parseErr;
+      const wasTruncated = trimmed.length > maxNestedStringChars;
+      const clipped = wasTruncated ? `${trimmed.slice(0, maxNestedStringChars)}…[truncated:${trimmed.length}]` : trimmed;
+      const red = redactSecretString(clipped, options.extraSecrets);
+      replacedCount += red.replacedCount;
+      repairedLineCount += 1;
+      if (wasTruncated) truncatedLineCount += 1;
+      outLines.push(JSON.stringify({
+        _rawMalformedLine: true,
+        ...(wasTruncated ? { _truncated: true } : {}),
+        text: red.value,
+      }));
+    }
+  }
+
+  return {
+    value: outLines.length > 0 ? `${outLines.join("\n")}\n` : "",
+    replacedCount,
+    validLineCount,
+    repairedLineCount,
+    truncatedLineCount,
+  };
 }

@@ -21,7 +21,8 @@ import type {
   TraceRootKind,
 } from "../../types.ts";
 import { computeRuntimeFingerprint, type RuntimeFingerprintInput, type RuntimeFingerprintRecord } from "./fingerprint.ts";
-import { extractWhitelistedHeaders, REDACTION_VERSION, redactSecretString, redactUnknown } from "./redaction.ts";
+import { compactNdjsonForArchive, MAX_STORED_NDJSON_BYTES } from "./acp_frame_recorder.ts";
+import { extractWhitelistedHeaders, REDACTION_VERSION, redactNdjsonLines, redactSecretString, redactUnknown } from "./redaction.ts";
 import {
   getCurrentTraceContext,
   isValidSpanId,
@@ -245,6 +246,9 @@ CREATE INDEX IF NOT EXISTS idx_trace_runs_root_at ON trace_runs(root_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trace_runs_session ON trace_runs(session_id, root_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trace_runs_fingerprint ON trace_runs(fingerprint_id, root_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trace_runs_client_req ON trace_runs(client_request_id);
+CREATE INDEX IF NOT EXISTS idx_trace_runs_last_at ON trace_runs(last_at);
+CREATE INDEX IF NOT EXISTS idx_trace_runs_status_last_at ON trace_runs(status, last_at);
+CREATE INDEX IF NOT EXISTS idx_trace_runs_message ON trace_runs(message_id);
 
 CREATE TABLE IF NOT EXISTS trace_spans (
   span_id TEXT PRIMARY KEY,
@@ -270,6 +274,8 @@ CREATE TABLE IF NOT EXISTS trace_spans (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_seq ON trace_spans(trace_id, event_seq ASC);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_started ON trace_spans(trace_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_kind_started ON trace_spans(kind, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trace_spans_session ON trace_spans(session_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trace_spans_message ON trace_spans(message_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trace_spans_task ON trace_spans(task_id, task_revision, attempt_id);
@@ -289,6 +295,8 @@ CREATE TABLE IF NOT EXISTS trace_links (
 
 CREATE INDEX IF NOT EXISTS idx_trace_links_from ON trace_links(from_trace_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trace_links_to ON trace_links(to_trace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_links_from_trace ON trace_links(from_trace_id);
+CREATE INDEX IF NOT EXISTS idx_trace_links_to_trace ON trace_links(to_trace_id);
 
 CREATE TABLE IF NOT EXISTS trace_refs (
   trace_id TEXT NOT NULL,
@@ -331,6 +339,7 @@ CREATE TABLE IF NOT EXISTS trace_blob_refs (
 
 CREATE INDEX IF NOT EXISTS idx_trace_blob_refs_span ON trace_blob_refs(span_id);
 CREATE INDEX IF NOT EXISTS idx_trace_blob_refs_source ON trace_blob_refs(source_kind, source_id);
+CREATE INDEX IF NOT EXISTS idx_trace_blob_refs_source_id ON trace_blob_refs(source_id);
 
 CREATE TABLE IF NOT EXISTS trace_tombstones (
   tombstone_id TEXT PRIMARY KEY,
@@ -357,6 +366,77 @@ function isCorruptionError(err: unknown): boolean {
   return /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(msg);
 }
 
+function inferSyntheticRootKind(ev: KernelModelTraceStart): TraceRootKind {
+  const lane = (ev.cacheLane ?? "").trim().toLowerCase();
+  if (lane === "dreaming" || lane.startsWith("dreaming")) return "dreaming";
+  if (lane === "side_distill" || lane.startsWith("side_distill")) return "side_distill";
+  if (lane === "self_evolution" || lane.startsWith("evolution")) return "self_evolution";
+  if (lane === "digest" || lane === "work_distill" || lane === "work_handoff") return "work_handoff";
+  if (lane === "learning_extract" || lane.startsWith("learning")) return "learning_event";
+  if (ev.taskKind === "side_chat") return "side_distill";
+  if (ev.roleSlot === "utility") return "learning_event";
+  return "user_turn";
+}
+
+export interface OrphanRunningReconcileReport {
+  checked: number;
+  markedOrphaned: number;
+  traceIds: string[];
+}
+
+export interface ToolSpillCleanupReport {
+  scannedFiles: number;
+  deletedFiles: number;
+  reclaimedBytes: number;
+}
+
+const MANAGED_SPILL_FILE_RE = /^spl_[a-zA-Z0-9_-]+\.(?:txt|meta\.json)$/;
+
+/**
+ * Deletes expired files under `<dataDir>/tool_spills/` older than `maxAgeMs` (default 7 days).
+ * Performs strictly ZERO writes when the directory does not exist or no files are expired.
+ */
+export function cleanupExpiredToolSpills(
+  dataDir: string,
+  maxAgeMs = 7 * 86_400_000,
+  options: { nowMs?: number; dryRun?: boolean } = {},
+): ToolSpillCleanupReport {
+  const spillsDir = path.join(path.resolve(dataDir), "tool_spills");
+  if (!fs.existsSync(spillsDir)) {
+    return { scannedFiles: 0, deletedFiles: 0, reclaimedBytes: 0 };
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const cutoffMs = nowMs - Math.max(0, maxAgeMs);
+  const dryRun = options.dryRun === true;
+  let scannedFiles = 0;
+  let deletedFiles = 0;
+  let reclaimedBytes = 0;
+
+  try {
+    for (const entry of fs.readdirSync(spillsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
+      if (!MANAGED_SPILL_FILE_RE.test(entry.name)) continue;
+      scannedFiles += 1;
+      const fullPath = path.join(spillsDir, entry.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs < cutoffMs) {
+          deletedFiles += 1;
+          reclaimedBytes += stat.size;
+          if (!dryRun) {
+            fs.rmSync(fullPath, { force: true });
+          }
+        }
+      } catch (statErr) {
+        void statErr;
+      }
+    }
+  } catch (dirErr) {
+    void dirErr;
+  }
+  return { scannedFiles, deletedFiles, reclaimedBytes };
+}
+
 /**
  * Sidecar observability store (`data/assistant/trace/trace.sqlite`).
  * Strictly fail-open: sidecar I/O, locking, or corruption NEVER blocks or fails Mori core operations.
@@ -373,10 +453,14 @@ export class TraceStore {
   private db: Database | null = null;
   private queue: QueuedOp[] = [];
   private readonly maxQueueSize: number;
+  private readonly flushIntervalMs: number;
   private readonly seqByTrace = new Map<string, number>();
+  private readonly activeRunIds = new Set<string>();
+  private readonly syntheticModelRuns = new Map<string, { traceId: string; ownsRun: boolean; startedAtMs: number }>();
+  private readonly lastManifestByTrace = new Map<string, { blobHash: string; structuralKey: string; stepIndex: number }>();
   private readonly retriesByModelSpan = new Map<string, ProviderRetryDetail[]>();
   private readonly clientDiagWindows = new Map<string, number[]>();
-  private flushTimer: ReturnType<typeof setInterval> | null = null;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private currentFingerprint: RuntimeFingerprintRecord | null = null;
   private degraded = false;
   private degradedReason: string | null = null;
@@ -396,16 +480,20 @@ export class TraceStore {
     this.exportsDir = path.join(this.traceDir, "exports");
     this.tombstonesPath = path.join(this.traceDir, "tombstones.jsonl");
     this.maxQueueSize = Math.max(256, options.maxQueueSize ?? DEFAULT_MAX_QUEUE);
+    this.flushIntervalMs = Math.max(50, options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
     this.debugWireCaptureMode = options.debugWireCapture ?? "errors_only";
 
     this.initSidecar();
     this.refreshFingerprint();
     this.replaySpoolFiles();
+  }
 
-    const intervalMs = Math.max(100, options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
-    this.flushTimer = setInterval(() => {
+  private scheduleFlush(): void {
+    if (this.closed || this.flushTimer !== null || this.queue.length === 0) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
       this.flush();
-    }, intervalMs);
+    }, this.flushIntervalMs);
     this.flushTimer.unref?.();
   }
 
@@ -572,7 +660,11 @@ export class TraceStore {
   }
 
   /**
-   * Records a lightweight Hop 2 ContextManifest span + gzipped blob with precise source taint.
+   * Records a lightweight Hop 2 ContextManifest span + gzipped blob with compact source taint:
+   * - Deduplicates unchanged structural manifests across multi-step tool turns (step > 1 reuses step 1 blobHash).
+   * - Avoids writing 60+ unchanged per-message `trace_blob_refs` rows on every step while preserving
+   *   tombstone/forget cascades for the current turn messages, anchor/compaction boundaries, retired history,
+   *   and ALL memory/rule candidates (including suppressed/excluded items).
    */
   public recordContextManifest(params: {
     traceId: string;
@@ -591,38 +683,71 @@ export class TraceStore {
     const excludedRules = m.rules.filter((r) => r.decision === "excluded");
     const conflictRules = m.rules.filter((r) => r.decision === "conflict");
     const now = nowIso();
-    const spanId = this.startSpan({
-      traceId: params.traceId,
-      parentSpanId: params.parentSpanId,
-      kind: "context_manifest",
-      name: `context.manifest.step_${m.stepIndex}`,
-      status: "ok",
-      startedAt: now,
-      endedAt: now,
-      sessionId: params.sessionId,
-      messageId: params.messageId,
-      summary: {
-        stepIndex: m.stepIndex,
-        wireInputHash: m.wireInputHash,
-        instructionsHash: m.instructions.contentHash,
-        itemOrderHash: m.history.itemOrderHash,
-        windowAnchorMessageId: m.history.windowAnchorMessageId,
-        compactionCutoffMessageId: m.history.compactionCutoffMessageId,
-        historyMessageCount: m.history.messageIds.length,
-        excludedMessageCount: m.history.excludedMessageCount,
-        includedMemoryCount: includedMemories.length,
-        suppressedMemoryCount: suppressedMemories.length,
-        appliedRuleCount: appliedRules.length,
-        candidateRuleCount: candidateRules.length,
-        suppressedRuleCount: suppressedRules.length,
-        excludedRuleCount: excludedRules.length,
-        conflictRuleCount: conflictRules.length,
-        toolCount: m.tools.length,
-        tokenEstimate: m.tokenEstimate,
-        egressScope: m.egress.scope,
-        egressDataClass: m.egress.dataClass,
-      },
-    });
+    const spanId = newSpanId();
+
+    const structuralKey = createHash("sha256")
+      .update(
+        JSON.stringify({
+          instructionsHash: m.instructions.contentHash,
+          itemOrderHash: m.history.itemOrderHash,
+          windowAnchorMessageId: m.history.windowAnchorMessageId,
+          compactionCutoffMessageId: m.history.compactionCutoffMessageId,
+          historyMessageIds: m.history.messageIds,
+          memoryCandidates: m.memoryCandidates,
+          rules: m.rules,
+          dynamicBlocks: m.dynamicBlocks,
+          tools: m.tools,
+          egress: m.egress,
+        }),
+        "utf8",
+      )
+      .digest("hex");
+
+    const baseSummary: Record<string, unknown> = {
+      stepIndex: m.stepIndex,
+      wireInputHash: m.wireInputHash,
+      instructionsHash: m.instructions.contentHash,
+      itemOrderHash: m.history.itemOrderHash,
+      windowAnchorMessageId: m.history.windowAnchorMessageId,
+      compactionCutoffMessageId: m.history.compactionCutoffMessageId,
+      historyMessageCount: m.history.messageIds.length,
+      excludedMessageCount: m.history.excludedMessageCount,
+      includedMemoryCount: includedMemories.length,
+      suppressedMemoryCount: suppressedMemories.length,
+      appliedRuleCount: appliedRules.length,
+      candidateRuleCount: candidateRules.length,
+      suppressedRuleCount: suppressedRules.length,
+      excludedRuleCount: excludedRules.length,
+      conflictRuleCount: conflictRules.length,
+      toolCount: m.tools.length,
+      tokenEstimate: m.tokenEstimate,
+      egressScope: m.egress.scope,
+      egressDataClass: m.egress.dataClass,
+    };
+
+    // Fast path for unchanged multi-step turns (step > 1): reuse step-1 blobHash, zero duplicate blob/ref bloat!
+    const prevManifest = this.lastManifestByTrace.get(params.traceId);
+    if (m.stepIndex > 1 && prevManifest && prevManifest.structuralKey === structuralKey) {
+      this.startSpan({
+        spanId,
+        traceId: params.traceId,
+        parentSpanId: params.parentSpanId,
+        kind: "context_manifest",
+        name: `context.manifest.step_${m.stepIndex}`,
+        status: "ok",
+        startedAt: now,
+        endedAt: now,
+        sessionId: params.sessionId,
+        messageId: params.messageId,
+        summary: {
+          ...baseSummary,
+          manifestBlobHash: prevManifest.blobHash,
+          inheritedFromStep: prevManifest.stepIndex,
+          deduplicated: true,
+        },
+      });
+      return { spanId, blobHash: prevManifest.blobHash };
+    }
 
     const taintMap = new Map<string, TraceBlobSourceRef>();
     const pushRef = (ref: TraceBlobSourceRef) => {
@@ -630,7 +755,17 @@ export class TraceStore {
       if (!taintMap.has(key)) taintMap.set(key, ref);
     };
     pushRef({ sourceKind: "session", sourceId: params.sessionId, sensitive: false });
-    for (const msgId of m.history.messageIds) {
+    if (params.messageId) {
+      pushRef({ sourceKind: "message", sourceId: params.messageId, sensitive: true });
+    }
+    if (m.history.windowAnchorMessageId) {
+      pushRef({ sourceKind: "message", sourceId: m.history.windowAnchorMessageId, sensitive: true });
+    }
+    if (m.history.compactionCutoffMessageId) {
+      pushRef({ sourceKind: "message", sourceId: m.history.compactionCutoffMessageId, sensitive: true });
+    }
+    // Keep compact tail message refs (current turn user/steer/assistant messages) instead of 60+ unchanged older IDs.
+    for (const msgId of m.history.messageIds.slice(-4)) {
       pushRef({ sourceKind: "message", sourceId: msgId, sensitive: true });
     }
     for (const mem of m.memoryCandidates) {
@@ -658,14 +793,30 @@ export class TraceStore {
       payload: m,
       sourceRefs: Array.from(taintMap.values()),
     });
+
+    this.startSpan({
+      spanId,
+      traceId: params.traceId,
+      parentSpanId: params.parentSpanId,
+      kind: "context_manifest",
+      name: `context.manifest.step_${m.stepIndex}`,
+      status: "ok",
+      startedAt: now,
+      endedAt: now,
+      sessionId: params.sessionId,
+      messageId: params.messageId,
+      summary: {
+        ...baseSummary,
+        ...(blobHash ? { manifestBlobHash: blobHash } : {}),
+      },
+    });
+
     if (blobHash) {
-      this.finishSpan({
-        spanId,
-        traceId: params.traceId,
-        status: "ok",
-        endedAt: now,
-        summaryPatch: { manifestBlobHash: blobHash },
-      });
+      this.lastManifestByTrace.set(params.traceId, { blobHash, structuralKey, stepIndex: m.stepIndex });
+      if (this.lastManifestByTrace.size > 256) {
+        const oldest = this.lastManifestByTrace.keys().next().value;
+        if (oldest) this.lastManifestByTrace.delete(oldest);
+      }
     }
     return { spanId, blobHash };
   }
@@ -756,12 +907,22 @@ export class TraceStore {
       }
     }
     this.queue.push(op);
+    this.scheduleFlush();
   }
 
   public startRun(params: StartTraceRunParams): { traceId: string; fingerprintId: string | null } {
-    const traceId = params.traceId && isValidTraceId(params.traceId) ? params.traceId : newTraceId();
+    const isFreshId = !(params.traceId && isValidTraceId(params.traceId));
+    const traceId = isFreshId ? newTraceId() : params.traceId!;
     const fp = this.getCurrentFingerprint();
     const at = params.startedAt ?? nowIso();
+    this.activeRunIds.add(traceId);
+    if (isFreshId && !this.seqByTrace.has(traceId)) {
+      this.seqByTrace.set(traceId, 0);
+      if (this.seqByTrace.size > 2048) {
+        const oldestKey = this.seqByTrace.keys().next().value;
+        if (oldestKey) this.seqByTrace.delete(oldestKey);
+      }
+    }
     this.enqueue({
       priority: "critical",
       kind: "start_run",
@@ -774,9 +935,98 @@ export class TraceStore {
     return { traceId, fingerprintId: fp?.fingerprintId ?? null };
   }
 
-  public finishRun(traceId: string, status: "ok" | "error" | "aborted" | "orphaned"): void {
+  public finishRun(traceId: string, status: "ok" | "error" | "aborted" | "orphaned", endedAt?: string): void {
     if (!isValidTraceId(traceId)) return;
-    this.enqueue({ priority: "critical", kind: "finish_run", traceId, status, at: nowIso() });
+    this.activeRunIds.delete(traceId);
+    this.lastManifestByTrace.delete(traceId);
+    this.enqueue({ priority: "critical", kind: "finish_run", traceId, status, at: endedAt ?? nowIso() });
+  }
+
+  public isRunActiveInMemory(traceId: string): boolean {
+    return this.activeRunIds.has(traceId);
+  }
+
+  /**
+   * Marks stale orphaned `running` traces (not tracked as active in-memory) as `error`
+   * with `error_code = "orphaned_running_trace"`. Performs STRICTLY ZERO writes when none are orphaned.
+   */
+  public reconcileOrphanedRunningTraces(maxAgeMs = 10 * 60_000, nowMs = Date.now()): OrphanRunningReconcileReport {
+    this.flush();
+    if (!this.db) return { checked: 0, markedOrphaned: 0, traceIds: [] };
+    const cutoffIso = new Date(nowMs - Math.max(0, maxAgeMs)).toISOString();
+    try {
+      const candidates = this.db.query<{
+        trace_id: string;
+        root_kind: string;
+        session_id: string | null;
+        message_id: string | null;
+        task_id: string | null;
+        last_at: string;
+      }, [string]>(
+        "SELECT trace_id, root_kind, session_id, message_id, task_id, last_at FROM trace_runs WHERE status = 'running' AND deleted_at IS NULL AND last_at < ?",
+      ).all(cutoffIso);
+
+      const orphaned = candidates.filter((row) => !this.activeRunIds.has(row.trace_id));
+      if (orphaned.length === 0) {
+        return { checked: candidates.length, markedOrphaned: 0, traceIds: [] };
+      }
+
+      const now = new Date(nowMs).toISOString();
+      const db = this.db;
+      const updRun = db.query("UPDATE trace_runs SET status = 'error', last_at = ? WHERE trace_id = ? AND status = 'running'");
+      const updSpans = db.query(
+        `UPDATE trace_spans
+         SET status = 'error',
+             ended_at = COALESCE(ended_at, ?),
+             error_code = COALESCE(error_code, 'orphaned_running_trace'),
+             error_class = COALESCE(error_class, 'OrphanedRunningTrace')
+         WHERE trace_id = ? AND status = 'running'`,
+      );
+      const maxSeqStmt = db.query<{ max_seq: number | null }, [string]>(
+        "SELECT MAX(event_seq) AS max_seq FROM trace_spans WHERE trace_id = ?",
+      );
+      const insOrphanSpan = db.query(
+        `INSERT OR REPLACE INTO trace_spans
+         (span_id, trace_id, parent_span_id, event_seq, kind, name, status, started_at, ended_at,
+          session_id, message_id, task_id, error_code, error_class, summary_json)
+         VALUES (?, ?, NULL, ?, 'orphan_reconciled', 'trace.orphaned_running', 'error', ?, ?, ?, ?, ?, 'orphaned_running_trace', 'OrphanedRunningTrace', ?)`,
+      );
+
+      db.transaction(() => {
+        for (const row of orphaned) {
+          updRun.run(now, row.trace_id);
+          const spanRes = updSpans.run(now, row.trace_id);
+          if (spanRes.changes === 0) {
+            const nextSeq = Number(maxSeqStmt.get(row.trace_id)?.max_seq ?? 0) + 1;
+            insOrphanSpan.run(
+              newSpanId(),
+              row.trace_id,
+              nextSeq,
+              row.last_at,
+              now,
+              row.session_id,
+              row.message_id,
+              row.task_id,
+              JSON.stringify({
+                rootKind: row.root_kind,
+                lastActiveAt: row.last_at,
+                reconciledAt: now,
+                reason: "orphaned_running_trace",
+              }),
+            );
+          }
+        }
+      })();
+
+      return {
+        checked: candidates.length,
+        markedOrphaned: orphaned.length,
+        traceIds: orphaned.map((r) => r.trace_id),
+      };
+    } catch (err) {
+      void err;
+      return { checked: 0, markedOrphaned: 0, traceIds: [] };
+    }
   }
 
   public startSpan(params: RecordSpanParams): string {
@@ -911,11 +1161,43 @@ export class TraceStore {
   public putBlob(params: PutBlobParams): string | null {
     try {
       const secrets = this.getSecrets();
-      const redacted = redactUnknown(params.payload, { extraSecrets: secrets });
+      let redactedValue: unknown;
+      let replacedCount = 0;
+
+      if (
+        params.kind === "acp_frames_ndjson"
+        && params.payload
+        && typeof params.payload === "object"
+        && !Array.isArray(params.payload)
+        && typeof (params.payload as Record<string, unknown>).ndjson === "string"
+      ) {
+        // Redact ACP NDJSON frame-by-frame without 16KB mid-JSON slicing (supports up to 512KB cleanly).
+        const { ndjson, ...rest } = params.payload as Record<string, unknown> & { ndjson: string };
+        const restRedacted = redactUnknown(rest, { extraSecrets: secrets });
+        const ndjsonRedacted = redactNdjsonLines(ndjson, { extraSecrets: secrets, maxNestedStringChars: 8_192 });
+        const boundedNdjson = Buffer.byteLength(ndjsonRedacted.value, "utf8") > MAX_STORED_NDJSON_BYTES
+          ? compactNdjsonForArchive(ndjsonRedacted.value, MAX_STORED_NDJSON_BYTES)
+          : ndjsonRedacted.value;
+        redactedValue = {
+          ...(restRedacted.value as Record<string, unknown>),
+          ndjson: boundedNdjson,
+          validLineCount: ndjsonRedacted.validLineCount,
+          ...(ndjsonRedacted.truncatedLineCount > 0 ? { truncatedStringLines: ndjsonRedacted.truncatedLineCount } : {}),
+        };
+        replacedCount = restRedacted.replacedCount + ndjsonRedacted.replacedCount;
+      } else {
+        const maxStringChars = params.kind === "wire_capture_manifest" || params.kind === "provider_error_body"
+          ? 65_536
+          : 16_384;
+        const redacted = redactUnknown(params.payload, { extraSecrets: secrets, maxStringChars });
+        redactedValue = redacted.value;
+        replacedCount = redacted.replacedCount;
+      }
+
       const serialized = JSON.stringify({
         redactionVersion: REDACTION_VERSION,
-        replacedSecrets: redacted.replacedCount,
-        data: redacted.value,
+        replacedSecrets: replacedCount,
+        data: redactedValue,
       });
       const compressed = gzipSync(Buffer.from(serialized, "utf8"));
       const blobHash = createHash("sha256").update(compressed).digest("hex");
@@ -1662,12 +1944,18 @@ export class TraceStore {
       onModelStart: (ev: KernelModelTraceStart) => {
         try {
           const active = getCurrentTraceContext();
-          const traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : active?.traceId) ?? this.startRun({
-            rootKind: ev.roleSlot === "utility" ? "learning_event" : "user_turn",
-            sessionId: ev.sessionId,
-            messageId: ev.messageId,
-            startedAt: ev.startedAt,
-          }).traceId;
+          let traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : active?.traceId) ?? null;
+          let ownsRun = false;
+          if (!traceId) {
+            traceId = this.startRun({
+              rootKind: inferSyntheticRootKind(ev),
+              sessionId: ev.sessionId,
+              messageId: ev.messageId,
+              startedAt: ev.startedAt,
+            }).traceId;
+            ownsRun = true;
+          }
+          this.syntheticModelRuns.set(ev.modelSpanId, { traceId, ownsRun, startedAtMs: Date.now() });
           this.retriesByModelSpan.set(ev.modelSpanId, []);
           this.startSpan({
             spanId: ev.modelSpanId,
@@ -1701,7 +1989,9 @@ export class TraceStore {
             },
           });
           if (ev.reservationId) this.addRef(traceId, ev.modelSpanId, "reservation", ev.reservationId);
-        } catch { /* fail-open */ }
+        } catch (err) {
+          void err; /* fail-open */
+        }
       },
 
       onProviderRetry: (ev: KernelProviderRetryEvent) => {
@@ -1709,7 +1999,10 @@ export class TraceStore {
           const list = this.retriesByModelSpan.get(ev.modelSpanId) ?? [];
           list.push(ev.detail);
           this.retriesByModelSpan.set(ev.modelSpanId, list);
-          const traceId = ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : getCurrentTraceContext()?.traceId;
+          const tracked = this.syntheticModelRuns.get(ev.modelSpanId);
+          const traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : undefined)
+            ?? getCurrentTraceContext()?.traceId
+            ?? tracked?.traceId;
           if (!traceId) return;
           this.startSpan({
             traceId,
@@ -1737,14 +2030,18 @@ export class TraceStore {
           if (ev.detail.providerRequestId) {
             this.addRef(traceId, ev.modelSpanId, "provider_request", ev.detail.providerRequestId);
           }
-        } catch { /* fail-open */ }
+        } catch (err) {
+          void err; /* fail-open */
+        }
       },
 
       onModelComplete: (ev: KernelModelTraceComplete) => {
+        const tracked = this.syntheticModelRuns.get(ev.modelSpanId);
+        const traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : undefined)
+          ?? getCurrentTraceContext()?.traceId
+          ?? tracked?.traceId;
+        const retries = this.retriesByModelSpan.get(ev.modelSpanId) ?? [];
         try {
-          const traceId = ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : getCurrentTraceContext()?.traceId;
-          const retries = this.retriesByModelSpan.get(ev.modelSpanId) ?? [];
-          this.retriesByModelSpan.delete(ev.modelSpanId);
           if (!traceId) return;
           const safeHeaders = extractWhitelistedHeaders(ev.responseHeaders, this.getSecrets());
           const captureMode = this.getDebugWireCaptureMode();
@@ -1782,14 +2079,28 @@ export class TraceStore {
           });
           if (ev.providerRequestId) this.addRef(traceId, ev.modelSpanId, "provider_request", ev.providerRequestId);
           if (ev.responseId) this.addRef(traceId, ev.modelSpanId, "provider_response", ev.responseId);
-        } catch { /* fail-open */ }
+          if (tracked?.ownsRun) {
+            this.finishRun(traceId, "ok");
+          }
+        } catch (err) {
+          void err;
+          if (tracked?.ownsRun && traceId) {
+            this.finishRun(traceId, "error");
+          }
+        } finally {
+          this.syntheticModelRuns.delete(ev.modelSpanId);
+          this.retriesByModelSpan.delete(ev.modelSpanId);
+        }
       },
 
       onModelError: (ev: KernelModelTraceError) => {
+        const tracked = this.syntheticModelRuns.get(ev.modelSpanId);
+        const traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : undefined)
+          ?? getCurrentTraceContext()?.traceId
+          ?? tracked?.traceId;
+        const retries = this.retriesByModelSpan.get(ev.modelSpanId) ?? [];
+        const finalStatus: "aborted" | "error" = ev.outcome === "aborted" ? "aborted" : "error";
         try {
-          const traceId = ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : getCurrentTraceContext()?.traceId;
-          const retries = this.retriesByModelSpan.get(ev.modelSpanId) ?? [];
-          this.retriesByModelSpan.delete(ev.modelSpanId);
           if (!traceId) return;
           const secrets = this.getSecrets();
           const safeHeaders = extractWhitelistedHeaders(ev.responseHeaders, secrets);
@@ -1836,7 +2147,7 @@ export class TraceStore {
           this.finishSpan({
             spanId: ev.modelSpanId,
             traceId,
-            status: ev.outcome === "aborted" ? "aborted" : "error",
+            status: finalStatus,
             endedAt: ev.endedAt,
             errorCode: ev.errorCode,
             errorClass: ev.errorName,
@@ -1858,8 +2169,19 @@ export class TraceStore {
             },
           });
           if (ev.providerRequestId) this.addRef(traceId, ev.modelSpanId, "provider_request", ev.providerRequestId);
+          if (tracked?.ownsRun) {
+            this.finishRun(traceId, finalStatus);
+          }
           this.flush();
-        } catch { /* fail-open */ }
+        } catch (err) {
+          void err;
+          if (tracked?.ownsRun && traceId) {
+            this.finishRun(traceId, finalStatus);
+          }
+        } finally {
+          this.syntheticModelRuns.delete(ev.modelSpanId);
+          this.retriesByModelSpan.delete(ev.modelSpanId);
+        }
       },
     };
   }
@@ -2177,11 +2499,60 @@ export class TraceStore {
     } catch { /* fail-open */ }
   }
 
+  /**
+   * Coalesces matching `start_span` + `finish_span` pairs within the same flush batch into a single
+   * `INSERT` (eliminating `SELECT` + `JSON.parse` + `UPDATE trace_spans` round-trips).
+   */
+  private coalesceBatch(batch: QueuedOp[]): QueuedOp[] {
+    const out: QueuedOp[] = [];
+    const startSpanIdxById = new Map<string, number>();
+
+    for (const op of batch) {
+      if (op.kind === "start_span") {
+        const cloned: QueuedOp = {
+          priority: op.priority,
+          kind: "start_span",
+          span: { ...op.span, summary: op.span.summary ? { ...op.span.summary } : {} },
+        };
+        startSpanIdxById.set(op.span.spanId, out.length);
+        out.push(cloned);
+        continue;
+      }
+      if (op.kind === "finish_span") {
+        const idx = startSpanIdxById.get(op.finish.spanId);
+        if (idx !== undefined) {
+          const target = out[idx];
+          if (target && target.kind === "start_span") {
+            const f = op.finish;
+            target.span.status = f.status;
+            target.span.endedAt = f.endedAt;
+            if (f.errorCode !== undefined && f.errorCode !== null) target.span.errorCode = f.errorCode;
+            if (f.errorClass !== undefined && f.errorClass !== null) target.span.errorClass = f.errorClass;
+            if (f.summaryPatch) {
+              target.span.summary = { ...(target.span.summary ?? {}), ...f.summaryPatch };
+            }
+            continue;
+          }
+        }
+      }
+      out.push(op);
+    }
+    return out;
+  }
+
   private applyBatch(batch: QueuedOp[]): boolean {
     if (!this.db || batch.length === 0) return false;
+    const coalesced = this.coalesceBatch(batch);
     try {
       const db = this.db;
       const runTx = db.transaction((ops: QueuedOp[]) => {
+        const ensuredRuns = new Set<string>();
+        const deferredLastAt = new Map<string, string>();
+        const recordLastAt = (traceId: string, at: string) => {
+          const prev = deferredLastAt.get(traceId);
+          if (!prev || at > prev) deferredLastAt.set(traceId, at);
+        };
+
         for (const op of ops) {
           switch (op.kind) {
             case "upsert_fingerprint": {
@@ -2217,22 +2588,27 @@ export class TraceStore {
                 r.clientRequestId ?? null, r.sessionId ?? null, r.messageId ?? null, r.taskId ?? null, r.taskRevision ?? null,
                 REDACTION_VERSION,
               );
+              ensuredRuns.add(r.traceId);
               break;
             }
             case "finish_run": {
               db.query("UPDATE trace_runs SET status = ?, last_at = ? WHERE trace_id = ?").run(op.status, op.at, op.traceId);
+              deferredLastAt.delete(op.traceId);
               break;
             }
             case "start_span": {
               const s = op.span;
               // Ensure parent trace_run exists even if startSpan raced startRun
-              db.query(
-                `INSERT OR IGNORE INTO trace_runs (trace_id, fingerprint_id, root_kind, root_at, last_at, status, session_id, message_id, task_id, task_revision, redaction_version, schema_version)
-                 VALUES (?, ?, 'user_turn', ?, ?, 'running', ?, ?, ?, ?, ?, 1)`,
-              ).run(
-                s.traceId, this.currentFingerprint?.fingerprintId ?? null, s.startedAt, s.startedAt,
-                s.sessionId ?? null, s.messageId ?? null, s.taskId ?? null, s.taskRevision ?? null, REDACTION_VERSION,
-              );
+              if (!ensuredRuns.has(s.traceId)) {
+                db.query(
+                  `INSERT OR IGNORE INTO trace_runs (trace_id, fingerprint_id, root_kind, root_at, last_at, status, session_id, message_id, task_id, task_revision, redaction_version, schema_version)
+                   VALUES (?, ?, 'user_turn', ?, ?, 'running', ?, ?, ?, ?, ?, 1)`,
+                ).run(
+                  s.traceId, this.currentFingerprint?.fingerprintId ?? null, s.startedAt, s.startedAt,
+                  s.sessionId ?? null, s.messageId ?? null, s.taskId ?? null, s.taskRevision ?? null, REDACTION_VERSION,
+                );
+                ensuredRuns.add(s.traceId);
+              }
               db.query(
                 `INSERT OR REPLACE INTO trace_spans
                  (span_id, trace_id, parent_span_id, event_seq, kind, name, status, started_at, ended_at,
@@ -2245,7 +2621,7 @@ export class TraceStore {
                 s.attemptId ?? null, s.operationId ?? null, s.approvalId ?? null, s.learningEventId ?? null,
                 s.errorCode ?? null, s.errorClass ?? null, JSON.stringify(s.summary ?? {}),
               );
-              db.query("UPDATE trace_runs SET last_at = ? WHERE trace_id = ?").run(s.endedAt ?? s.startedAt, s.traceId);
+              recordLastAt(s.traceId, s.endedAt ?? s.startedAt);
               break;
             }
             case "finish_span": {
@@ -2253,12 +2629,12 @@ export class TraceStore {
               const existing = db.query<{ summary_json: string }, [string]>("SELECT summary_json FROM trace_spans WHERE span_id = ?").get(f.spanId);
               if (existing) {
                 let merged: Record<string, unknown> = {};
-                try { merged = JSON.parse(existing.summary_json) as Record<string, unknown>; } catch { /* ignore */ }
+                try { merged = JSON.parse(existing.summary_json) as Record<string, unknown>; } catch (parseErr) { void parseErr; }
                 if (f.summaryPatch) merged = { ...merged, ...f.summaryPatch };
                 db.query(
                   `UPDATE trace_spans SET status = ?, ended_at = ?, error_code = COALESCE(?, error_code), error_class = COALESCE(?, error_class), summary_json = ? WHERE span_id = ?`,
                 ).run(f.status, f.endedAt, f.errorCode ?? null, f.errorClass ?? null, JSON.stringify(merged), f.spanId);
-                db.query("UPDATE trace_runs SET last_at = ? WHERE trace_id = ?").run(f.endedAt, f.traceId);
+                recordLastAt(f.traceId, f.endedAt);
               }
               break;
             }
@@ -2302,8 +2678,14 @@ export class TraceStore {
             }
           }
         }
+        if (deferredLastAt.size > 0) {
+          const updLastAt = db.query("UPDATE trace_runs SET last_at = ? WHERE trace_id = ? AND last_at < ?");
+          for (const [tid, at] of deferredLastAt) {
+            updLastAt.run(at, tid, at);
+          }
+        }
       });
-      runTx(batch);
+      runTx(coalesced);
       if (this.degraded && this.countSpoolFiles() === 0) {
         this.degraded = false;
         this.degradedReason = null;
@@ -2317,6 +2699,10 @@ export class TraceStore {
   }
 
   public flush(): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     if (this.queue.length === 0) return;
     const batch = this.queue.splice(0, this.queue.length);
     if (!this.db) {
@@ -2334,13 +2720,28 @@ export class TraceStore {
 
   public close(): void {
     if (this.closed) return;
-    if (this.flushTimer) {
-      clearInterval(this.flushTimer);
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
+    for (const [spanId, tracked] of this.syntheticModelRuns) {
+      if (tracked.ownsRun) {
+        this.finishSpan({
+          spanId,
+          traceId: tracked.traceId,
+          status: "aborted",
+          errorCode: "trace_store_closed",
+        });
+        this.finishRun(tracked.traceId, "aborted");
+      }
+    }
+    this.syntheticModelRuns.clear();
+    this.retriesByModelSpan.clear();
+    this.activeRunIds.clear();
+    this.lastManifestByTrace.clear();
     this.flush();
     this.closed = true;
-    try { this.db?.close(); } catch { /* ignore */ }
+    try { this.db?.close(); } catch (closeErr) { void closeErr; }
     this.db = null;
   }
 }
