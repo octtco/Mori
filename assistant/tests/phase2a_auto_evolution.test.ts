@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "../src/agent/orchestration/evolution_reload.ts";
+import { createSelfEvolutionTool } from "../src/agent/orchestration/self_evolution_service.ts";
 import type { DreamReport } from "../src/agent/orchestration/dreaming_service.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
@@ -113,12 +114,195 @@ function makeApp(repoRoot: string, options: {
   return app;
 }
 
+function enableDirectRoster(app: BootstrappedAssistant<any>): void {
+  app.acpCapabilityStore.getRosterSnapshot = (() => ({
+    generatedAt: new Date().toISOString(), defaultNodeId: "local", defaultAgentId: "codex", codingExecutor: "acp",
+    readyCount: 2, needsResearchAgents: [],
+    entries: [
+      { agentId: "codex", nodeId: "local", ready: true, enabled: true, roleTag: "coding", stats: { totalRuns: 0, completedRuns: 0, failedRuns: 0, pausedRuns: 0, reworkCount: 0, avgDurationMs: 0, byTaskKind: {}, lastRunAt: null } },
+      { agentId: "claude_code", nodeId: "local", ready: true, enabled: true, roleTag: "review", stats: { totalRuns: 0, completedRuns: 0, failedRuns: 0, pausedRuns: 0, reworkCount: 0, avgDurationMs: 0, byTaskKind: {}, lastRunAt: null } },
+    ],
+  })) as any;
+}
+
 afterEach(async () => {
   while (apps.length) await apps.pop()!.shutdownGracefully(1000);
   while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
 describe("Phase 2A autonomous overnight evolution", () => {
+  test("direct self-evolution run starts without blocking, defaults evidence, normalizes agents, ignores nightly caps, and reaches Inbox approval", async () => {
+    const app = makeApp(createRepo());
+    enableDirectRoster(app);
+    app.autoEvolutionRunner.updateSettings({ enabled: false, maxProposalsPerDay: 1 });
+    const today = new Date().toISOString().slice(0, 10);
+    const current = JSON.parse(app.db.getState("auto_evolution_state_v1") ?? "{}");
+    current.dailyCounts = { [today]: 1 };
+    app.db.setState("auto_evolution_state_v1", JSON.stringify(current));
+    const session = app.db.getOrCreatePrimaryBotSession();
+    const started = app.autoEvolutionRunner.startDirectProposal({
+      title: "Direct run",
+      summary: "Run a direct proposal",
+      rationale: "User requested a backend change",
+      implementerAgentId: "Codex",
+      sessionId: session.id,
+    });
+    expect(started.started).toBe(true);
+    expect(started.message).toContain("Inbox");
+    const proposal = started.proposal!;
+    expect(proposal.implementerAgentId).toBe("codex");
+    expect(proposal.reviewerAgentId).toBe("claude_code");
+    expect(proposal.evidenceRefs).toContain(`user_request:${session.id}`);
+    await started.completion;
+    expect(app.selfEvolution.getProposal(proposal.id)?.status).toBe("awaiting_approval");
+    const state = JSON.parse(app.db.getState("auto_evolution_state_v1")!);
+    expect(state.dailyCounts[today]).toBe(1);
+  });
+
+  test("direct run rejects red-line paths, concurrent runs, insufficient/same ACPs, and forbidden fallback", async () => {
+    const app = makeApp(createRepo());
+    enableDirectRoster(app);
+    const session = app.db.getOrCreatePrimaryBotSession();
+    const blocked = app.autoEvolutionRunner.startDirectProposal({ title: "Fence", summary: "Fence", rationale: "Fence", targetFiles: ["assistant/src/kernel/db.ts"], sessionId: session.id });
+    expect(blocked.started).toBe(false);
+    expect(blocked.skippedReason).toBe("path_fence_violation");
+    expect(app.selfEvolution.listProposals()).toHaveLength(0);
+
+    const sameAgent = app.autoEvolutionRunner.startDirectProposal({
+      title: "Same agent", summary: "Same", rationale: "Same",
+      implementerAgentId: "codex", reviewerAgentId: "CODEX", sessionId: session.id,
+    });
+    expect(sameAgent.started).toBe(false);
+    expect(sameAgent.skippedReason).toBe("insufficient_distinct_agents");
+
+    const direct = app.autoEvolutionRunner.startDirectProposal({ title: "One", summary: "One", rationale: "One", sessionId: session.id });
+    expect(direct.started).toBe(true);
+    const second = app.autoEvolutionRunner.startDirectProposal({ title: "Two", summary: "Two", rationale: "Two", sessionId: session.id });
+    expect(second.skippedReason).toBe("in_flight");
+    await direct.completion;
+
+    // Only 1 ready local agent -> insufficient_distinct_agents with zero new proposal writes
+    const countBefore = app.selfEvolution.listProposals().length;
+    app.acpCapabilityStore.getRosterSnapshot = (() => ({
+      generatedAt: new Date().toISOString(), defaultNodeId: "local", defaultAgentId: "codex", codingExecutor: "acp",
+      readyCount: 1, needsResearchAgents: [],
+      entries: [
+        { agentId: "codex", nodeId: "local", ready: true, enabled: true, roleTag: "coding", stats: { totalRuns: 0, completedRuns: 0, failedRuns: 0, pausedRuns: 0, reworkCount: 0, avgDurationMs: 0, byTaskKind: {}, lastRunAt: null } },
+      ],
+    })) as any;
+    const singleAgent = app.autoEvolutionRunner.startDirectProposal({ title: "Only one", summary: "One", rationale: "One", sessionId: session.id });
+    expect(singleAgent.started).toBe(false);
+    expect(singleAgent.skippedReason).toBe("insufficient_distinct_agents");
+    expect(app.selfEvolution.listProposals().length).toBe(countBefore);
+
+    await expect(app.toolGateway.invoke("self_evolution_manage", { action: "run", title: "Bad", summary: "Bad", rationale: "Bad", allowSameAgentFallback: false }, { sessionId: session.id, channel: "native", contextDataClasses: ["personal"] })).resolves.toMatchObject({ execution: { status: "failed" } });
+  });
+
+  test("self_evolution_manage run works via ToolGateway and returns immediately while background pipeline reaches Inbox", async () => {
+    const app = makeApp(createRepo());
+    enableDirectRoster(app);
+    const session = app.db.getOrCreatePrimaryBotSession();
+    const invoked = await app.toolGateway.invoke(
+      "self_evolution_manage",
+      { action: "run", title: "Gateway direct", summary: "Gateway direct", rationale: "User requested directly in chat" },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(invoked.execution.status).toBe("completed");
+    const out = invoked.execution.result as { started: boolean; proposal?: { id: string }; message?: string };
+    expect(out.started).toBe(true);
+    expect(out.proposal?.id).toBeTruthy();
+    expect(out.message).toContain("Inbox");
+
+    // Wait deterministically for inFlight pipeline to settle
+    while (app.autoEvolutionRunner.getSettingsSnapshot().inFlight) {
+      await Bun.sleep(10);
+    }
+    expect(app.selfEvolution.getProposal(out.proposal!.id)?.status).toBe("awaiting_approval");
+
+    let captured: any = null;
+    const tool = createSelfEvolutionTool(app.selfEvolution, {
+      startDirectProposal: (input) => {
+        captured = input;
+        return { started: true, message: "started", completion: Promise.resolve({ started: true }) };
+      },
+    });
+    const result = await tool.execute({ action: "run", title: "Tool direct", summary: "Tool direct", rationale: "Tool direct" }, { sessionId: session.id, idempotencyKey: "direct-tool" });
+    expect((result.output as { started: boolean }).started).toBe(true);
+    expect(captured.evidenceRefs).toEqual([`user_request:${session.id}`]);
+    expect(captured.sessionId).toBe(session.id);
+  });
+
+  test("existing draft auto-run REST endpoint returns 202 by default, 200 when awaited, and rejects non-draft or missing proposals", async () => {
+    const app = makeApp(createRepo());
+    enableDirectRoster(app);
+    const session = app.db.getOrCreatePrimaryBotSession();
+    const deps = { db: app.db, selfEvolution: app.selfEvolution, autoEvolutionRunner: app.autoEvolutionRunner } as any;
+
+    const draftAsync = app.selfEvolution.createProposal({ title: "REST async", summary: "REST async", rationale: "REST async", evidenceRefs: ["trace:rest_async"], sessionId: session.id });
+    const res202 = await handleApiRequest(new Request(`http://localhost/api/evolution/proposals/${draftAsync.id}/auto-run`, { method: "POST" }), new URL(`http://localhost/api/evolution/proposals/${draftAsync.id}/auto-run`), deps);
+    expect(res202.status).toBe(202);
+    while (app.autoEvolutionRunner.getSettingsSnapshot().inFlight) {
+      await Bun.sleep(10);
+    }
+    expect(app.selfEvolution.getProposal(draftAsync.id)?.status).toBe("awaiting_approval");
+
+    // Non-draft proposal must be rejected with 400
+    const nonDraft = await handleApiRequest(new Request(`http://localhost/api/evolution/proposals/${draftAsync.id}/auto-run`, { method: "POST" }), new URL(`http://localhost/api/evolution/proposals/${draftAsync.id}/auto-run`), deps);
+    expect(nonDraft.status).toBe(400);
+
+    const draftSync = app.selfEvolution.createProposal({ title: "REST sync", summary: "REST sync", rationale: "REST sync", evidenceRefs: ["trace:rest_sync"], sessionId: session.id });
+    const res200 = await handleApiRequest(new Request(`http://localhost/api/evolution/proposals/${draftSync.id}/auto-run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ awaitCompletion: true }) }), new URL(`http://localhost/api/evolution/proposals/${draftSync.id}/auto-run`), deps);
+    expect(res200.status).toBe(200);
+    expect(app.selfEvolution.getProposal(draftSync.id)?.status).toBe("awaiting_approval");
+
+    const missing = await handleApiRequest(new Request("http://localhost/api/evolution/proposals/evo_missing/auto-run", { method: "POST" }), new URL("http://localhost/api/evolution/proposals/evo_missing/auto-run"), deps);
+    expect(missing.status).toBe(404);
+  });
+
+  test("work_session spawn with evolutionProposalId binds managed evo worktree, pins local node, and rejects invalid/unprepared/remote targets", async () => {
+    const app = makeApp(createRepo());
+    const session = app.db.getOrCreatePrimaryBotSession();
+    const draft = app.selfEvolution.createProposal({
+      title: "Manual evo worktree",
+      summary: "Bind worktree cleanly",
+      rationale: "Avoid nested worktrees",
+      evidenceRefs: ["trace:manual_wt"],
+      implementerAgentId: "codex",
+      sessionId: session.id,
+    });
+
+    // Draft (not yet prepared) must be rejected
+    const unprepared = await app.toolGateway.invoke(
+      "work_session",
+      { action: "spawn", title: "Edit evo", goal: "Edit", profile: "coding", evolutionProposalId: draft.id },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(unprepared.execution.status).toBe("failed");
+
+    // Prepare worktree -> binding succeeds and sets taskSpec.worktreePath + cwd to managed evo worktree
+    const prepared = app.selfEvolution.prepareWorktree(draft.id);
+    const remoteAttempt = await app.toolGateway.invoke(
+      "work_session",
+      { action: "spawn", title: "Remote evo", goal: "Edit", profile: "coding", evolutionProposalId: draft.id, nodeId: "mac-studio", nodePolicy: "pinned_node" },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(remoteAttempt.execution.status).toBe("failed");
+
+    const bound = await app.toolGateway.invoke(
+      "work_session",
+      { action: "spawn", title: "Edit evo", goal: "Edit", profile: "coding", evolutionProposalId: draft.id },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+    );
+    expect(bound.execution.status).toBe("completed");
+    const workSessionId = (bound.execution.result as { workSessionId: string }).workSessionId;
+    const detail = app.workSessions.getWorkSessionDetail(workSessionId);
+    const taskSpec = JSON.parse(detail.session.taskSpecJson ?? "{}") as { cwd?: string; worktreePath?: string; nodeId?: string; nodePolicy?: string };
+    expect(taskSpec.worktreePath).toBe(path.resolve(prepared.worktreePath!));
+    expect(taskSpec.cwd).toBe(path.resolve(prepared.worktreePath!));
+    expect(taskSpec.nodeId).toBe("local");
+    expect(taskSpec.nodePolicy).toBe("local");
+  });
+
   test("runs implement -> verify -> independent review and stops at Inbox approval", async () => {
     const app = makeApp(createRepo());
     const result = await app.autoEvolutionRunner.processDreamReport(report());

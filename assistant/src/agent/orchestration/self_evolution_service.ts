@@ -928,6 +928,31 @@ export class SelfEvolutionService {
     return found ? cloneProposal(found) : null;
   }
 
+  public assignAgents(proposalId: string, agents: { implementerAgentId: string; reviewerAgentId: string }): SelfEvolutionProposal {
+    const proposal = this.requireProposal(proposalId);
+    if (proposal.status !== "draft") {
+      throw new Error(`Cannot assign agents while proposal '${proposalId}' is in status '${proposal.status}' (must be 'draft').`);
+    }
+    const implementerAgentId = typeof agents.implementerAgentId === "string" ? agents.implementerAgentId.trim() : "";
+    const reviewerAgentId = typeof agents.reviewerAgentId === "string" ? agents.reviewerAgentId.trim() : "";
+    if (!implementerAgentId || !reviewerAgentId) throw new Error("Both implementerAgentId and reviewerAgentId are required.");
+    if (implementerAgentId.toLowerCase() === reviewerAgentId.toLowerCase()) {
+      throw new Error("implementerAgentId and reviewerAgentId must differ.");
+    }
+    proposal.implementerAgentId = implementerAgentId;
+    proposal.reviewerAgentId = reviewerAgentId;
+    proposal.updatedAt = this.nowIso();
+    this.saveProposals();
+    return cloneProposal(proposal);
+  }
+
+  public resolveActiveWorktreePath(proposalId: string): string | null {
+    const proposal = this.proposals.get(proposalId);
+    if (!proposal || (proposal.status !== "implementing" && proposal.status !== "reviewing")) return null;
+    if (!proposal.worktreePath || !this.isManagedWorktreePath(proposal.worktreePath) || !fs.existsSync(proposal.worktreePath)) return null;
+    return path.resolve(proposal.worktreePath);
+  }
+
   public findProposalByApprovalId(approvalId: string): SelfEvolutionProposal | null {
     for (const proposal of this.proposals.values()) {
       if (proposal.approvalId === approvalId) return cloneProposal(proposal);
@@ -1990,6 +2015,7 @@ const TOOL_ALLOWED_ACTIONS = [
   "list",
   "get",
   "create",
+  "run",
   "prepare_worktree",
   "verify",
   "record_review",
@@ -1997,12 +2023,37 @@ const TOOL_ALLOWED_ACTIONS = [
   "reject",
 ] as const;
 
-export function createSelfEvolutionTool(service: SelfEvolutionService): ToolHandler {
+export interface DirectEvolutionRunToolInput {
+  proposalId?: string;
+  title?: string;
+  summary?: string;
+  rationale?: string;
+  category?: SelfEvolutionCategory;
+  targetFiles?: string[];
+  evidenceRefs?: string[];
+  implementerAgentId?: string;
+  reviewerAgentId?: string;
+  sessionId?: string;
+}
+
+export interface DirectEvolutionStartResult {
+  started: boolean;
+  proposal?: SelfEvolutionProposal;
+  skippedReason?: string;
+  error?: string;
+  message?: string;
+  completion?: Promise<unknown>;
+}
+
+export function createSelfEvolutionTool(
+  service: SelfEvolutionService,
+  options?: { startDirectProposal?: (input: DirectEvolutionRunToolInput) => DirectEvolutionStartResult },
+): ToolHandler {
   return {
     descriptor: {
       name: "self_evolution_manage",
       description:
-        "管理隔离的自进化代码提案（只允许在 allowlist 区域内创建、准备工作区、校验、记录跨模型评审、发起人工 Inbox 审批或驳回）。严禁直接合入主仓库：合并代码必须经由人工 Inbox 审批并由宿主控制面触发，本工具不提供 apply/merge 动作。",
+        "管理隔离的自进化代码提案。用户要求修改自身后端代码时，优先使用 action=run，一键在后台隔离 worktree 中完成实现、验证与独立评审，通过后自动推入 Inbox 等待人工审批。严禁直接合入主仓库，本工具不提供 apply/merge/approve 动作。",
       parameters: {
         type: "object",
         required: ["action"],
@@ -2011,7 +2062,7 @@ export function createSelfEvolutionTool(service: SelfEvolutionService): ToolHand
           action: {
             type: "string",
             enum: TOOL_ALLOWED_ACTIONS,
-            description: "执行动作：list | get | create | prepare_worktree | verify | record_review | request_approval | reject。",
+            description: "执行动作：list | get | create | run | prepare_worktree | verify | record_review | request_approval | reject。用户要求修改自身代码时优先使用 run。",
           },
           proposalId: {
             type: "string",
@@ -2133,6 +2184,38 @@ export function createSelfEvolutionTool(service: SelfEvolutionService): ToolHand
           sessionId: ctx.sessionId,
         });
         return { output: { proposal }, dataClass: "personal" };
+      }
+
+      if (action === "run") {
+        if ((args as Record<string, unknown>).allowSameAgentFallback !== undefined) {
+          throw new Error("'allowSameAgentFallback' is forbidden in self_evolution_manage; an independent reviewer is required.");
+        }
+        if (!options?.startDirectProposal) throw new Error("Direct self-evolution runner is unavailable.");
+        const proposalId = typeof args.proposalId === "string" && args.proposalId.trim() ? args.proposalId.trim() : undefined;
+        const title = typeof args.title === "string" && args.title.trim() ? args.title.trim() : undefined;
+        const summary = typeof args.summary === "string" && args.summary.trim() ? args.summary.trim() : undefined;
+        const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : undefined;
+        if (!proposalId && (!title || !summary || !rationale)) {
+          throw new Error("action='run' requires title, summary, and rationale when proposalId is omitted.");
+        }
+        const evidenceRefs = Array.isArray(args.evidenceRefs)
+          ? args.evidenceRefs.map(String).map((value) => value.trim()).filter(Boolean)
+          : [];
+        const result = options.startDirectProposal({
+          proposalId,
+          title,
+          summary,
+          rationale,
+          category: isSelfEvolutionCategory(args.category) ? args.category : undefined,
+          targetFiles: Array.isArray(args.targetFiles) ? args.targetFiles.map(String) : undefined,
+          evidenceRefs: evidenceRefs.length > 0 ? evidenceRefs : [`user_request:${ctx.sessionId}`],
+          implementerAgentId: typeof args.implementerAgentId === "string" ? args.implementerAgentId : undefined,
+          reviewerAgentId: typeof args.reviewerAgentId === "string" ? args.reviewerAgentId : undefined,
+          sessionId: ctx.sessionId,
+        });
+        result.completion?.catch(() => undefined);
+        const { completion: _completion, ...immediate } = result;
+        return { output: immediate, dataClass: "personal" };
       }
 
       if (action === "prepare_worktree") {

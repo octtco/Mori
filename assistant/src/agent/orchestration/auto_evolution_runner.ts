@@ -4,6 +4,7 @@ import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore, AcpRosterEntry } 
 import type { DreamEvolutionProposalDraft, DreamReport, DreamingService } from "./dreaming_service.ts";
 import {
   SelfEvolutionService,
+  type SelfEvolutionCategory,
   type SelfEvolutionProposal,
   validateEvolutionPatchPaths,
 } from "./self_evolution_service.ts";
@@ -52,6 +53,31 @@ export interface AutoEvolutionReviewerResult {
   workSessionId?: string;
 }
 
+export interface DirectEvolutionRunInput {
+  proposalId?: string;
+  title?: string;
+  summary?: string;
+  rationale?: string;
+  category?: SelfEvolutionCategory;
+  targetFiles?: string[];
+  evidenceRefs?: string[];
+  implementerAgentId?: string;
+  reviewerAgentId?: string;
+  sessionId?: string;
+}
+
+export interface DirectEvolutionPipelineResult {
+  started: boolean;
+  proposal?: SelfEvolutionProposal;
+  skippedReason?: "restore_paused" | "in_flight" | "path_fence_violation" | "insufficient_distinct_agents" | "invalid_proposal_state";
+  error?: string;
+  message?: string;
+}
+
+export interface DirectEvolutionStartResult extends DirectEvolutionPipelineResult {
+  completion?: Promise<DirectEvolutionPipelineResult>;
+}
+
 export interface AutoEvolutionRunnerDeps {
   db: KernelDatabase;
   selfEvolution: SelfEvolutionService;
@@ -61,8 +87,8 @@ export interface AutoEvolutionRunnerDeps {
     implementerAgentId: string;
     reviewerAgentId: string;
   } | null;
-  implementerRunner: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionImplementerResult>;
-  reviewerRunner: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionReviewerResult>;
+  implementerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionImplementerResult>;
+  reviewerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionReviewerResult>;
   now?: () => Date;
 }
 
@@ -217,6 +243,188 @@ export class AutoEvolutionRunner {
     }, now);
     this.db.setState(AUTO_EVOLUTION_STATE_KEY, JSON.stringify(next));
     return cloneState(next);
+  }
+
+  public startDirectProposal(input: DirectEvolutionRunInput): DirectEvolutionStartResult {
+    if (this.db.getState("restore_paused") === "true") {
+      return { started: false, skippedReason: "restore_paused", error: "Database restore is paused; direct self-evolution is unavailable." };
+    }
+    if (this.inFlight) {
+      return { started: false, skippedReason: "in_flight", error: "Another self-evolution pipeline is already running." };
+    }
+
+    const providedSessionId = input.sessionId?.trim() || "";
+    const existing = input.proposalId ? this.selfEvolution.getProposal(input.proposalId) : null;
+    if (input.proposalId && !existing) {
+      return { started: false, skippedReason: "invalid_proposal_state", error: `Self-evolution proposal not found: ${input.proposalId}` };
+    }
+    if (existing && existing.status !== "draft") {
+      return { started: false, skippedReason: "invalid_proposal_state", error: `Proposal '${existing.id}' must be in draft status.` };
+    }
+
+    const requestedTargetFiles = Array.isArray(input.targetFiles) ? input.targetFiles : [];
+    const effectiveTargetFiles = requestedTargetFiles.length > 0 ? requestedTargetFiles : (existing?.targetFiles ?? []);
+    if (effectiveTargetFiles.length > 0) {
+      const fence = validateEvolutionPatchPaths(effectiveTargetFiles);
+      if (!fence.allowed) {
+        return {
+          started: false,
+          skippedReason: "path_fence_violation",
+          error: fence.violations.map((v) => `${v.rawPath} (${v.code}: ${v.reason})`).join("; "),
+        };
+      }
+    }
+
+    const roster = this.acpCapabilityStore.getRosterSnapshot();
+    const ready = roster.entries.filter((entry) => entry.ready && entry.enabled && entry.nodeId === "local");
+    const implementerRequested = typeof input.implementerAgentId === "string" && input.implementerAgentId.trim()
+      ? input.implementerAgentId.trim() : existing?.implementerAgentId?.trim() || "";
+    const reviewerRequested = typeof input.reviewerAgentId === "string" && input.reviewerAgentId.trim()
+      ? input.reviewerAgentId.trim() : existing?.reviewerAgentId?.trim() || "";
+    if (implementerRequested && reviewerRequested && implementerRequested.toLowerCase() === reviewerRequested.toLowerCase()) {
+      return { started: false, skippedReason: "insufficient_distinct_agents", error: "Implementer and reviewer agents must be distinct." };
+    }
+    const findReady = (id: string) => ready.find((entry) => entry.agentId.toLowerCase() === id.toLowerCase());
+    const readyImplementer = implementerRequested ? findReady(implementerRequested) : undefined;
+    const readyReviewer = reviewerRequested ? findReady(reviewerRequested) : undefined;
+    if ((implementerRequested && !readyImplementer) || (reviewerRequested && !readyReviewer)) {
+      return { started: false, skippedReason: "insufficient_distinct_agents", error: "Specified ACP agent is not ready, enabled, and local." };
+    }
+
+    const draft = {
+      title: input.title ?? existing?.title ?? "",
+      summary: input.summary ?? existing?.summary ?? "",
+      rationale: input.rationale ?? existing?.rationale ?? "",
+      category: input.category ?? existing?.category ?? "agent_code_fix",
+      evidenceRefs: input.evidenceRefs && input.evidenceRefs.length > 0
+        ? input.evidenceRefs
+        : (existing?.evidenceRefs ?? [`user_request:${providedSessionId || "direct_run"}`]),
+      suggestedFiles: effectiveTargetFiles,
+    } as DreamEvolutionProposalDraft;
+    let pair: { implementerAgentId: string; reviewerAgentId: string } | null = null;
+    if (readyImplementer || readyReviewer) {
+      const ranked = [...ready].sort((a, b) => agentScore(b, draft.category) - agentScore(a, draft.category) || a.agentId.localeCompare(b.agentId));
+      const implementer = readyImplementer?.agentId
+        || ranked.find((entry) => entry.agentId.toLowerCase() !== (readyReviewer?.agentId ?? "").toLowerCase())?.agentId
+        || "";
+      const reviewer = readyReviewer?.agentId
+        || ranked.find((entry) => entry.agentId.toLowerCase() !== implementer.toLowerCase())?.agentId
+        || "";
+      if (implementer && reviewer && implementer.toLowerCase() !== reviewer.toLowerCase()) pair = { implementerAgentId: implementer, reviewerAgentId: reviewer };
+    } else {
+      pair = this.selectAgentPairHook?.(draft, roster) ?? chooseAgentPair(draft, roster);
+    }
+    const canonicalImplementer = pair ? findReady(pair.implementerAgentId)?.agentId : undefined;
+    const canonicalReviewer = pair ? findReady(pair.reviewerAgentId)?.agentId : undefined;
+    if (
+      !canonicalImplementer
+      || !canonicalReviewer
+      || canonicalImplementer.toLowerCase() === canonicalReviewer.toLowerCase()
+    ) {
+      return { started: false, skippedReason: "insufficient_distinct_agents", error: "At least two distinct ready local ACP agents are required." };
+    }
+    pair = { implementerAgentId: canonicalImplementer, reviewerAgentId: canonicalReviewer };
+
+    const sessionId = providedSessionId || this.db.getOrCreatePrimaryBotSession().id;
+    let proposal: SelfEvolutionProposal;
+    try {
+      proposal = existing
+        ? this.selfEvolution.assignAgents(existing.id, pair)
+        : this.selfEvolution.createProposal({
+            title: draft.title,
+            summary: draft.summary,
+            rationale: draft.rationale,
+            category: draft.category,
+            evidenceRefs: draft.evidenceRefs,
+            implementerAgentId: pair.implementerAgentId,
+            reviewerAgentId: pair.reviewerAgentId,
+            targetFiles: effectiveTargetFiles,
+            sessionId,
+          });
+    } catch (error) {
+      return { started: false, skippedReason: "invalid_proposal_state", error: error instanceof Error ? error.message : String(error) };
+    }
+
+    this.inFlight = true;
+    const startedAt = this.now().toISOString();
+    this.db.appendAuditEvent({
+      eventType: "evolution.direct_run_started", actor: "user", dataClass: "public", sessionId,
+      payload: { proposalId: proposal.id, implementerAgentId: pair.implementerAgentId, reviewerAgentId: pair.reviewerAgentId },
+    });
+    const completion = this.executeDirectPipeline(proposal, sessionId).finally(() => {
+      this.inFlight = false;
+      const finishedAt = this.now().toISOString();
+      try {
+        this.db.appendAuditEvent({
+          eventType: "evolution.direct_run_finished", actor: "system", dataClass: "public", sessionId,
+          payload: { proposalId: proposal.id, startedAt, finishedAt },
+        });
+      } catch (auditErr) {
+        // Ignore audit write failure if database closed during shutdown.
+        void auditErr;
+      }
+    });
+    completion.catch(() => undefined);
+    return {
+      started: true,
+      proposal,
+      message: `已在后台隔离 worktree 启动自进化提案 ${proposal.id}（实现者 ${pair.implementerAgentId}，独立评审者 ${pair.reviewerAgentId}），通过验证与跨模型评审后将自动推入 Inbox 等待人工审批。`,
+      completion,
+    };
+  }
+
+  private async executeDirectPipeline(proposal: SelfEvolutionProposal, sessionId: string): Promise<DirectEvolutionPipelineResult> {
+    let summary = "";
+    try {
+      const prepared = this.selfEvolution.prepareWorktree(proposal.id);
+      const implement = await this.implementerRunner(prepared, prepared.worktreePath!, { ignoreBackgroundPause: true });
+      if (!implement.ok) {
+        const reason = implement.error || "Direct implementer failed.";
+        this.selfEvolution.rejectProposal(proposal.id, reason);
+        summary = `主动自进化实现失败：${reason}`;
+        this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
+        return { started: true, proposal: this.selfEvolution.getProposal(proposal.id) ?? proposal, message: summary, error: reason };
+      }
+      const verified = await this.selfEvolution.verifyWorktree(proposal.id);
+      if (verified.status !== "reviewing" || !verified.verifyPassed) {
+        const reason = verified.failureReason || "Evolution verification failed.";
+        this.selfEvolution.rejectProposal(proposal.id, reason);
+        summary = `主动自进化验证失败：${reason}`;
+        this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
+        return { started: true, proposal: this.selfEvolution.getProposal(proposal.id) ?? verified, message: summary, error: reason };
+      }
+      const review = await this.reviewerRunner(verified, verified.worktreePath!, { ignoreBackgroundPause: true });
+      const reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
+        reviewerAgentId: proposal.reviewerAgentId!, verdict: review.verdict, summary: review.summary || "Malformed review output.",
+        findings: review.findings, workSessionId: review.workSessionId,
+      });
+      if (review.verdict === "approved") {
+        const approved = this.selfEvolution.requestMergeApproval(proposal.id, sessionId).proposal;
+        summary = `提案 ${proposal.id} 已进入人工 Inbox 审批。`;
+        this.dreamingService.enqueueTailNotice({ id: `direct_evo_approval_${proposal.id}`, source: "evolution", text: summary });
+        return { started: true, proposal: approved, message: summary };
+      }
+      const reviewSummary = (reviewed.crossReview?.findings ?? []).slice(0, 2).join("；") || reviewed.crossReview?.summary || "独立评审未通过";
+      const rejected = this.selfEvolution.rejectProposal(proposal.id, `独立评审要求修改：${reviewSummary}`);
+      summary = `提案 ${proposal.id} 被评审要求修改并已清理工作树。`;
+      this.dreamingService.enqueueTailNotice({ id: `direct_evo_changes_${proposal.id}`, source: "evolution", text: `主动自进化 ${proposal.id} 需要修改：${reviewSummary}` });
+      return { started: true, proposal: rejected, message: summary };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      try { this.selfEvolution.rejectProposal(proposal.id, message); } catch (cleanupError) { void cleanupError; }
+      summary = `主动自进化失败：${message}`;
+      this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
+      return { started: true, proposal: this.selfEvolution.getProposal(proposal.id) ?? proposal, error: message, message: summary };
+    } finally {
+      try {
+        const state = parseState(this.db.getState(AUTO_EVOLUTION_STATE_KEY), this.now());
+        const next = pruneState({ ...state, lastRunAt: this.now().toISOString(), lastSummary: summary }, this.now());
+        this.db.setState(AUTO_EVOLUTION_STATE_KEY, JSON.stringify(next));
+      } catch (stateErr) {
+        // Ignore state persistence failure if database closed during shutdown.
+        void stateErr;
+      }
+    }
   }
 
   public async processDreamReport(report: DreamReport): Promise<AutoEvolutionRunnerResult> {

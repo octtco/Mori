@@ -740,18 +740,21 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     env,
     disableBackgroundTimers: overrides.disableBackgroundTimers,
   });
-  const defaultAutoEvolutionImplementerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string): Promise<AutoEvolutionImplementerResult> => {
+  const defaultAutoEvolutionImplementerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: { ignoreBackgroundPause?: boolean }): Promise<AutoEvolutionImplementerResult> => {
     try {
       const spawned = workSessions.spawnWorkSession({
         parentSessionId: null,
         title: `实现自进化提案：${proposal.title}`,
-        goal: `在 ${worktreePath} 中实现自进化提案。只修改目标文件 ${proposal.targetFiles.join(", ")}，完成后必须提交 git commit。提案摘要：${proposal.summary}。依据：${proposal.rationale}`,
+        goal: proposal.targetFiles.length > 0
+          ? `在 ${worktreePath} 中实现自进化提案。优先修改这些目标文件：${proposal.targetFiles.join(", ")}。完成后必须提交 git commit。提案摘要：${proposal.summary}。依据：${proposal.rationale}`
+          : `在 ${worktreePath} 中实现自进化提案。请严格在允许的后端源码与测试目录内定位并修改，禁止触碰 assistant/src/kernel/*、assistant/tests/arch_guard.test.ts、assistant/scripts/verify.ts、docs/doc.zip、docs/doc/* 等受保护路径。完成后必须提交 git commit。提案摘要：${proposal.summary}。依据：${proposal.rationale}`,
         dataClass: "personal",
         profile: "coding",
         executor: proposal.implementerAgentId as WorkExecutorChoice,
         acpAgentId: proposal.implementerAgentId,
         cwd: worktreePath,
         worktreePath,
+        ignoreBackgroundPause: runOptions?.ignoreBackgroundPause === true,
         nodeId: "local",
         nodePolicy: "local",
         allowRestrictedModelEgress: false,
@@ -767,7 +770,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   };
-  const defaultAutoEvolutionReviewerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string): Promise<AutoEvolutionReviewerResult> => {
+  const defaultAutoEvolutionReviewerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: { ignoreBackgroundPause?: boolean }): Promise<AutoEvolutionReviewerResult> => {
     try {
       const spawned = workSessions.spawnWorkSession({
         parentSessionId: null,
@@ -779,6 +782,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         acpAgentId: proposal.reviewerAgentId,
         cwd: worktreePath,
         worktreePath,
+        ignoreBackgroundPause: runOptions?.ignoreBackgroundPause === true,
         nodeId: "local",
         nodePolicy: "local",
         allowRestrictedModelEgress: false,
@@ -826,6 +830,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     postMergeHealthCheck: overrides.selfEvolutionPostMergeHealthCheck ?? createDefaultPostMergeHealthCheck({ repoRoot, env }),
     getDynamicSecrets,
   });
+  workSessions.setEvolutionWorktreeResolver((proposalId) => selfEvolution.resolveActiveWorktreePath(proposalId));
   const autoEvolutionRunner = new AutoEvolutionRunner({
     db,
     selfEvolution,
@@ -836,7 +841,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     reviewerRunner: overrides.autoEvolutionReviewerRunner ?? defaultAutoEvolutionReviewerRunner,
   });
   toolGateway.registerTool(createWorkDistillationTool(workDistillation));
-  toolGateway.registerTool(createSelfEvolutionTool(selfEvolution));
+  toolGateway.registerTool(createSelfEvolutionTool(selfEvolution, {
+    startDirectProposal: (input) => autoEvolutionRunner.startDirectProposal(input),
+  }));
   const orchestrator = new CompanionOrchestrator(
     db, toolGateway, runtime, workSessions,
     (approvalId) => { acpExecutor.resolvePermission(approvalId, "cancelled"); },

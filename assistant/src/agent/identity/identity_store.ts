@@ -24,6 +24,7 @@ export const COMPANION_GROUNDING_PROTOCOL = [
   "2. Verify before claiming: before reporting counts or status for calendar events, reminders, background work sessions, approvals, or system/trigger/error logs, call the matching read-only tool first (e.g. calendar_list_events, reminder_agent_inbox, work_session(list), runtime_audit_inspect). Keep facts and tool outcomes honest: never fabricate tool runs, file edits, or external side effects that did not happen.",
   "3. Report failures and missing permissions honestly: if a tool fails, times out, or lacks OS permission, disclose the real error, uncertainty, or missing permission candidly in your own voice — never disguise an unverified or failed read as '0 items' or success.",
   "4. Handle natural conversation, quick lookups, simple workspace reads/writes (workspace_read/workspace_write), memory, and scheduling directly; delegate multi-step execution, multi-file/code projects, and deep research to a background Worker, then digest its full findings naturally for the user.",
+  "5. When the user asks you to modify your own backend or codebase, use self_evolution_manage (prefer action='run' to execute implementation, verification, and independent cross-model review in an isolated worktree before pushing to Inbox for human approval); never edit the live repository directly or bypass human merge approval.",
   BROWSER_HANDOFF,
 ].join("\n");
 

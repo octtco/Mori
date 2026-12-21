@@ -289,6 +289,7 @@ export class WorkSessionManager {
   private ownerGeneration = 1;
   private executor: TaskExecutor;
   private onWorkCompleted?: (outcome: WorkCompletionOutcome) => void;
+  private evolutionWorktreeResolver?: (proposalId: string) => string | null;
 
   constructor(
     private readonly db: KernelDatabase, private readonly sideEffects: SideEffectLedger, private readonly runtime: AssistantRuntime,
@@ -312,6 +313,7 @@ export class WorkSessionManager {
 
   public setTaskExecutor(executor: TaskExecutor): void { this.executor = executor; }
   public setOnWorkCompleted(callback: ((outcome: WorkCompletionOutcome) => void) | undefined): void { this.onWorkCompleted = callback; }
+  public setEvolutionWorktreeResolver(resolver: ((proposalId: string) => string | null) | undefined): void { this.evolutionWorktreeResolver = resolver; }
   private notifyWorkCompleted(outcome: WorkCompletionOutcome): void {
     if (!this.onWorkCompleted) return;
     try {
@@ -609,11 +611,12 @@ export class WorkSessionManager {
     nodeId?: string | null;
     nodePolicy?: NodeExecutionPolicy;
     worktreePath?: string | null;
+    ignoreBackgroundPause?: boolean;
     callerScope?: ChannelDataScope;
     fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
-    if (this.db.getState("pause_all_background") === "true") throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
+    if (this.db.getState("pause_all_background") === "true" && params.ignoreBackgroundPause !== true) throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
     if (params.nodePolicy !== undefined && !VALID_NODE_POLICIES.has(params.nodePolicy)) {
       throw new Error(`Invalid nodePolicy: ${String(params.nodePolicy)}`);
     }
@@ -2252,6 +2255,7 @@ export class WorkSessionManager {
               executor: { type: "string", enum: ["internal", "acp", "agy", "claude_code", "codex", "opencode", "pi", "custom"] },
               acpAgentId: { type: "string", enum: ["agy", "claude_code", "codex", "opencode", "pi", "custom"] },
               cwd: { type: "string", maxLength: 300 },
+              evolutionProposalId: { type: "string", minLength: 3, maxLength: 80, description: "可选：绑定到已有自进化提案的隔离 worktree，仅允许 implementing/reviewing 状态的受管 evo worktree，防止嵌套 worktree。" },
               handoffFromWorkSessionId: { type: "string", minLength: 3, maxLength: 80, description: "可选：跨 Worker 交接的源 workSessionId，系统将自动注入其 worktree/产物/结论摘要。" },
               nodeId: { type: "string", minLength: 1, maxLength: 80, description: "目标执行节点 ID（默认 local）。" },
               nodePolicy: { type: "string", enum: ["local", "any_online", "pinned_node"], description: "多设备节点路由策略（默认 local）。" },
@@ -2300,6 +2304,17 @@ export class WorkSessionManager {
               : undefined;
             const nodeId = typeof args.nodeId === "string" && args.nodeId.trim() ? args.nodeId.trim() : undefined;
             const nodePolicy = typeof args.nodePolicy === "string" ? (args.nodePolicy as NodeExecutionPolicy) : undefined;
+            const evolutionProposalId = typeof args.evolutionProposalId === "string" && args.evolutionProposalId.trim()
+              ? args.evolutionProposalId.trim() : undefined;
+            let evolutionWorktreePath: string | undefined;
+            if (evolutionProposalId) {
+              if ((nodeId && nodeId !== "local") || (nodePolicy && nodePolicy !== "local")) {
+                throw new Error("Evolution proposal worktrees can only execute on the local node.");
+              }
+              if (!this.evolutionWorktreeResolver) throw new Error("Evolution worktree resolver is unavailable.");
+              evolutionWorktreePath = this.evolutionWorktreeResolver(evolutionProposalId) ?? undefined;
+              if (!evolutionWorktreePath) throw new Error(`Evolution proposal '${evolutionProposalId}' has no active managed worktree.`);
+            }
             const { workSession, completion } = this.spawnWorkSession({
               parentSessionId: ctx.sessionId, title, goal,
               projectId: typeof args.projectId === "string" ? args.projectId : undefined,
@@ -2308,10 +2323,11 @@ export class WorkSessionManager {
               profile: args.profile === "coding" ? "coding" : "general",
               executor: typeof args.executor === "string" && VALID_EXECUTOR_CHOICES.has(args.executor) ? (args.executor as WorkExecutorChoice) : undefined,
               acpAgentId: typeof args.acpAgentId === "string" ? args.acpAgentId : undefined,
-              cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+              cwd: evolutionWorktreePath ?? (typeof args.cwd === "string" ? args.cwd : undefined),
+              worktreePath: evolutionWorktreePath,
               handoffFromWorkSessionId,
-              nodeId,
-              nodePolicy,
+              nodeId: evolutionWorktreePath ? "local" : nodeId,
+              nodePolicy: evolutionWorktreePath ? "local" : nodePolicy,
               callerScope: ctx.channelDataScope,
               temporaryOverrides,
               dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true,
