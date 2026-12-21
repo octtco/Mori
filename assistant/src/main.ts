@@ -11,6 +11,8 @@ import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck }
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
+import { AutoEvolutionRunner, type AutoEvolutionImplementerResult, type AutoEvolutionReviewerResult } from "./agent/orchestration/auto_evolution_runner.ts";
+import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "./agent/orchestration/evolution_reload.ts";
 import { HubPimBackend } from "./agent/orchestration/remote_pim_backend.ts";
 import {
   createSelfEvolutionTool,
@@ -36,7 +38,7 @@ import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
 import { SideChatManager } from "./agent/execution/side_chats.ts";
-import { RuntimeTaskExecutor, WorkSessionManager } from "./agent/execution/work_sessions.ts";
+import { RuntimeTaskExecutor, WorkSessionManager, type WorkExecutorChoice } from "./agent/execution/work_sessions.ts";
 import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, SyncTransportAdapter, TaskExecutor } from "./agent/extensions/types.ts";
 import { IdentityStore } from "./agent/identity/identity_store.ts";
 import { VaultMemoryModule, type LegacyFileMemoryMigrationReport } from "./agent/memory/vault_memory_adapter.ts";
@@ -137,7 +139,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
   deviceNodeHub: DeviceNodeHub;
-  dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService;
+  dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService; autoEvolutionRunner: AutoEvolutionRunner;
   segmentedContext: SegmentedContextStore;
   legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
@@ -162,6 +164,10 @@ export interface BootstrapOverrides {
   dreamingGitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
   selfEvolutionVerifyRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   selfEvolutionPostMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
+  autoEvolutionImplementerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionImplementerResult>;
+  autoEvolutionReviewerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionReviewerResult>;
+  autoEvolutionSelectAgentPair?: (draft: { category: string; title: string; summary: string; rationale: string; evidenceRefs: string[]; suggestedFiles: string[] }, roster: unknown) => { implementerAgentId: string; reviewerAgentId: string } | null;
+  disableAutoEvolution?: boolean;
   learningIntervalMs?: number;
   watchdogIntervalMs?: number;
   deviceIdentity?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>;
@@ -197,6 +203,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     maxBackups: config.maxBackups,
     getTraceContext: () => getCurrentTraceContext(),
   });
+  reconcileEvolutionReloadOnStartup(db);
   db.ensureLocalDeviceIdentity({
     deviceId: overrides.deviceIdentity?.deviceId ?? env.ASSISTANT_DEVICE_ID?.trim(),
     label: overrides.deviceIdentity?.label ?? env.ASSISTANT_DEVICE_NAME?.trim(),
@@ -728,6 +735,76 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     traceQueries,
     gateway,
   });
+  const daemonReloader = createSafeDaemonReloader({
+    db,
+    env,
+    disableBackgroundTimers: overrides.disableBackgroundTimers,
+  });
+  const defaultAutoEvolutionImplementerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string): Promise<AutoEvolutionImplementerResult> => {
+    try {
+      const spawned = workSessions.spawnWorkSession({
+        parentSessionId: null,
+        title: `实现自进化提案：${proposal.title}`,
+        goal: `在 ${worktreePath} 中实现自进化提案。只修改目标文件 ${proposal.targetFiles.join(", ")}，完成后必须提交 git commit。提案摘要：${proposal.summary}。依据：${proposal.rationale}`,
+        dataClass: "personal",
+        profile: "coding",
+        executor: proposal.implementerAgentId as WorkExecutorChoice,
+        acpAgentId: proposal.implementerAgentId,
+        cwd: worktreePath,
+        worktreePath,
+        nodeId: "local",
+        nodePolicy: "local",
+        allowRestrictedModelEgress: false,
+      });
+      await spawned.completion;
+      const detail = workSessions.getWorkSessionDetail(spawned.workSession.id);
+      const output = [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
+        ?? detail.artifacts[0]?.content
+        ?? "";
+      const ok = detail.session.status === "completed";
+      return { ok, workSessionId: spawned.workSession.id, summary: output.slice(-1000), error: ok ? undefined : `Implementer work session ended with status ${detail.session.status}.` };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const defaultAutoEvolutionReviewerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string): Promise<AutoEvolutionReviewerResult> => {
+    try {
+      const spawned = workSessions.spawnWorkSession({
+        parentSessionId: null,
+        title: `独立评审自进化提案：${proposal.title}`,
+        goal: `只读评审 ${worktreePath}。检查 git diff ${proposal.baseCommitSha}..HEAD 是否符合提案、红线和测试要求。最后只能输出严格 JSON：{"verdict":"approved"|"changes_requested","summary":"...","findings":["..."]}。禁止修改文件和提交。`,
+        dataClass: "personal",
+        profile: "coding",
+        executor: proposal.reviewerAgentId as WorkExecutorChoice,
+        acpAgentId: proposal.reviewerAgentId,
+        cwd: worktreePath,
+        worktreePath,
+        nodeId: "local",
+        nodePolicy: "local",
+        allowRestrictedModelEgress: false,
+      });
+      await spawned.completion;
+      const detail = workSessions.getWorkSessionDetail(spawned.workSession.id);
+      if (detail.session.status !== "completed") {
+        return { verdict: "changes_requested", summary: `评审工作会话未完成（${detail.session.status}）。`, findings: ["review_session_not_completed"], workSessionId: spawned.workSession.id };
+      }
+      const text = [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
+        ?? detail.artifacts[0]?.content
+        ?? "";
+      const normalized = text.replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+      try {
+        const parsed = JSON.parse(normalized) as Record<string, unknown>;
+        const verdict = parsed.verdict === "approved" || parsed.verdict === "changes_requested" ? parsed.verdict : "changes_requested";
+        const summary = typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : "评审输出缺少有效 summary。";
+        const findings = Array.isArray(parsed.findings) ? parsed.findings.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean) : [];
+        return { verdict, summary, findings, workSessionId: spawned.workSession.id };
+      } catch {
+        return { verdict: "changes_requested", summary: "评审 JSON 解析失败。", findings: ["malformed_review_output"], workSessionId: spawned.workSession.id };
+      }
+    } catch (error) {
+      return { verdict: "changes_requested", summary: "独立评审运行失败。", findings: [error instanceof Error ? error.message : String(error)] };
+    }
+  };
   const selfEvolution = new SelfEvolutionService({
     dataDir: config.dataDir,
     repoRoot,
@@ -743,10 +820,20 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         text: `Self-evolution applied ${proposal.id}${shaTag}: ${proposal.title} (${fileCount} file${fileCount === 1 ? "" : "s"}).`,
         createdAt: proposal.updatedAt,
       });
+      daemonReloader.scheduleReload(proposal);
     },
     verifyCommandRunner: overrides.selfEvolutionVerifyRunner,
-    postMergeHealthCheck: overrides.selfEvolutionPostMergeHealthCheck,
+    postMergeHealthCheck: overrides.selfEvolutionPostMergeHealthCheck ?? createDefaultPostMergeHealthCheck({ repoRoot, env }),
     getDynamicSecrets,
+  });
+  const autoEvolutionRunner = new AutoEvolutionRunner({
+    db,
+    selfEvolution,
+    dreamingService,
+    acpCapabilityStore,
+    selectAgentPair: overrides.autoEvolutionSelectAgentPair,
+    implementerRunner: overrides.autoEvolutionImplementerRunner ?? defaultAutoEvolutionImplementerRunner,
+    reviewerRunner: overrides.autoEvolutionReviewerRunner ?? defaultAutoEvolutionReviewerRunner,
   });
   toolGateway.registerTool(createWorkDistillationTool(workDistillation));
   toolGateway.registerTool(createSelfEvolutionTool(selfEvolution));
@@ -879,7 +966,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore, deviceNodeHub,
-    dreamingService, workDistillation, selfEvolution, segmentedContext,
+    dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
@@ -1010,6 +1097,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
             } catch {
               // Ignore state write error if database closed during shutdown.
             }
+            if (!overrides.disableBackgroundTimers && !overrides.disableAutoEvolution && res.report && res.report.evolutionProposals.length > 0) {
+              void autoEvolutionRunner.processDreamReport(res.report).catch((error) => {
+                if (!shuttingDown) console.error(`[personal-agent] Auto-evolution runner failed: ${error instanceof Error ? error.message : String(error)}`);
+              });
+            }
           }
           return res;
         })
@@ -1109,7 +1201,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
-    dreamingService, workDistillation, selfEvolution, segmentedContext,
+    dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
     notifications, routines, browserAdapter, traceStore, traceQueries,
     runMaintenanceTick,

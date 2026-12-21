@@ -608,6 +608,7 @@ export class WorkSessionManager {
     handoffFromWorkSessionId?: string | null;
     nodeId?: string | null;
     nodePolicy?: NodeExecutionPolicy;
+    worktreePath?: string | null;
     callerScope?: ChannelDataScope;
     fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
@@ -695,6 +696,7 @@ export class WorkSessionManager {
       ...(params.executor ? { executor: params.executor } : {}),
       ...(params.acpAgentId?.trim() ? { acpAgentId: params.acpAgentId.trim() } : {}),
       ...(params.cwd?.trim() ? { cwd: params.cwd.trim() } : {}),
+      ...(params.worktreePath?.trim() ? { worktreePath: params.worktreePath.trim() } : {}),
       ...(params.hardBudget === true ? { requireHardBudgetCap: true } : {}),
       ...(handoff ? { handoffFromWorkSessionId: handoff.context.sourceWorkSessionId, handoffContext: handoff.context } : {}),
     };

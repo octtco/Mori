@@ -97,6 +97,7 @@ interface StartingAcpAttempt {
   cancelled: boolean;
   client: AcpStdioClient | null;
   worktree: WorktreeHandle | null;
+  externallyManagedWorktree: boolean;
 }
 
 interface PooledAcpSession {
@@ -107,6 +108,7 @@ interface PooledAcpSession {
   acpSessionId: string;
   cwd: string;
   worktree: WorktreeHandle | null;
+  externallyManagedWorktree: boolean;
   busy: boolean;
   cancelled: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -1935,7 +1937,7 @@ export class AcpExecutor implements TaskExecutor {
     if (pooled.idleTimer) { clearTimeout(pooled.idleTimer); pooled.idleTimer = null; }
     this.cancelPendingPermissionsForSession(workSessionId, "ACP session closed.");
     await pooled.client.close(1500);
-    if (pooled.worktree?.isolated) {
+    if (pooled.worktree?.isolated && !pooled.externallyManagedWorktree) {
       cleanupWorktreeIsolation(pooled.worktree, { force: !preserveDirtyWorktree });
     }
   }
@@ -1976,7 +1978,7 @@ export class AcpExecutor implements TaskExecutor {
       if (starting.client) {
         void starting.client.close(1000);
       }
-      if (starting.worktree?.isolated) {
+      if (starting.worktree?.isolated && !starting.externallyManagedWorktree) {
         cleanupWorktreeIsolation(starting.worktree, { force: false });
       }
     }
@@ -1998,7 +2000,7 @@ export class AcpExecutor implements TaskExecutor {
       starting.cancelled = true;
       this.starting.delete(id);
       if (starting.client) await starting.client.close(1000);
-      if (starting.worktree?.isolated) cleanupWorktreeIsolation(starting.worktree, { force: false });
+      if (starting.worktree?.isolated && !starting.externallyManagedWorktree) cleanupWorktreeIsolation(starting.worktree, { force: false });
     }
     const ids = Array.from(this.pool.keys());
     await Promise.allSettled(ids.map((id) => this.evictSession(id, true)));
@@ -2213,6 +2215,7 @@ export class AcpExecutor implements TaskExecutor {
 
     if (request.worktreePath && fs.existsSync(request.worktreePath)) {
       execCwd = request.worktreePath;
+      starting.externallyManagedWorktree = true;
       worktree = { isolated: true, repoRoot: requestedCwd, worktreePath: request.worktreePath, baseCommit: null };
     } else if (agentConfig.worktreeIsolation) {
       const wtBase = this.config.worktreesBaseDir ?? path.join(path.dirname(requestedCwd), "worktrees");
@@ -2223,7 +2226,7 @@ export class AcpExecutor implements TaskExecutor {
     starting.worktree = worktree;
 
     if (!this.isAttemptStillAuthorized(starting, request)) {
-      if (worktree?.isolated) cleanupWorktreeIsolation(worktree, { force: false });
+      if (worktree?.isolated && !starting.externallyManagedWorktree) cleanupWorktreeIsolation(worktree, { force: false });
       return { aborted: true };
     }
 
@@ -2248,7 +2251,7 @@ export class AcpExecutor implements TaskExecutor {
 
     const abortStartup = async () => {
       await client.close(1000);
-      if (worktree?.isolated) cleanupWorktreeIsolation(worktree, { force: false });
+      if (worktree?.isolated && !starting.externallyManagedWorktree) cleanupWorktreeIsolation(worktree, { force: false });
       return { aborted: true as const };
     };
 
@@ -2304,6 +2307,7 @@ export class AcpExecutor implements TaskExecutor {
         acpSessionId,
         cwd: execCwd,
         worktree,
+        externallyManagedWorktree: starting.externallyManagedWorktree,
         busy: false,
         cancelled: false,
         idleTimer: null,
@@ -2315,7 +2319,7 @@ export class AcpExecutor implements TaskExecutor {
         return await abortStartup();
       }
       await client.close(1000);
-      if (worktree?.isolated) cleanupWorktreeIsolation(worktree, { force: false });
+      if (worktree?.isolated && !starting.externallyManagedWorktree) cleanupWorktreeIsolation(worktree, { force: false });
       throw err;
     }
   }
@@ -2485,6 +2489,7 @@ export class AcpExecutor implements TaskExecutor {
       cancelled: false,
       client: null,
       worktree: null,
+      externallyManagedWorktree: false,
     };
     this.starting.set(workSessionId, starting);
 

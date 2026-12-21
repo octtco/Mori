@@ -26,6 +26,7 @@ import { SYNC_DOMAIN_POLICY } from "../../types.ts";
 import type { AcpCapabilityStore } from "../orchestration/acp_capability_store.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
 import type { DeviceNodeHub } from "../orchestration/device_node_hub.ts";
+import type { AutoEvolutionRunner } from "../orchestration/auto_evolution_runner.ts";
 import { validateRemoteNodeId, type DeviceNodeCapabilities } from "../orchestration/device_node_protocol.ts";
 import type { DreamingService } from "../orchestration/dreaming_service.ts";
 import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId, type AcpAgentProfile } from "../orchestration/executors/acp_registry.ts";
@@ -81,6 +82,7 @@ export interface ApiRouterDeps {
   dreamingService?: DreamingService;
   workDistillation?: WorkDistillationService;
   selfEvolution?: SelfEvolutionService;
+  autoEvolutionRunner?: AutoEvolutionRunner;
   segmentedContext?: SegmentedContextStore;
   traceStore?: TraceStore;
   traceQueries?: TraceQueryService;
@@ -2098,6 +2100,35 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       windowHours: typeof b.windowHours === "number" ? b.windowHours : undefined,
     });
     return json(result);
+  }
+
+  if (p === "/api/evolution/settings" && m === "GET") {
+    if (!deps.autoEvolutionRunner) return err("Auto-evolution runner unavailable.", 503);
+    return json(deps.autoEvolutionRunner.getSettingsSnapshot());
+  }
+  if (p === "/api/evolution/settings" && m === "PUT") {
+    if (!deps.autoEvolutionRunner) return err("Auto-evolution runner unavailable.", 503);
+    const b = await readOptionalJsonObject(req);
+    if (b.enabled === undefined && b.maxProposalsPerDay === undefined) return err("At least one setting field is required.", 400);
+    if (b.enabled !== undefined && typeof b.enabled !== "boolean") return err("`enabled` must be a boolean.", 400);
+    const maxProposalsPerDay = typeof b.maxProposalsPerDay === "number" ? b.maxProposalsPerDay : undefined;
+    if (b.maxProposalsPerDay !== undefined && (maxProposalsPerDay === undefined || !Number.isInteger(maxProposalsPerDay) || maxProposalsPerDay < 1 || maxProposalsPerDay > 3)) {
+      return err("`maxProposalsPerDay` must be an integer between 1 and 3.", 400);
+    }
+    return json(deps.autoEvolutionRunner.updateSettings({
+      enabled: b.enabled as boolean | undefined,
+      maxProposalsPerDay,
+    }));
+  }
+  if (p === "/api/evolution/auto-run" && m === "POST") {
+    if (!deps.autoEvolutionRunner || !deps.dreamingService) return err("Auto-evolution runner unavailable.", 503);
+    const b = await readOptionalJsonObject(req);
+    if (b.reportId !== undefined && (typeof b.reportId !== "string" || !b.reportId.trim())) return err("`reportId` must be a non-empty string.", 400);
+    const reportId = typeof b.reportId === "string" ? b.reportId.trim() : deps.dreamingService.listReports(1)[0]?.runId;
+    if (!reportId) return err("No Dreaming report is available.", 404);
+    const report = deps.dreamingService.getReport(reportId);
+    if (!report) return err("Dreaming report not found.", 404);
+    return json(await deps.autoEvolutionRunner.processDreamReport(report));
   }
 
   if (p === "/api/evolution/proposals" && m === "GET") {
