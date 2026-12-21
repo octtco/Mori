@@ -5,8 +5,8 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type SideEffectLedger, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type {
-  ChannelDataScope, ModelInputMessage, NodeExecutionPolicy, SessionRecord, StoredDataClass, StructuredFactCard,
-  ToolExecutionRecord, ToolExecutionStatus, WorkCompletionOutcome, WorkHandoffContext,
+  ChannelDataScope, ModelInputMessage, NodeExecutionPolicy, RuntimeEvent, SessionRecord, StoredDataClass,
+  StructuredFactCard, ToolExecutionRecord, ToolExecutionStatus, TraceRootKind, WorkCompletionOutcome, WorkHandoffContext,
 } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
@@ -15,7 +15,9 @@ import { isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
-import { buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
+import {
+  buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext,
+} from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 
 export interface ArtifactRecord {
@@ -64,6 +66,21 @@ type ExtendedTaskExecutionResult = TaskExecutionResult & {
   };
 };
 
+export interface WorkLiveProgress {
+  stage: "starting" | "thinking" | "tool" | "streaming" | "stalled" | "finishing";
+  toolName?: string | null;
+  stepState?: string | null;
+  textSnippet?: string | null;
+  thoughtSnippet?: string | null;
+  stalled?: boolean;
+  updatedAt: string;
+}
+
+export interface WorkScopeViolation {
+  violatedFiles: string[];
+  reason: string;
+}
+
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ id?: string; text: string; createdAt: string }>;
   pendingRevision?: number | null;
@@ -89,6 +106,133 @@ export interface WorkTaskSpec {
   waitingForNodeId?: string | null;
   waitingForDeviceSince?: string | null;
   waitingForDeviceReason?: string | null;
+  allowedPaths?: string[];
+  forbiddenPaths?: string[];
+  scopeViolation?: WorkScopeViolation | null;
+}
+
+const MAX_SCOPE_PATHS = 40;
+
+function normalizeScopePath(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^[`"'"「《（(]+|[`"'"」》）),，。;；:：]+$/gu, "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+/, "");
+  return cleaned.slice(0, 200);
+}
+
+function sanitizeScopePaths(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const norm = normalizeScopePath(item);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+    if (out.length >= MAX_SCOPE_PATHS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const FORBIDDEN_PATH_GOAL_RE = /(?:不要修改|不要改|不要动|禁止修改|不得修改|切勿修改|不能修改|别改|do not modify|don't modify|do not touch|never modify)\s*[`"'"「《]?\s*([A-Za-z0-9_./*-]+(?:\.[A-Za-z0-9_+-]+|\/[A-Za-z0-9_./*-]*))/giu;
+const ALLOWED_PATH_GOAL_RE = /(?:只修改|仅修改|只能修改|只改|仅改|only modify|only edit|only touch)\s*[`"'"「《]?\s*([A-Za-z0-9_./*-]+(?:\.[A-Za-z0-9_+-]+|\/[A-Za-z0-9_./*-]*))/giu;
+
+export function extractScopeConstraintsFromGoal(goal: string): { allowedPaths?: string[]; forbiddenPaths?: string[] } {
+  const forbidden: string[] = [];
+  const allowed: string[] = [];
+  FORBIDDEN_PATH_GOAL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FORBIDDEN_PATH_GOAL_RE.exec(goal)) !== null) {
+    const p = normalizeScopePath(m[1] ?? "");
+    if (p && !forbidden.includes(p)) forbidden.push(p);
+  }
+  ALLOWED_PATH_GOAL_RE.lastIndex = 0;
+  while ((m = ALLOWED_PATH_GOAL_RE.exec(goal)) !== null) {
+    const p = normalizeScopePath(m[1] ?? "");
+    if (p && !allowed.includes(p)) allowed.push(p);
+  }
+  return {
+    ...(allowed.length > 0 ? { allowedPaths: allowed.slice(0, MAX_SCOPE_PATHS) } : {}),
+    ...(forbidden.length > 0 ? { forbiddenPaths: forbidden.slice(0, MAX_SCOPE_PATHS) } : {}),
+  };
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*/g, "\u0000")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\u0000/g, ".*");
+  return new RegExp(`^${escaped}$`);
+}
+
+function matchesScopePattern(filePath: string, pattern: string): boolean {
+  const file = normalizeScopePath(filePath);
+  const pat = normalizeScopePath(pattern);
+  if (!file || !pat) return false;
+  if (pat.includes("*")) {
+    const re = globToRegExp(pat);
+    if (re.test(file)) return true;
+    if (!pat.includes("/") && re.test(path.posix.basename(file))) return true;
+    return false;
+  }
+  if (pat.endsWith("/")) {
+    return file.startsWith(pat);
+  }
+  if (file === pat || file.startsWith(`${pat}/`)) return true;
+  if (!pat.includes("/") && path.posix.basename(file) === pat) return true;
+  return false;
+}
+
+export function evaluateFileScopeGuard(
+  changedFiles: readonly string[],
+  allowedPaths?: readonly string[],
+  forbiddenPaths?: readonly string[],
+): WorkScopeViolation | null {
+  const hasAllowed = Boolean(allowedPaths && allowedPaths.length > 0);
+  const hasForbidden = Boolean(forbiddenPaths && forbiddenPaths.length > 0);
+  if (!hasAllowed && !hasForbidden) return null;
+  if (!changedFiles.length) return null;
+
+  const forbiddenHits: string[] = [];
+  const outOfScopeHits: string[] = [];
+  for (const rawFile of changedFiles) {
+    const file = normalizeScopePath(rawFile);
+    if (!file) continue;
+    if (hasForbidden && forbiddenPaths!.some((pat) => matchesScopePattern(file, pat))) {
+      if (!forbiddenHits.includes(file)) forbiddenHits.push(file);
+      continue;
+    }
+    if (hasAllowed && !allowedPaths!.some((pat) => matchesScopePattern(file, pat))) {
+      if (!outOfScopeHits.includes(file)) outOfScopeHits.push(file);
+    }
+  }
+
+  const violatedFiles = Array.from(new Set([...forbiddenHits, ...outOfScopeHits]));
+  if (violatedFiles.length === 0) return null;
+
+  const parts: string[] = [];
+  if (forbiddenHits.length > 0) {
+    parts.push(`修改了禁止触碰的文件：${forbiddenHits.join(", ")}`);
+  }
+  if (outOfScopeHits.length > 0) {
+    parts.push(`修改了允许范围之外的文件：${outOfScopeHits.join(", ")}（仅允许：${allowedPaths!.join(", ")}）`);
+  }
+  return {
+    violatedFiles,
+    reason: `scope_violation: ${parts.join("；")}。已拦截交付并暂停任务，请核实差异后决定撤销或显式恢复。`,
+  };
+}
+
+function formatScopeConstraintLines(spec: Pick<WorkTaskSpec, "allowedPaths" | "forbiddenPaths">): string {
+  const lines: string[] = [];
+  if (spec.allowedPaths?.length) lines.push(`- 仅允许修改以下路径：${spec.allowedPaths.join(", ")}`);
+  if (spec.forbiddenPaths?.length) lines.push(`- 严禁修改以下路径：${spec.forbiddenPaths.join(", ")}`);
+  return lines.length > 0 ? `[FILE SCOPE GUARD]\n${lines.join("\n")}\n[/FILE SCOPE GUARD]` : "";
 }
 
 function sanitizeHandoffExcerpt(raw: string | null | undefined, maxChars: number): string | null {
@@ -212,6 +356,14 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       waitingForNodeId: typeof p.waitingForNodeId === "string" && p.waitingForNodeId.trim() ? p.waitingForNodeId.trim().slice(0, 80) : null,
       waitingForDeviceSince: typeof p.waitingForDeviceSince === "string" && p.waitingForDeviceSince.trim() ? p.waitingForDeviceSince.trim() : null,
       waitingForDeviceReason: typeof p.waitingForDeviceReason === "string" && p.waitingForDeviceReason.trim() ? p.waitingForDeviceReason.trim().slice(0, 400) : null,
+      allowedPaths: sanitizeScopePaths(p.allowedPaths),
+      forbiddenPaths: sanitizeScopePaths(p.forbiddenPaths),
+      scopeViolation: p.scopeViolation && typeof p.scopeViolation === "object" && Array.isArray(p.scopeViolation.violatedFiles) && typeof p.scopeViolation.reason === "string"
+        ? {
+            violatedFiles: p.scopeViolation.violatedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0).slice(0, MAX_SCOPE_PATHS),
+            reason: p.scopeViolation.reason.slice(0, 600),
+          }
+        : null,
     };
   } catch { return { goal: "", parentSessionId: null, pendingUpdates: [], nodeId: "local", nodePolicy: "local" }; }
 }
@@ -239,8 +391,10 @@ function composeWorkPrompt(spec: WorkTaskSpec, executions: ReturnType<SideEffect
     return `- ${e.toolName} [${e.status}] ${JSON.stringify(e.args).slice(0, 120)} → ${detail.slice(0, 180)}`;
   });
   const handoffBlock = spec.handoffContext ? formatCrossWorkerHandoffBlock(spec.handoffContext) : "";
+  const scopeBlock = formatScopeConstraintLines(spec);
   return [
     handoffBlock,
+    scopeBlock,
     `任务目标：${spec.goal}`,
     `已确认的约束与澄清：\n${spec.confirmedNotes?.join("\n") || "（无）"}`,
     spec.pendingClarification ? `仍待用户确认：${spec.pendingClarification.question}` : "",
@@ -284,6 +438,7 @@ export class WorkSessionManager {
   private readonly running = new Map<string, { token: number; promise: Promise<void> }>();
   private readonly runTokens = new Map<string, number>();
   private readonly activeAttempts = new Map<string, string>();
+  private readonly liveProgress = new Map<string, WorkLiveProgress>();
   private readonly inFlightSteers = new Map<string, Set<Promise<void>>>();
   private readonly steerPauseReasons = new Map<string, string>();
   private ownerGeneration = 1;
@@ -325,6 +480,10 @@ export class WorkSessionManager {
   public getOwnerGeneration(): number { return this.ownerGeneration; }
   public bumpOwnerGeneration(): number { this.ownerGeneration += 1; return this.ownerGeneration; }
   public getActiveAttemptId(workSessionId: string): string | null { return this.activeAttempts.get(workSessionId) ?? null; }
+  public getLiveProgress(workSessionId: string): WorkLiveProgress | null {
+    const entry = this.liveProgress.get(workSessionId);
+    return entry ? { ...entry } : null;
+  }
   public isRunning(workSessionId: string): boolean {
     const cur = this.running.get(workSessionId);
     return Boolean(cur && cur.token === this.runTokens.get(workSessionId));
@@ -611,6 +770,8 @@ export class WorkSessionManager {
     nodeId?: string | null;
     nodePolicy?: NodeExecutionPolicy;
     worktreePath?: string | null;
+    allowedPaths?: string[];
+    forbiddenPaths?: string[];
     ignoreBackgroundPause?: boolean;
     callerScope?: ChannelDataScope;
     fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
@@ -682,6 +843,13 @@ export class WorkSessionManager {
       ? (route.reason?.trim() || `目标设备节点「${waitingTargetNodeId}」当前离线。`).slice(0, 400)
       : null;
     const resolvedNodeId = route?.status === "ready" ? route.targetNodeId : nodeId;
+    const explicitAllowed = sanitizeScopePaths(params.allowedPaths);
+    const explicitForbidden = sanitizeScopePaths(params.forbiddenPaths);
+    const inferredScope = (!explicitAllowed || !explicitForbidden)
+      ? extractScopeConstraintsFromGoal(params.goal)
+      : {};
+    const finalAllowedPaths = explicitAllowed ?? inferredScope.allowedPaths;
+    const finalForbiddenPaths = explicitForbidden ?? inferredScope.forbiddenPaths;
     const spec: WorkTaskSpec = {
       goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [],
       projectId, taskKind, domain, temporaryOverrides, sharedSideChatRuleIds: params.sharedSideChatRuleIds ?? [],
@@ -702,6 +870,8 @@ export class WorkSessionManager {
       ...(params.worktreePath?.trim() ? { worktreePath: params.worktreePath.trim() } : {}),
       ...(params.hardBudget === true ? { requireHardBudgetCap: true } : {}),
       ...(handoff ? { handoffFromWorkSessionId: handoff.context.sourceWorkSessionId, handoffContext: handoff.context } : {}),
+      ...(finalAllowedPaths ? { allowedPaths: finalAllowedPaths } : {}),
+      ...(finalForbiddenPaths ? { forbiddenPaths: finalForbiddenPaths } : {}),
     };
     const workSession = this.db.createSession({
       kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec),
@@ -808,51 +978,148 @@ export class WorkSessionManager {
     this.db.updateSessionStatus(workSessionId, "paused");
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused" });
     if (spec.parentSessionId) {
+      const clarTrace = getCurrentTraceContext();
+      const clarSpanId = clarTrace?.spanId ?? newSpanId();
       const suggestionHint = suggestedAnswer ? `（待核实参考：「${suggestedAnswer}」）` : "";
       const msg = this.db.insertMessage({
         sessionId: spec.parentSessionId, role: "assistant", status: "committed", dataClass: session.dataClass,
         content: `「${session.title}」这边暂停等你确认一下：${input.question}${suggestionHint}（可直接点下方「回复此任务」，或在聊天里带上「${session.title}：」告诉我你的决定）`,
-        metadata: { workClarification: { workSessionId, requiresUser: true, question: input.question, ...(suggestedAnswer ? { suggestedAnswer } : {}) } },
+        metadata: {
+          workClarification: { workSessionId, requiresUser: true, question: input.question, ...(suggestedAnswer ? { suggestedAnswer } : {}) },
+          ...(clarTrace?.traceId ? {
+            traceId: clarTrace.traceId,
+            _trace: buildTraceCarrier({ traceId: clarTrace.traceId, originSpanId: clarSpanId, rootKind: clarTrace.rootKind }),
+          } : {}),
+        },
       });
+      if (clarTrace?.traceId) {
+        this.traceStore?.addRef(clarTrace.traceId, clarSpanId, "message", msg.id);
+      }
       this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message: msg });
     }
     return suggestedAnswer ? { status: "paused", suggestedAnswer } : { status: "paused" };
   }
 
-  private waitingClarifications(parentSessionId: string) {
-    return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
-      const spec = parseTaskSpec(w.taskSpecJson);
-      return spec.parentSessionId === parentSessionId && spec.pendingClarification
-        ? [{
-            workSessionId: w.id,
-            title: w.title,
-            question: spec.pendingClarification.question,
-            ...(spec.pendingClarification.suggestedAnswer ? { suggestedAnswer: spec.pendingClarification.suggestedAnswer } : {}),
-            ...(spec.confirmedNotes?.length ? { confirmedNotes: spec.confirmedNotes } : {}),
-            dataClass: w.dataClass,
-          }]
-        : [];
-    });
+  private queryPausedWorkRows(parentSessionId?: string): Array<{
+    id: string;
+    title: string;
+    data_class: StoredDataClass;
+    parent_session_id: string | null;
+    task_spec_json: string | null;
+  }> {
+    try {
+      if (parentSessionId) {
+        return this.db.raw.query<{
+          id: string;
+          title: string;
+          data_class: StoredDataClass;
+          parent_session_id: string | null;
+          task_spec_json: string | null;
+        }, [string]>(
+          `SELECT id, title, data_class, parent_session_id, task_spec_json
+           FROM sessions
+           WHERE kind = 'work' AND status = 'paused'
+             AND (parent_session_id = ? OR parent_session_id IS NULL)
+           ORDER BY updated_at DESC`,
+        ).all(parentSessionId);
+      }
+      return this.db.raw.query<{
+        id: string;
+        title: string;
+        data_class: StoredDataClass;
+        parent_session_id: string | null;
+        task_spec_json: string | null;
+      }, []>(
+        `SELECT id, title, data_class, parent_session_id, task_spec_json
+         FROM sessions
+         WHERE kind = 'work' AND status = 'paused'
+         ORDER BY updated_at DESC`,
+      ).all();
+    } catch {
+      return this.db.listSessions("work")
+        .filter((w) => w.status === "paused")
+        .map((w) => ({
+          id: w.id,
+          title: w.title,
+          data_class: w.dataClass,
+          parent_session_id: w.parentSessionId ?? null,
+          task_spec_json: w.taskSpecJson,
+        }));
+    }
   }
 
-  private waitingForDeviceByParent(parentSessionId: string) {
-    return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
-      const spec = parseTaskSpec(w.taskSpecJson);
-      const ownerId = w.parentSessionId ?? spec.parentSessionId ?? null;
-      if (ownerId !== parentSessionId || !spec.waitingForNodeId) return [];
-      const agentId = spec.acpAgentId
-        ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null);
-      return [{
-        workSessionId: w.id,
-        title: w.title,
-        waitingForNodeId: spec.waitingForNodeId,
-        nodePolicy: spec.nodePolicy ?? "local",
-        since: spec.waitingForDeviceSince ?? null,
-        reason: spec.waitingForDeviceReason ?? null,
-        agentId,
-        dataClass: w.dataClass,
-      }];
-    });
+  private collectPausedWorkForParent(parentSessionId: string): {
+    waitingClarifications: Array<{
+      workSessionId: string;
+      title: string;
+      question: string;
+      suggestedAnswer?: string;
+      confirmedNotes?: string[];
+      dataClass: StoredDataClass;
+    }>;
+    waitingDevices: Array<{
+      workSessionId: string;
+      title: string;
+      waitingForNodeId: string;
+      nodePolicy: NodeExecutionPolicy;
+      since: string | null;
+      reason: string | null;
+      agentId: string | null;
+      dataClass: StoredDataClass;
+    }>;
+  } {
+    const waitingClarifications: Array<{
+      workSessionId: string;
+      title: string;
+      question: string;
+      suggestedAnswer?: string;
+      confirmedNotes?: string[];
+      dataClass: StoredDataClass;
+    }> = [];
+    const waitingDevices: Array<{
+      workSessionId: string;
+      title: string;
+      waitingForNodeId: string;
+      nodePolicy: NodeExecutionPolicy;
+      since: string | null;
+      reason: string | null;
+      agentId: string | null;
+      dataClass: StoredDataClass;
+    }> = [];
+
+    for (const w of this.queryPausedWorkRows(parentSessionId)) {
+      const spec = parseTaskSpec(w.task_spec_json);
+      const ownerId = w.parent_session_id ?? spec.parentSessionId ?? null;
+      if (spec.parentSessionId === parentSessionId && spec.pendingClarification) {
+        waitingClarifications.push({
+          workSessionId: w.id,
+          title: w.title,
+          question: spec.pendingClarification.question,
+          ...(spec.pendingClarification.suggestedAnswer ? { suggestedAnswer: spec.pendingClarification.suggestedAnswer } : {}),
+          ...(spec.confirmedNotes?.length ? { confirmedNotes: spec.confirmedNotes } : {}),
+          dataClass: w.data_class,
+        });
+      }
+      if (ownerId === parentSessionId && spec.waitingForNodeId) {
+        const agentId = spec.acpAgentId
+          ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null);
+        waitingDevices.push({
+          workSessionId: w.id,
+          title: w.title,
+          waitingForNodeId: spec.waitingForNodeId,
+          nodePolicy: spec.nodePolicy ?? "local",
+          since: spec.waitingForDeviceSince ?? null,
+          reason: spec.waitingForDeviceReason ?? null,
+          agentId,
+          dataClass: w.data_class,
+        });
+      }
+    }
+    return { waitingClarifications, waitingDevices };
+  }
+
+  private waitingClarifications(parentSessionId: string) {
+    return this.collectPausedWorkForParent(parentSessionId).waitingClarifications;
   }
 
   public listWaitingForDeviceWorkSessions(options: {
@@ -880,10 +1147,10 @@ export class WorkSessionManager {
       return ch;
     };
 
-    return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
-      const spec = parseTaskSpec(w.taskSpecJson);
+    return this.queryPausedWorkRows(requestedParentId ?? undefined).flatMap((w) => {
+      const spec = parseTaskSpec(w.task_spec_json);
       if (!spec.waitingForNodeId) return [];
-      const ownerId = w.parentSessionId ?? spec.parentSessionId ?? null;
+      const ownerId = w.parent_session_id ?? spec.parentSessionId ?? null;
 
       if (requestedParentId) {
         // Strict A06 isolation: only return waiting work sessions owned by the requested parentSessionId.
@@ -893,7 +1160,7 @@ export class WorkSessionManager {
         if (getParentChannel(ownerId) === "web_sidechat") return [];
       }
 
-      const isRestricted = w.dataClass === "restricted";
+      const isRestricted = w.data_class === "restricted";
       const safeTitle = isRestricted && !allowRestricted
         ? (w.title.startsWith("受限事务") ? w.title : `受限事务 #${w.id.slice(-4)}`)
         : w.title;
@@ -911,7 +1178,7 @@ export class WorkSessionManager {
         since: spec.waitingForDeviceSince ?? null,
         reason: safeReason,
         agentId,
-        dataClass: w.dataClass,
+        dataClass: w.data_class,
       }];
     });
   }
@@ -1094,9 +1361,10 @@ export class WorkSessionManager {
   }
 
   public buildLiveWorkMap(parentSessionId: string, scope: ChannelDataScope = "full_trust", allowRestricted = false) {
-    const waiting = this.waitingClarifications(parentSessionId)
+    const paused = this.collectPausedWorkForParent(parentSessionId);
+    const waiting = paused.waitingClarifications
       .filter((w) => (allowRestricted && scope === "full_trust") || w.dataClass !== "restricted");
-    const waitingDevices = this.waitingForDeviceByParent(parentSessionId)
+    const waitingDevices = paused.waitingDevices
       .filter((w) => (allowRestricted && scope === "full_trust") || w.dataClass !== "restricted");
     if (!waiting.length && !waitingDevices.length) return null;
     const sections: string[] = [];
@@ -1224,6 +1492,9 @@ export class WorkSessionManager {
       spec.waitingForNodeId = null;
       spec.waitingForDeviceSince = null;
       spec.waitingForDeviceReason = null;
+      if (action === "resume") {
+        spec.scopeViolation = null;
+      }
     }
     if (options?.temporaryOverride) {
       spec.temporaryOverrides = [
@@ -1334,6 +1605,7 @@ export class WorkSessionManager {
 
     if (action === "pause" || action === "cancel") {
       this.runTokens.set(workSessionId, (this.runTokens.get(workSessionId) ?? 0) + 1);
+      this.liveProgress.delete(workSessionId);
       this.executor.cancel?.(workSessionId);
       const nextStatus = action === "pause" ? "paused" : "cancelled";
       this.db.updateSessionStatus(workSessionId, nextStatus);
@@ -1377,6 +1649,7 @@ export class WorkSessionManager {
       artifacts,
       executions: orderedExecutions,
       factCard: this.buildWorkFactCard(session, { ...state, executions: orderedExecutions }, artifacts),
+      liveProgress: this.getLiveProgress(workSessionId),
     };
   }
 
@@ -1587,7 +1860,10 @@ export class WorkSessionManager {
     const attemptTraceId = activeTrace?.traceId ?? newTraceId();
     const attemptSpanId = newSpanId();
     const ownsAttemptRun = !activeTrace?.traceId;
-    const attemptCarrier = buildTraceCarrier({ traceId: attemptTraceId, originSpanId: attemptSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
+    const attemptRootKind: TraceRootKind = activeTrace?.rootKind
+      ?? (initSpec.handoffFromWorkSessionId ? "work_handoff" : (!initial ? "task_followup" : "user_turn"));
+    const attemptCarrier = buildTraceCarrier({ traceId: attemptTraceId, originSpanId: attemptSpanId, rootKind: attemptRootKind });
+    const priorAttemptForLink = ownsAttemptRun && !initial ? (this.db.listWorkAttempts(workSessionId, 1)[0] ?? null) : null;
     const attempt = this.db.createWorkAttempt({
       taskId: workSessionId,
       taskRevision,
@@ -1613,7 +1889,7 @@ export class WorkSessionManager {
     if (this.traceStore && ownsAttemptRun) {
       this.traceStore.startRun({
         traceId: attemptTraceId,
-        rootKind: initSpec.handoffFromWorkSessionId ? "work_handoff" : "user_turn",
+        rootKind: attemptRootKind,
         sessionId: workSessionId,
         taskId: workSessionId,
         taskRevision,
@@ -1639,6 +1915,23 @@ export class WorkSessionManager {
         handoffFromWorkSessionId: initSpec.handoffFromWorkSessionId ?? null,
       },
     });
+    if (this.traceStore && priorAttemptForLink?.briefJson) {
+      try {
+        const parsedPrev = parseTraceCarrier(JSON.parse(priorAttemptForLink.briefJson));
+        if (parsedPrev.valid && parsedPrev.carrier && parsedPrev.carrier.traceId !== attemptTraceId) {
+          this.traceStore.addLink({
+            fromTraceId: parsedPrev.carrier.traceId,
+            toTraceId: attemptTraceId,
+            fromSpanId: parsedPrev.carrier.originSpanId,
+            toSpanId: attemptSpanId,
+            relation: "task_followup",
+            metadata: { workSessionId, previousAttemptId: priorAttemptForLink.id },
+          });
+        }
+      } catch {
+        // Ignore malformed previous attempt brief JSON during followup trace linking.
+      }
+    }
     if (this.traceStore && initSpec.handoffFromWorkSessionId) {
       const sourceAttempt = this.db.listWorkAttempts(initSpec.handoffFromWorkSessionId, 1)[0] ?? null;
       if (sourceAttempt?.briefJson) {
@@ -1678,8 +1971,9 @@ export class WorkSessionManager {
     }
     const briefBlock = resolution ? formatConstraintsForPrompt(resolution) : "";
     const handoffBlock = initSpec.handoffContext ? formatCrossWorkerHandoffBlock(initSpec.handoffContext) : "";
+    const scopeBlock = formatScopeConstraintLines(initSpec);
     const basePrompt = initial && !updates.length
-      ? [handoffBlock, `任务目标：${initSpec.goal}`].filter(Boolean).join("\n\n")
+      ? [handoffBlock, scopeBlock, `任务目标：${initSpec.goal}`].filter(Boolean).join("\n\n")
       : composeWorkPrompt(initSpec, prior, updates);
     const prompt = briefBlock ? `${briefBlock}\n\n${basePrompt}` : basePrompt;
     if (updates.length || hadPendingRevision) {
@@ -1689,19 +1983,41 @@ export class WorkSessionManager {
     const WORK_PROGRESS_THROTTLE_MS = 250;
     let lastProgressEmitAt = 0;
     let progressEmitTimer: ReturnType<typeof setTimeout> | null = null;
+    let rollingTextSnippet = "";
+    let rollingThoughtSnippet = "";
+    let latestProgress: WorkLiveProgress = {
+      stage: "starting",
+      toolName: null,
+      stepState: null,
+      textSnippet: null,
+      thoughtSnippet: null,
+      stalled: false,
+      updatedAt: new Date().toISOString(),
+    };
+    this.liveProgress.set(workSessionId, latestProgress);
+    const sanitizeProgressSnippet = (raw: string): string => {
+      const clipped = raw.length > 220 ? raw.slice(-220) : raw;
+      return classifyLocalSensitivity(clipped).level === "secret" ? "[redacted]" : clipped;
+    };
     const emitLiveWorkProgress = () => {
       try {
         const cur = this.db.getSession(workSessionId);
         if (this.runTokens.get(workSessionId) !== token || cur?.status !== "active") return;
         lastProgressEmitAt = Date.now();
-        this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
+        const ev: RuntimeEvent & { progress?: WorkLiveProgress } = {
+          type: "work.updated",
+          sessionId: workSessionId,
+          status: "active",
+          progress: { ...latestProgress },
+        };
+        this.runtime.emit(ev);
       } catch {
         // Ignore progress emission if DB closed during shutdown.
       }
     };
-    const scheduleLiveWorkProgress = () => {
+    const scheduleLiveWorkProgress = (immediate = false) => {
       const elapsed = Date.now() - lastProgressEmitAt;
-      if (elapsed >= WORK_PROGRESS_THROTTLE_MS) {
+      if (immediate || elapsed >= WORK_PROGRESS_THROTTLE_MS) {
         if (progressEmitTimer) { clearTimeout(progressEmitTimer); progressEmitTimer = null; }
         emitLiveWorkProgress();
         return;
@@ -1718,7 +2034,7 @@ export class WorkSessionManager {
     let result: ExtendedTaskExecutionResult;
     try {
       result = await runWithTraceContext(
-        { traceId: attemptTraceId, spanId: attemptSpanId, rootKind: activeTrace?.rootKind ?? "user_turn", clientRequestId: activeTrace?.clientRequestId },
+        { traceId: attemptTraceId, spanId: attemptSpanId, rootKind: attemptRootKind, clientRequestId: activeTrace?.clientRequestId },
         () => this.executor.execute({
           workSession: this.db.getSession(workSessionId)!,
           prompt,
@@ -1746,7 +2062,36 @@ export class WorkSessionManager {
             }
           },
           onProgress: (ev) => {
-            if (ev.toolName) scheduleLiveWorkProgress();
+            const hasSignal = Boolean(ev.toolName || ev.textDelta || ev.thoughtDelta || ev.stepState);
+            if (!hasSignal) return;
+            if (ev.textDelta) {
+              rollingTextSnippet = sanitizeProgressSnippet(rollingTextSnippet + ev.textDelta);
+            }
+            if (ev.thoughtDelta) {
+              rollingThoughtSnippet = sanitizeProgressSnippet(rollingThoughtSnippet + ev.thoughtDelta);
+            }
+            const isStallSignal = Boolean(ev.stepState && ev.stepState.startsWith("stalled:"));
+            const wasStalled = latestProgress.stalled === true;
+            const stage: WorkLiveProgress["stage"] = isStallSignal
+              ? "stalled"
+              : ev.toolName
+                ? "tool"
+                : ev.thoughtDelta
+                  ? "thinking"
+                  : ev.textDelta
+                    ? "streaming"
+                    : latestProgress.stage;
+            latestProgress = {
+              stage,
+              toolName: ev.toolName ?? latestProgress.toolName ?? null,
+              stepState: ev.stepState ?? (isStallSignal ? latestProgress.stepState : null),
+              textSnippet: rollingTextSnippet || null,
+              thoughtSnippet: rollingThoughtSnippet || null,
+              stalled: isStallSignal,
+              updatedAt: new Date().toISOString(),
+            };
+            this.liveProgress.set(workSessionId, latestProgress);
+            scheduleLiveWorkProgress(isStallSignal && !wasStalled);
           },
         }),
       );
@@ -1814,6 +2159,7 @@ export class WorkSessionManager {
         clearTimeout(progressEmitTimer);
         progressEmitTimer = null;
       }
+      this.liveProgress.delete(workSessionId);
     }
     // Await any in-flight ACP steer attempts BEFORE deciding completion so rejected steers stay queued!
     await this.awaitPendingSteers(workSessionId);
@@ -1961,8 +2307,11 @@ export class WorkSessionManager {
             factCard: offlineFactCard,
             workSessionCard: { workSessionId, title: latest.title, status: "paused" },
             waitingForDevice: { workSessionId, waitingForNodeId: waitingNodeId, since: now, reason: waitingReason, midTaskDisconnect: true },
+            traceId: attemptTraceId,
+            _trace: attemptCarrier,
           },
         });
+        this.traceStore?.addRef(attemptTraceId, attemptSpanId, "message", msg.id);
         this.runtime.emit({ type: "message.created", sessionId: parentOffline.id, message: msg });
       }
       this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused", factCard: offlineFactCard });
@@ -1995,7 +2344,33 @@ export class WorkSessionManager {
     let state = this.workState(workSessionId, result.toolExecutions);
     const steerPause = this.steerPauseReasons.get(workSessionId) ?? "";
     if (steerPause) this.steerPauseReasons.delete(workSessionId);
+
+    // ACP File-Scope Guard: verify changed files against forbiddenPaths / allowedPaths BEFORE marking completed.
+    const hmForScope = result.handoffMetadata;
+    const effectiveChangedFiles = result.changedFiles?.length
+      ? result.changedFiles
+      : (hmForScope?.changedFiles?.length ? hmForScope.changedFiles : (spec.changedFiles ?? []));
+    const scopeViolation = evaluateFileScopeGuard(effectiveChangedFiles, spec.allowedPaths, spec.forbiddenPaths);
+    if (scopeViolation) {
+      spec.scopeViolation = scopeViolation;
+      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
+      this.db.appendAuditEvent({
+        eventType: "work.scope_violation",
+        sessionId: workSessionId,
+        actor: "system",
+        dataClass: effectiveDataClass,
+        payload: {
+          workSessionId,
+          violatedFiles: scopeViolation.violatedFiles,
+          allowedPaths: spec.allowedPaths ?? null,
+          forbiddenPaths: spec.forbiddenPaths ?? null,
+          reason: scopeViolation.reason,
+        },
+      });
+    }
+
     const pauseReason = () => [
+      scopeViolation ? scopeViolation.reason : "",
       state.blocker,
       steerPause,
       result.pauseDetail
@@ -2025,7 +2400,7 @@ export class WorkSessionManager {
     } else {
       this.db.updateWorkAttempt(attempt.id, {
         status: reason ? "paused" : "completed",
-        errorText: result.error ?? null,
+        errorText: result.error ?? scopeViolation?.reason ?? null,
         finishedAt: new Date().toISOString(),
       });
     }
@@ -2039,9 +2414,22 @@ export class WorkSessionManager {
       });
     }
     const parent = spec.parentSessionId ? this.db.getSession(spec.parentSessionId) : null;
-    let digested = null;
+    let digested: {
+      text: string;
+      digestedByCompanion: boolean;
+      handoffTraceId: string | null;
+      handoffSpanId: string | null;
+    } | null = null;
     if (parent && !reason) {
-      digested = await this.digestForParent(parent, { ...latest, dataClass: effectiveDataClass }, spec, result.outputText, savedArtifact, state.executions);
+      digested = await this.digestForParent(
+        parent,
+        { ...latest, dataClass: effectiveDataClass },
+        spec,
+        result.outputText,
+        savedArtifact,
+        state.executions,
+        { traceId: attemptTraceId, spanId: attemptSpanId, rootKind: attemptRootKind },
+      );
       const fresh = this.db.getSession(workSessionId);
       if (this.runTokens.get(workSessionId) !== token || fresh?.status !== "active") {
         finishAttemptTrace("aborted", { staleAfterHandoff: true }, "work_attempt_superseded");
@@ -2055,30 +2443,54 @@ export class WorkSessionManager {
         return this.runWorkPass(workSessionId, token);
       }
     }
-    if (reason) digested = { text: `「${latest.title}」已暂停：${reason}`, digestedByCompanion: false };
+    if (reason) {
+      digested = {
+        text: scopeViolation
+          ? `「${latest.title}」因文件修改越界已暂停（未标记完成）：${scopeViolation.reason}`
+          : `「${latest.title}」已暂停：${reason}`,
+        digestedByCompanion: false,
+        handoffTraceId: null,
+        handoffSpanId: null,
+      };
+    }
     const sessionStatus = reason ? "paused" : "completed";
     const finalStatus = state.unknownCount ? "unknown" : sessionStatus;
     const updated: SessionRecord = { ...latest, status: sessionStatus, dataClass: effectiveDataClass };
     const factCard = this.buildWorkFactCard(updated, state, this.listArtifacts(workSessionId));
     if (reason) {
       const currentSpec = parseTaskSpec(this.db.getSession(workSessionId)!.taskSpecJson);
-      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify({ ...currentSpec, pauseReason: reason }));
+      this.db.updateSessionTaskSpec(
+        workSessionId,
+        JSON.stringify({
+          ...currentSpec,
+          pauseReason: reason,
+          ...(scopeViolation ? { scopeViolation } : {}),
+        }),
+      );
     }
     this.db.updateSessionStatus(workSessionId, sessionStatus);
     if (this.activeAttempts.get(workSessionId) === attempt.id) {
       this.activeAttempts.delete(workSessionId);
     }
     if (parent && digested) {
+      const messageTraceId = digested.handoffTraceId ?? attemptTraceId;
+      const messageSpanId = digested.handoffSpanId ?? attemptSpanId;
+      const messageRootKind: TraceRootKind = digested.handoffTraceId ? "work_handoff" : attemptRootKind;
       const msg = this.db.insertMessage({
         sessionId: parent.id, role: "assistant", content: digested.text, status: "committed", dataClass: effectiveDataClass,
         metadata: {
           factCard, workSessionCard: { workSessionId, title: latest.title, status: sessionStatus },
+          traceId: messageTraceId,
+          _trace: buildTraceCarrier({ traceId: messageTraceId, originSpanId: messageSpanId, rootKind: messageRootKind }),
           workerDigest: {
             workSessionId, title: latest.title, finalStatus, artifactId: savedArtifact?.id ?? null,
             pauseReason: reason || null, digestedByCompanion: digested.digestedByCompanion,
+            handoffTraceId: digested.handoffTraceId ?? null,
+            ...(scopeViolation ? { scopeViolation } : {}),
           },
         },
       });
+      this.traceStore?.addRef(messageTraceId, messageSpanId, "message", msg.id);
       this.runtime.emit({ type: "message.created", sessionId: parent.id, message: msg });
     }
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: sessionStatus, factCard });
@@ -2099,36 +2511,42 @@ export class WorkSessionManager {
       nodeId: resolvedNodeId,
       taskKind: spec.taskKind ?? current.taskKind ?? null,
       durationMs: Math.max(0, Date.now() - attemptStartedAtMs),
-      errorText: result.error ?? null,
+      errorText: result.error ?? scopeViolation?.reason ?? null,
     });
     finishAttemptTrace(
-      result.error ? "error" : result.aborted ? "aborted" : "ok",
+      result.error || scopeViolation ? "error" : result.aborted ? "aborted" : "ok",
       {
         finalStatus,
         stopReason: result.stopReason ?? null,
         artifactId: savedArtifact?.id ?? null,
         toolCount: result.toolExecutions.length,
         pauseReason: reason ? reason.slice(0, 240) : null,
+        ...(scopeViolation ? { scopeViolation: scopeViolation.violatedFiles } : {}),
+        ...(digested?.handoffTraceId ? { handoffTraceId: digested.handoffTraceId } : {}),
       },
-      result.error ? "work_attempt_failed" : null,
+      scopeViolation ? "work_scope_violation" : (result.error ? "work_attempt_failed" : null),
     );
   }
 
   private async digestForParent(
     parent: SessionRecord, work: SessionRecord, spec: WorkTaskSpec,
-    output: string, artifact: ArtifactRecord | null, execs: ReturnType<SideEffectLedger["listExecutions"]>
-  ): Promise<{ text: string; digestedByCompanion: boolean }> {
+    output: string, artifact: ArtifactRecord | null, execs: ReturnType<SideEffectLedger["listExecutions"]>,
+    sourceAttemptTrace?: { traceId: string; spanId: string; rootKind?: TraceRootKind },
+  ): Promise<{ text: string; digestedByCompanion: boolean; handoffTraceId: string | null; handoffSpanId: string | null }> {
     const notice = output.length > 14_000 ? `\n\n[注：以上摘要输入已截断，完整正文共 ${output.length} 字符，请在「待处理与事务」查看对应产物版本]` : "";
     const fallback = output ? `「${work.title}」跑完了：\n\n${output.slice(0, 3600)}${notice}` : `「${work.title}」已完成，但本次没有生成额外正文输出。`;
-    if (!this.gateway) return { text: fallback, digestedByCompanion: false };
+    if (!this.gateway) return { text: fallback, digestedByCompanion: false, handoffTraceId: null, handoffSpanId: null };
     let handoffTraceId: string | null = null;
     let handoffSpanId: string | null = null;
     try {
       const scope = this.gateway.getChannelDataScope("companion");
-      if (scope === "public_only" && work.dataClass !== "public") return { text: fallback, digestedByCompanion: false };
+      if (scope === "public_only" && work.dataClass !== "public") {
+        return { text: fallback, digestedByCompanion: false, handoffTraceId: null, handoffSpanId: null };
+      }
+      // Static-first instructions for Prompt Cache reuse across handoffs (never interpolate per-task variables into instructions).
       let instructions = this.identity ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot") : COMPANION_PROTOCOL_PREFIX;
       if (scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
-      instructions += "\n\n[WORKER RESULT HANDOFF]\n你的后台 Worker 刚完成一项委派任务。请用你自己的口吻自然向用户汇报核心结论与产出，如实披露失败步骤或副作用，不要说机械模板句。";
+      instructions += "\n\n[WORKER RESULT HANDOFF]\n你的后台 Worker 刚完成一项委派任务。请用你自己的口吻自然向用户汇报核心结论与产出，如实披露失败步骤或副作用，不要说机械模板句；提及任务时使用人类可读的任务标题与状态，除非用户排查问题否则不要输出原始 sess_* 内部 ID。";
       // R13: Bounded O(limit) recent committed message lookup instead of full-table `listMessages` scan!
       const recent: ModelInputMessage[] = this.db.listRecentCommittedMessages(parent.id, 12)
         .filter((m) => m.content.trim()
@@ -2137,9 +2555,13 @@ export class WorkSessionManager {
         .slice(-6).map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 1200), dataClass: m.dataClass, messageId: m.id }));
       const execLines = execs.slice(0, 20).map((e) => `- ${e.toolName} [${e.status}]${e.sideEffect ? " (sideEffect)" : ""}${e.errorText ? ` error=${e.errorText.slice(0, 240)}` : ""}`);
       const body = [
-        "[后台任务汇报素材]", `任务标题：${work.title}`, `任务目标：${spec.goal}`, "执行状态：completed",
+        "[后台任务汇报素材]",
+        "执行状态：completed",
+        `任务标题：${work.title}`,
+        `任务目标：${spec.goal}`,
         artifact ? `已保存产物：${artifact.title} (v${artifact.version})` : "",
-        execLines.length ? `工具执行明细：\n${execLines.join("\n")}` : "", `Worker 输出：\n${output.slice(0, 14_000) || "（无正文输出）"}${notice}`,
+        execLines.length ? `工具执行明细：\n${execLines.join("\n")}` : "",
+        `Worker 输出：\n${output.slice(0, 14_000) || "（无正文输出）"}${notice}`,
       ].filter(Boolean).join("\n");
       let generated = "";
       let finishReason: string | undefined;
@@ -2154,17 +2576,22 @@ export class WorkSessionManager {
         const latestAttempt = this.db.listWorkAttempts(work.id, 1)[0] ?? null;
         let parsedBrief: unknown = null;
         if (latestAttempt?.briefJson) {
-          try { parsedBrief = JSON.parse(latestAttempt.briefJson); } catch { /* ignore */ }
+          try { parsedBrief = JSON.parse(latestAttempt.briefJson); } catch { /* ignore malformed brief */ }
         }
         const parsed = parsedBrief ? parseTraceCarrier(parsedBrief) : { valid: false, carrier: null };
-        if (parsed.valid && parsed.carrier) {
+        const fromTraceId = parsed.valid && parsed.carrier ? parsed.carrier.traceId : sourceAttemptTrace?.traceId;
+        const fromSpanId = parsed.valid && parsed.carrier ? parsed.carrier.originSpanId : sourceAttemptTrace?.spanId;
+        if (fromTraceId && fromTraceId !== handoffTraceId) {
           this.traceStore.addLink({
-            fromTraceId: parsed.carrier.traceId,
+            fromTraceId,
             toTraceId: handoffTraceId,
-            fromSpanId: parsed.carrier.originSpanId,
+            fromSpanId: fromSpanId ?? null,
             toSpanId: handoffSpanId,
             relation: "handoff_from",
-            metadata: { workSessionId: work.id },
+            metadata: {
+              workSessionId: work.id,
+              ...(sourceAttemptTrace?.rootKind ? { sourceRootKind: sourceAttemptTrace.rootKind } : {}),
+            },
           });
         }
       }
@@ -2186,7 +2613,12 @@ export class WorkSessionManager {
       this.traceStore?.finishSpan({ spanId: handoffSpanId, traceId: handoffTraceId, status: "ok", summaryPatch: { finishReason: finishReason ?? null } });
       this.traceStore?.finishRun(handoffTraceId, "ok");
       if (!isTruncatedFinishReason(finishReason) && generated.trim()) {
-        return { text: generated.trim() + (notice && !generated.includes(notice.trim()) ? notice : ""), digestedByCompanion: true };
+        return {
+          text: generated.trim() + (notice && !generated.includes(notice.trim()) ? notice : ""),
+          digestedByCompanion: true,
+          handoffTraceId,
+          handoffSpanId,
+        };
       }
     } catch (err) {
       if (handoffTraceId && handoffSpanId) {
@@ -2202,7 +2634,7 @@ export class WorkSessionManager {
       }
       /* Fallback cleanly to deterministic output summary */
     }
-    return { text: fallback, digestedByCompanion: false };
+    return { text: fallback, digestedByCompanion: false, handoffTraceId, handoffSpanId };
   }
 
   private workState(workSessionId: string, turnExecs: TaskExecutionResult["toolExecutions"] = []) {
@@ -2240,7 +2672,7 @@ export class WorkSessionManager {
     return [
       {
         descriptor: {
-          name: "work_session", description: "管理后台 Worker 事务：action=spawn 启动新任务；list 列出事务；update/pause/resume/cancel 控制事务。",
+          name: "work_session", description: "管理后台 Worker 事务：action=spawn 启动新任务（支持 allowedPaths/forbiddenPaths 文件修改范围约束）；list 列出事务；update/pause/resume/cancel 控制事务。向用户汇报或提及后台任务时，优先使用人类可读的任务标题、执行代理与状态，除非用户在排错否则不要直接暴露原始 sess_* 内部 ID。",
           parameters: {
             type: "object",
             properties: {
@@ -2255,6 +2687,8 @@ export class WorkSessionManager {
               executor: { type: "string", enum: ["internal", "acp", "agy", "claude_code", "codex", "opencode", "pi", "custom"] },
               acpAgentId: { type: "string", enum: ["agy", "claude_code", "codex", "opencode", "pi", "custom"] },
               cwd: { type: "string", maxLength: 300 },
+              allowedPaths: { type: "array", items: { type: "string", maxLength: 200 }, description: "可选：仅允许本次任务修改的相对路径或目录前缀白名单。" },
+              forbiddenPaths: { type: "array", items: { type: "string", maxLength: 200 }, description: "可选：禁止本次任务修改的相对路径或目录前缀黑名单（触发越界会自动暂停而非标记完成）。" },
               evolutionProposalId: { type: "string", minLength: 3, maxLength: 80, description: "可选：绑定到已有自进化提案的隔离 worktree，仅允许 implementing/reviewing 状态的受管 evo worktree，防止嵌套 worktree。" },
               handoffFromWorkSessionId: { type: "string", minLength: 3, maxLength: 80, description: "可选：跨 Worker 交接的源 workSessionId，系统将自动注入其 worktree/产物/结论摘要。" },
               nodeId: { type: "string", minLength: 1, maxLength: 80, description: "目标执行节点 ID（默认 local）。" },
@@ -2325,6 +2759,8 @@ export class WorkSessionManager {
               acpAgentId: typeof args.acpAgentId === "string" ? args.acpAgentId : undefined,
               cwd: evolutionWorktreePath ?? (typeof args.cwd === "string" ? args.cwd : undefined),
               worktreePath: evolutionWorktreePath,
+              allowedPaths: sanitizeScopePaths(args.allowedPaths),
+              forbiddenPaths: sanitizeScopePaths(args.forbiddenPaths),
               handoffFromWorkSessionId,
               nodeId: evolutionWorktreePath ? "local" : nodeId,
               nodePolicy: evolutionWorktreePath ? "local" : nodePolicy,

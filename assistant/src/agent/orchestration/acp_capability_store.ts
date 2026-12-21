@@ -13,9 +13,11 @@ import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpEffortLevel, AcpExecutionMode } from "./executors/acp_executor.ts";
 import {
   ALL_ACP_AGENT_IDS, DEFAULT_ACP_NODE_ID, getAcpAgentPreset, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
-  type AcpAgentPresetId, type AcpAgentStatus,
+  type AcpAgentPresetId, type AcpAgentStatus, type AcpAuthStatus,
 } from "./executors/acp_registry.ts";
-import type { CodingExecutorId, WorkExecutorRouter } from "./executors/executor_router.ts";
+import type {
+  AcpAgentHealthState, AcpAgentRoutingHealth, CodingExecutorId, WorkExecutorRouter,
+} from "./executors/executor_router.ts";
 import type { DeviceNodeHub, DeviceNodeView } from "./device_node_hub.ts";
 
 export interface AcpTaskKindStats {
@@ -51,7 +53,11 @@ export interface AcpCapabilityCard {
   worktreeIsolation: boolean;
   available: boolean;
   authenticated: boolean;
+  authStatus: AcpAuthStatus;
   ready: boolean;
+  health: AcpAgentHealthState;
+  consecutiveFailures: number;
+  lastError: string | null;
   version: string | null;
   previousVersion: string | null;
   binaryPath: string | null;
@@ -93,6 +99,7 @@ interface PersistedCapabilityCard {
   agentId: AcpAgentPresetId;
   available: boolean;
   authenticated: boolean;
+  authStatus?: AcpAuthStatus;
   version: string | null;
   lastKnownVersion: string | null;
   previousVersion: string | null;
@@ -134,6 +141,12 @@ interface MutableTaskKindCounter {
   durationCount: number;
 }
 
+interface RecentOutcomeSample {
+  status: "completed" | "failed" | "paused" | "cancelled";
+  errorText: string | null;
+  finishedAt: string | null;
+}
+
 interface MutableAgentStatsAccumulator {
   totalRuns: number;
   completedRuns: number;
@@ -144,6 +157,7 @@ interface MutableAgentStatsAccumulator {
   durationCount: number;
   lastRunAt: string | null;
   byTaskKind: Map<string, MutableTaskKindCounter>;
+  recentSamples: RecentOutcomeSample[];
 }
 
 interface WorkAttemptRow {
@@ -163,6 +177,96 @@ interface WorkAttemptRow {
 
 const STATE_KEY = "acp_capability_cards_v1";
 const MAX_PERSISTED_OUTCOMES = 500;
+const MAX_PERSISTED_OUTCOMES_PER_AGENT = 50;
+const CIRCUIT_BREAKER_WINDOW_MS = 15 * 60_000;
+const AUTH_CIRCUIT_WINDOW_MS = 30 * 60_000;
+const DEGRADED_WINDOW_MS = 30 * 60_000;
+const AUTH_FAILURE_ERROR_RE = /(unauth|not logged in|login required|invalid api key|auth(entication|orization)? fail|401|403|quota exceeded|insufficient_quota|credit balance|billing)/i;
+const VALID_AUTH_STATUSES = new Set<AcpAuthStatus>(["verified", "unverified_binary_only", "unauthenticated"]);
+
+function isValidAuthStatus(raw: unknown): raw is AcpAuthStatus {
+  return typeof raw === "string" && VALID_AUTH_STATUSES.has(raw as AcpAuthStatus);
+}
+
+function inferPersistedAuthStatus(
+  agentId: AcpAgentPresetId,
+  available: boolean,
+  authenticated: boolean,
+  rawAuthStatus?: unknown,
+): AcpAuthStatus {
+  if (isValidAuthStatus(rawAuthStatus)) return rawAuthStatus;
+  if (!available) return "unauthenticated";
+  if (authenticated) return "verified";
+  return "unauthenticated";
+}
+
+function capOutcomesPerAgent(outcomes: PersistedWorkOutcome[]): PersistedWorkOutcome[] {
+  if (outcomes.length <= MAX_PERSISTED_OUTCOMES_PER_AGENT) return outcomes;
+  const counts = new Map<string, number>();
+  const keptReversed: PersistedWorkOutcome[] = [];
+  for (let i = outcomes.length - 1; i >= 0; i -= 1) {
+    const item = outcomes[i]!;
+    const key = makeCardKey(item.nodeId, item.agentId);
+    const prev = counts.get(key) ?? 0;
+    if (prev >= MAX_PERSISTED_OUTCOMES_PER_AGENT) continue;
+    counts.set(key, prev + 1);
+    keptReversed.push(item);
+    if (keptReversed.length >= MAX_PERSISTED_OUTCOMES) break;
+  }
+  return keptReversed.reverse();
+}
+
+function computeAgentHealth(
+  acc: MutableAgentStatsAccumulator | undefined,
+  authStatus: AcpAuthStatus,
+  nowMs = Date.now(),
+): { health: AcpAgentHealthState; consecutiveFailures: number; lastError: string | null } {
+  if (!acc || acc.recentSamples.length === 0) {
+    return { health: "healthy", consecutiveFailures: 0, lastError: null };
+  }
+  const ordered = [...acc.recentSamples].sort((a, b) => (a.finishedAt ?? "").localeCompare(b.finishedAt ?? ""));
+  let consecutiveFailures = 0;
+  let lastError: string | null = null;
+  let latestFailureMs = NaN;
+  let hasAuthFailure = false;
+
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const sample = ordered[i]!;
+    if (sample.status === "cancelled") continue;
+    if (sample.status === "failed") {
+      consecutiveFailures += 1;
+      if (!lastError && sample.errorText) lastError = sample.errorText;
+      if (!Number.isFinite(latestFailureMs) && sample.finishedAt) {
+        latestFailureMs = Date.parse(sample.finishedAt);
+      }
+      if (sample.errorText && AUTH_FAILURE_ERROR_RE.test(sample.errorText)) {
+        hasAuthFailure = true;
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (consecutiveFailures === 0) {
+    return { health: "healthy", consecutiveFailures: 0, lastError: null };
+  }
+
+  const ageMs = Number.isFinite(latestFailureMs) ? Math.max(0, nowMs - latestFailureMs) : 0;
+  if (
+    hasAuthFailure
+    && ageMs <= AUTH_CIRCUIT_WINDOW_MS
+    && (consecutiveFailures >= 2 || (authStatus === "unverified_binary_only" && consecutiveFailures >= 1))
+  ) {
+    return { health: "circuit_open", consecutiveFailures, lastError };
+  }
+  if (consecutiveFailures >= 3 && ageMs <= CIRCUIT_BREAKER_WINDOW_MS) {
+    return { health: "circuit_open", consecutiveFailures, lastError };
+  }
+  if (ageMs <= DEGRADED_WINDOW_MS) {
+    return { health: "degraded", consecutiveFailures, lastError };
+  }
+  return { health: "healthy", consecutiveFailures, lastError };
+}
 
 function makeCardKey(nodeId: string, agentId: AcpAgentPresetId): string {
   return `${nodeId}::${agentId}`;
@@ -216,6 +320,7 @@ function createEmptyAccumulator(): MutableAgentStatsAccumulator {
     durationCount: 0,
     lastRunAt: null,
     byTaskKind: new Map<string, MutableTaskKindCounter>(),
+    recentSamples: [],
   };
 }
 
@@ -297,6 +402,8 @@ function formatDurationShort(ms: number): string {
  */
 export class AcpCapabilityStore {
   private readonly deviceNodeHub?: DeviceNodeHub;
+  private mutationVersion = 0;
+  private rosterPromptCache: { key: string; value: string } | null = null;
 
   constructor(
     private readonly db: KernelDatabase,
@@ -311,6 +418,15 @@ export class AcpCapabilityStore {
     } else if (deviceNodeHubOrOptions && typeof deviceNodeHubOrOptions === "object" && "deviceNodeHub" in deviceNodeHubOrOptions) {
       this.deviceNodeHub = deviceNodeHubOrOptions.deviceNodeHub;
     }
+    this.executorRouter.setCapabilityResolver(() => this.getRoutingHealthSnapshot());
+    this.executorRouter.setOnSettingsChanged(() => {
+      this.invalidateRosterCache();
+    });
+  }
+
+  private invalidateRosterCache(): void {
+    this.mutationVersion += 1;
+    this.rosterPromptCache = null;
   }
 
   private loadState(): PersistedCapabilityState {
@@ -333,6 +449,7 @@ export class AcpCapabilityStore {
             agentId,
             available: Boolean(v.available),
             authenticated: Boolean(v.authenticated),
+            authStatus: inferPersistedAuthStatus(agentId, Boolean(v.available), Boolean(v.authenticated), v.authStatus),
             version: typeof v.version === "string" && v.version.trim() ? v.version.trim() : null,
             lastKnownVersion: typeof v.lastKnownVersion === "string" && v.lastKnownVersion.trim()
               ? v.lastKnownVersion.trim()
@@ -374,7 +491,7 @@ export class AcpCapabilityStore {
       return {
         schemaVersion: 1,
         cards,
-        outcomes: outcomes.slice(-MAX_PERSISTED_OUTCOMES),
+        outcomes: capOutcomesPerAgent(outcomes),
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
       };
     } catch {
@@ -385,10 +502,9 @@ export class AcpCapabilityStore {
 
   private saveState(state: PersistedCapabilityState): void {
     state.updatedAt = new Date().toISOString();
-    if (state.outcomes.length > MAX_PERSISTED_OUTCOMES) {
-      state.outcomes = state.outcomes.slice(-MAX_PERSISTED_OUTCOMES);
-    }
+    state.outcomes = capOutcomesPerAgent(state.outcomes);
     this.db.setState(STATE_KEY, JSON.stringify(state));
+    this.invalidateRosterCache();
   }
 
   private resolveOutcomeAgentId(outcome: AcpWorkOutcomeInput, defaultAgentId: AcpAgentPresetId): AcpAgentPresetId | null {
@@ -405,11 +521,12 @@ export class AcpCapabilityStore {
     return null;
   }
 
-  /** Probes all registered ACP agents, detects CLI version changes, persists cards in `state.json`, and optionally syncs Wiki cards. */
-  public refreshStatuses(options: { writeWiki?: boolean } = {}): AcpCapabilityRosterSnapshot {
+  private applyProbedStatuses(
+    statuses: Record<AcpAgentPresetId, AcpAgentStatus>,
+    options: { writeWiki?: boolean } = {},
+  ): AcpCapabilityRosterSnapshot {
     const now = new Date().toISOString();
     const settings = this.executorRouter.getSettings();
-    const statuses: Record<AcpAgentPresetId, AcpAgentStatus> = this.executorRouter.probeAllStatuses();
     const state = this.loadState();
     const changedAgents: Array<{ nodeId: string; agentId: AcpAgentPresetId; previousVersion: string; version: string }> = [];
 
@@ -431,16 +548,17 @@ export class AcpCapabilityStore {
       }
 
       const prev = state.cards[key];
-
       const prevKnownVersion = prev?.lastKnownVersion ?? prev?.version ?? null;
       const nextVersion = status.version?.trim() || null;
       const versionChanged = Boolean(prevKnownVersion && nextVersion && prevKnownVersion !== nextVersion);
+      const authStatus = inferPersistedAuthStatus(agentId, status.available, status.authenticated, status.authStatus);
 
       const nextCard: PersistedCapabilityCard = {
         nodeId,
         agentId,
         available: status.available,
         authenticated: status.authenticated,
+        authStatus,
         version: nextVersion,
         lastKnownVersion: nextVersion ?? prevKnownVersion,
         previousVersion: versionChanged ? prevKnownVersion : (prev?.previousVersion ?? null),
@@ -498,6 +616,22 @@ export class AcpCapabilityStore {
     return snapshot;
   }
 
+  /** Probes all registered ACP agents synchronously, detects CLI version changes, persists cards in `state.json`, and optionally syncs Wiki cards. */
+  public refreshStatuses(options: { writeWiki?: boolean } = {}): AcpCapabilityRosterSnapshot {
+    const statuses: Record<AcpAgentPresetId, AcpAgentStatus> = this.executorRouter.probeAllStatuses();
+    return this.applyProbedStatuses(statuses, options);
+  }
+
+  /** Non-blocking async probe of all registered ACP agents (safe for HTTP routes and background refreshes). */
+  public async refreshStatusesAsync(
+    options: { writeWiki?: boolean; forceRefresh?: boolean } = {},
+  ): Promise<AcpCapabilityRosterSnapshot> {
+    const statuses = await this.executorRouter.probeAllStatusesAsync({
+      forceRefresh: options.forceRefresh ?? true,
+    });
+    return this.applyProbedStatuses(statuses, options);
+  }
+
   /** Syncs ACP agent capabilities reported by an online remote device node (zero disk write if unchanged). */
   public syncRemoteNodeCapabilities(node: DeviceNodeView): void {
     if (node.isLocal) return;
@@ -518,16 +652,22 @@ export class AcpCapabilityStore {
       const prev = state.cards[key];
       const nextAvailable = Boolean(cap.available);
       const nextAuthenticated = Boolean(cap.authenticated);
+      const rawRemoteAuth = (cap as { authStatus?: unknown }).authStatus;
+      const nextAuthStatus = inferPersistedAuthStatus(agentId, nextAvailable, nextAuthenticated, rawRemoteAuth);
       const nextVersion = typeof cap.version === "string" && cap.version.trim() ? cap.version.trim() : null;
       const nextBinaryPath = typeof cap.binaryPath === "string" && cap.binaryPath.trim() ? cap.binaryPath.trim() : null;
       const nextDetail = typeof cap.detail === "string" ? cap.detail.trim() : "";
 
       const prevKnownVersion = prev?.lastKnownVersion ?? prev?.version ?? null;
       const versionChanged = Boolean(prevKnownVersion && nextVersion && prevKnownVersion !== nextVersion);
+      const prevAuthStatus = prev
+        ? inferPersistedAuthStatus(agentId, prev.available, prev.authenticated, prev.authStatus)
+        : null;
 
       const differs = !prev
         || prev.available !== nextAvailable
         || prev.authenticated !== nextAuthenticated
+        || prevAuthStatus !== nextAuthStatus
         || prev.version !== nextVersion
         || prev.binaryPath !== nextBinaryPath
         || prev.detail !== nextDetail
@@ -540,6 +680,7 @@ export class AcpCapabilityStore {
         agentId,
         available: nextAvailable,
         authenticated: nextAuthenticated,
+        authStatus: nextAuthStatus,
         version: nextVersion,
         lastKnownVersion: nextVersion ?? prevKnownVersion,
         previousVersion: versionChanged ? prevKnownVersion : (prev?.previousVersion ?? null),
@@ -570,9 +711,10 @@ export class AcpCapabilityStore {
 
     for (const card of Object.values(state.cards)) {
       if (card.nodeId !== nodeId || seenAgents.has(card.agentId)) continue;
-      if (card.available || card.authenticated) {
+      if (card.available || card.authenticated || card.authStatus !== "unauthenticated") {
         card.available = false;
         card.authenticated = false;
+        card.authStatus = "unauthenticated";
         card.detail = "远程节点未上报该代理。";
         card.lastProbedAt = now;
         changed = true;
@@ -679,6 +821,7 @@ export class AcpCapabilityStore {
       durationMs: number | null;
       rework: boolean;
       finishedAt: string | null;
+      errorText?: string | null;
     }) => {
       const key = makeCardKey(sample.nodeId, sample.agentId);
       const acc = getAcc(key);
@@ -694,6 +837,11 @@ export class AcpCapabilityStore {
       if (sample.finishedAt && (!acc.lastRunAt || sample.finishedAt > acc.lastRunAt)) {
         acc.lastRunAt = sample.finishedAt;
       }
+      acc.recentSamples.push({
+        status: sample.status,
+        errorText: sample.errorText ?? null,
+        finishedAt: sample.finishedAt,
+      });
 
       let kindAcc = acc.byTaskKind.get(sample.taskKind);
       if (!kindAcc) {
@@ -717,16 +865,6 @@ export class AcpCapabilityStore {
         kindAcc.durationSumMs += sample.durationMs;
         kindAcc.durationCount += 1;
       }
-    };
-
-    const feedbackCache = new Map<string, DeliveryFeedbackRecord[]>();
-    const getFeedback = (taskId: string): DeliveryFeedbackRecord[] => {
-      let cached = feedbackCache.get(taskId);
-      if (!cached) {
-        cached = this.feedbackLedger.listForTask(taskId);
-        feedbackCache.set(taskId, cached);
-      }
-      return cached;
     };
 
     // Index latest recorded outcome per workSessionId to enrich DB attempts without double-counting.
@@ -765,6 +903,83 @@ export class AcpCapabilityStore {
       // Read-only fallback if DB is closing during shutdown
       attemptRows = [];
     }
+
+    // Batch-load delivery_feedback for all relevant taskIds in a single SQL IN(...) pass (avoids N+1 queries).
+    const feedbackCache = new Map<string, DeliveryFeedbackRecord[]>();
+    const allTaskIds = new Set<string>();
+    for (const row of attemptRows) allTaskIds.add(row.task_id);
+    for (const outcome of state.outcomes) allTaskIds.add(outcome.workSessionId);
+    if (allTaskIds.size > 0) {
+      const taskIdList = Array.from(allTaskIds);
+      for (const id of taskIdList) feedbackCache.set(id, []);
+      try {
+        const CHUNK = 400;
+        for (let i = 0; i < taskIdList.length; i += CHUNK) {
+          const chunk = taskIdList.slice(i, i + CHUNK);
+          const placeholders = chunk.map(() => "?").join(",");
+          const rows = this.db.raw.query<{
+            id: string;
+            task_id: string;
+            task_revision: number;
+            attempt_id: string | null;
+            rule_id: string;
+            rule_version: number;
+            audience: string;
+            decision: string;
+            delivered: number;
+            artifact_id: string | null;
+            artifact_version: number | null;
+            verified_followed: number | null;
+            user_feedback: string;
+            feedback_note: string | null;
+            feedback_at: string | null;
+            created_at: string;
+            updated_at: string;
+          }, string[]>(
+            `SELECT id, task_id, task_revision, attempt_id, rule_id, rule_version, audience, decision, delivered,
+                    artifact_id, artifact_version, verified_followed, user_feedback, feedback_note, feedback_at,
+                    created_at, updated_at
+             FROM delivery_feedback
+             WHERE task_id IN (${placeholders})
+             ORDER BY created_at ASC, rowid ASC`,
+          ).all(...chunk);
+          for (const r of rows) {
+            const list = feedbackCache.get(r.task_id);
+            if (!list) continue;
+            list.push({
+              id: r.id,
+              taskId: r.task_id,
+              taskRevision: r.task_revision,
+              attemptId: r.attempt_id,
+              ruleId: r.rule_id,
+              ruleVersion: r.rule_version,
+              audience: r.audience as DeliveryFeedbackRecord["audience"],
+              decision: r.decision as DeliveryFeedbackRecord["decision"],
+              delivered: Boolean(r.delivered),
+              artifactId: r.artifact_id,
+              artifactVersion: r.artifact_version,
+              verifiedFollowed: r.verified_followed === null ? null : Boolean(r.verified_followed),
+              userFeedback: r.user_feedback as DeliveryFeedbackRecord["userFeedback"],
+              feedbackNote: r.feedback_note,
+              feedbackAt: r.feedback_at,
+              createdAt: r.created_at,
+              updatedAt: r.updated_at,
+            });
+          }
+        }
+      } catch {
+        // Fallback to FeedbackLedger if direct batch query fails
+        feedbackCache.clear();
+      }
+    }
+    const getFeedback = (taskId: string): DeliveryFeedbackRecord[] => {
+      let cached = feedbackCache.get(taskId);
+      if (!cached) {
+        cached = this.feedbackLedger.listForTask(taskId);
+        feedbackCache.set(taskId, cached);
+      }
+      return cached;
+    };
 
     for (const row of attemptRows) {
       const brief = safeParseJsonObject(row.brief_json);
@@ -837,6 +1052,7 @@ export class AcpCapabilityStore {
         durationMs,
         rework: hasRework,
         finishedAt: row.finished_at ?? row.updated_at ?? row.started_at,
+        errorText: row.error_text ?? hint?.errorText ?? null,
       });
     }
 
@@ -859,6 +1075,7 @@ export class AcpCapabilityStore {
         durationMs: outcome.durationMs,
         rework: hasRework,
         finishedAt: outcome.finishedAt,
+        errorText: outcome.errorText,
       });
     }
 
@@ -883,15 +1100,25 @@ export class AcpCapabilityStore {
 
       const persisted = state.cards[key];
       const available = persisted?.available ?? false;
-      const authenticated = persisted?.authenticated ?? false;
+      const acc = statsByKey.get(key);
+      const stats = finalizeAccumulator(acc);
+      const baseAuthStatus: AcpAuthStatus = persisted
+        ? inferPersistedAuthStatus(agentId, available, persisted.authenticated, persisted.authStatus)
+        : "unauthenticated";
+      // Promote unverified binary-only agents empirically once they have at least one verified completed run.
+      const authStatus: AcpAuthStatus = available && baseAuthStatus === "unverified_binary_only" && stats.completedRuns > 0
+        ? "verified"
+        : baseAuthStatus;
+      const authenticated = authStatus === "verified";
+      const healthInfo = computeAgentHealth(acc, authStatus);
       const remoteNode = nodeId !== DEFAULT_ACP_NODE_ID ? this.deviceNodeHub?.getNode(nodeId) : null;
       const isRegisteredRemote = Boolean(remoteNode && !remoteNode.isLocal);
       const enabled = isRegisteredRemote
         ? Boolean(profile.enabled && remoteNode!.enabled && !remoteNode!.revoked)
         : profile.enabled;
       const ready = isRegisteredRemote
-        ? Boolean(remoteNode!.online && enabled && available && authenticated)
-        : Boolean(profile.enabled && available && authenticated);
+        ? Boolean(remoteNode!.online && enabled && available && authStatus !== "unauthenticated")
+        : Boolean(profile.enabled && available && authStatus !== "unauthenticated");
       const detail = isRegisteredRemote && !remoteNode!.online
         ? `节点 ${nodeId} 当前离线`
         : (persisted?.detail ?? (persisted ? "" : "尚未探测该代理状态。"));
@@ -909,7 +1136,11 @@ export class AcpCapabilityStore {
         worktreeIsolation: profile.worktreeIsolation,
         available,
         authenticated,
+        authStatus,
         ready,
+        health: healthInfo.health,
+        consecutiveFailures: healthInfo.consecutiveFailures,
+        lastError: healthInfo.lastError,
         version: persisted?.version ?? null,
         previousVersion: persisted?.previousVersion ?? null,
         binaryPath: persisted?.binaryPath ?? (profile.binaryPath || null),
@@ -918,7 +1149,7 @@ export class AcpCapabilityStore {
         needsResearch: persisted?.needsResearch ?? false,
         versionChangedAt: persisted?.versionChangedAt ?? null,
         lastProbedAt: persisted?.lastProbedAt ?? null,
-        stats: finalizeAccumulator(statsByKey.get(key)),
+        stats,
       });
     }
 
@@ -929,11 +1160,19 @@ export class AcpCapabilityStore {
       seenKeys.add(key);
       const profile = settings.acpProfiles[persisted.agentId];
       const preset = getAcpAgentPreset(persisted.agentId);
+      const acc = statsByKey.get(key);
+      const stats = finalizeAccumulator(acc);
+      const baseAuthStatus = inferPersistedAuthStatus(persisted.agentId, persisted.available, persisted.authenticated, persisted.authStatus);
+      const authStatus: AcpAuthStatus = persisted.available && baseAuthStatus === "unverified_binary_only" && stats.completedRuns > 0
+        ? "verified"
+        : baseAuthStatus;
+      const authenticated = authStatus === "verified";
+      const healthInfo = computeAgentHealth(acc, authStatus);
       const remoteNode = persisted.nodeId !== DEFAULT_ACP_NODE_ID ? this.deviceNodeHub?.getNode(persisted.nodeId) : null;
       const isActiveRemote = Boolean(remoteNode && !remoteNode.isLocal && !remoteNode.revoked);
       const enabled = isActiveRemote ? remoteNode!.enabled : false;
       const ready = isActiveRemote
-        ? Boolean(remoteNode!.online && remoteNode!.enabled && persisted.available && persisted.authenticated)
+        ? Boolean(remoteNode!.online && remoteNode!.enabled && persisted.available && authStatus !== "unauthenticated")
         : false;
       const detail = isActiveRemote && !remoteNode!.online
         ? `节点 ${remoteNode!.nodeId} 当前离线`
@@ -950,8 +1189,12 @@ export class AcpCapabilityStore {
         sandbox: profile.sandbox,
         worktreeIsolation: profile.worktreeIsolation,
         available: persisted.available,
-        authenticated: persisted.authenticated,
+        authenticated,
+        authStatus,
         ready,
+        health: healthInfo.health,
+        consecutiveFailures: healthInfo.consecutiveFailures,
+        lastError: healthInfo.lastError,
         version: persisted.version,
         previousVersion: persisted.previousVersion,
         binaryPath: persisted.binaryPath,
@@ -960,7 +1203,7 @@ export class AcpCapabilityStore {
         needsResearch: isActiveRemote ? persisted.needsResearch : false,
         versionChangedAt: persisted.versionChangedAt,
         lastProbedAt: persisted.lastProbedAt,
-        stats: finalizeAccumulator(statsByKey.get(key)),
+        stats,
       });
     }
 
@@ -981,23 +1224,99 @@ export class AcpCapabilityStore {
     };
   }
 
+  /** Returns a lightweight health map keyed by `${nodeId}::${agentId}` for WorkExecutorRouter auto-selection. */
+  public getRoutingHealthSnapshot(): Map<string, AcpAgentRoutingHealth> {
+    const snapshot = this.getRosterSnapshot();
+    const wikiWarnings = this.cognitiveIndex
+      ? collectWikiUnavailableAcpWarnings(this.cognitiveIndex)
+      : null;
+    const out = new Map<string, AcpAgentRoutingHealth>();
+    for (const entry of snapshot.entries) {
+      out.set(makeCardKey(entry.nodeId, entry.agentId), {
+        nodeId: entry.nodeId,
+        agentId: entry.agentId,
+        enabled: entry.enabled,
+        available: entry.available,
+        authenticated: entry.authenticated,
+        authStatus: entry.authStatus,
+        ready: entry.ready,
+        health: entry.health,
+        consecutiveFailures: entry.consecutiveFailures,
+        lastError: entry.lastError,
+        wikiUnavailable: Boolean(wikiWarnings?.has(entry.agentId)),
+        totalRuns: entry.stats.totalRuns,
+        completedRuns: entry.stats.completedRuns,
+      });
+    }
+    return out;
+  }
+
+  private buildRosterCacheKey(
+    maxChars: number,
+    unavailableWarnings?: ReadonlyMap<string, { updatedAt: string; note?: string }>,
+  ): string {
+    const stateRaw = this.db.getState(STATE_KEY) ?? "";
+    const settingsRaw = this.db.getState("external_executor_settings_v2")
+      ?? this.db.getState("external_executor_settings_v1")
+      ?? "";
+    let dbWatermark = "";
+    try {
+      const row = this.db.raw.query<{ w: string }, []>(
+        `SELECT (
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM work_attempts)
+           || '|' ||
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM delivery_feedback)
+         ) AS w`,
+      ).get();
+      dbWatermark = row?.w ?? "";
+    } catch {
+      // Fallback safely if DB is closing.
+    }
+    const remoteSig = this.deviceNodeHub
+      ? this.deviceNodeHub
+          .listNodes()
+          .map((n) => `${n.nodeId}:${n.online ? 1 : 0}:${n.enabled ? 1 : 0}:${n.revoked ? 1 : 0}`)
+          .sort()
+          .join(",")
+      : "";
+    const warnSig = unavailableWarnings && unavailableWarnings.size > 0
+      ? Array.from(unavailableWarnings.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([id, w]) => `${id}@${w.updatedAt}`)
+          .join(",")
+      : "";
+    return `${this.mutationVersion}|${maxChars}|${dbWatermark}|${remoteSig}|${warnSig}|${settingsRaw}|${stateRaw}`;
+  }
+
   /**
-   * Renders a compact `[AVAILABLE ACP ROSTER]` block listing ready ACP agents for dynamic
+   * Renders a compact, cache-stable `[AVAILABLE ACP ROSTER]` block listing ready ACP agents for dynamic
    * `[TURN CONTEXT]` injection. Returns `""` when no ACP agents are ready so existing prompts stay untouched.
+   * Deliberately omits volatile per-turn timestamps and memoizes output so Prompt Cache prefixes stay warm.
    */
   public renderRosterForPrompt(options: {
     maxChars?: number;
     unavailableWarnings?: ReadonlyMap<string, { updatedAt: string; note?: string }>;
   } = {}): string {
+    const maxChars = Math.max(120, Math.min(8000, Math.floor(options.maxChars ?? 1600)));
+    const cacheKey = this.buildRosterCacheKey(maxChars, options.unavailableWarnings);
+    if (this.rosterPromptCache && this.rosterPromptCache.key === cacheKey) {
+      return this.rosterPromptCache.value;
+    }
+
     const snapshot = this.getRosterSnapshot();
     const readyEntries = snapshot.entries.filter((e) => e.ready);
-    if (readyEntries.length === 0) return "";
+    if (readyEntries.length === 0) {
+      this.rosterPromptCache = { key: cacheKey, value: "" };
+      return "";
+    }
 
-    const maxChars = Math.max(120, Math.min(8000, Math.floor(options.maxChars ?? 1600)));
+    const healthRank = (h: AcpAgentHealthState): number => (h === "healthy" ? 0 : h === "degraded" ? 1 : 2);
     const sorted = [...readyEntries].sort((a, b) => {
       const aWarn = options.unavailableWarnings?.has(a.agentId) ? 1 : 0;
       const bWarn = options.unavailableWarnings?.has(b.agentId) ? 1 : 0;
       if (aWarn !== bWarn) return aWarn - bWarn;
+      const hDiff = healthRank(a.health) - healthRank(b.health);
+      if (hDiff !== 0) return hDiff;
       const aDefault = a.agentId === snapshot.defaultAgentId && a.nodeId === snapshot.defaultNodeId ? 1 : 0;
       const bDefault = b.agentId === snapshot.defaultAgentId && b.nodeId === snapshot.defaultNodeId ? 1 : 0;
       if (aDefault !== bDefault) return bDefault - aDefault;
@@ -1008,8 +1327,13 @@ export class AcpCapabilityStore {
       return `${a.nodeId}/${a.agentId}`.localeCompare(`${b.nodeId}/${b.agentId}`);
     });
 
-    const generatedLocal = formatLocalTimestamp(snapshot.generatedAt);
-    const header = `[AVAILABLE ACP ROSTER]\n以下为已启用且通过基础探测的 ACP 代理快照（generated=${generatedLocal}；ready 仅表示已启用且本机二进制/基础鉴权探测通过，若用户已明确声明某代理不可用，须以用户确认为准，并可调用 acp_agent_manage 禁用；委派格式 work_session(action="spawn", profile="coding", executor="<agentId>", nodeId="<nodeId>")）：`;
+    const latestProbedIso = sorted
+      .map((e) => e.lastProbedAt)
+      .filter((t): t is string => Boolean(t))
+      .sort()
+      .at(-1) ?? null;
+    const probedLabel = latestProbedIso ? formatLocalTimestamp(latestProbedIso) : "unknown";
+    const header = `[AVAILABLE ACP ROSTER]\n以下为已启用且通过基础探测的 ACP 代理快照（lastProbed=${probedLabel}；ready 仅表示已启用且本机二进制/基础鉴权探测通过，若用户已明确声明某代理不可用，须以用户确认为准，并可调用 acp_agent_manage 禁用；委派格式 work_session(action="spawn", profile="coding", executor="<agentId>", nodeId="<nodeId>")）：`;
     const footer = "[/AVAILABLE ACP ROSTER]";
 
     const lines: string[] = [header];
@@ -1025,8 +1349,7 @@ export class AcpCapabilityStore {
         ? `${e.stats.completedRuns}/${e.stats.totalRuns} ok (${successRate}%), rework=${e.stats.reworkCount}, avg=${formatDurationShort(e.stats.avgDurationMs)}`
         : "no runs yet";
       const warn = options.unavailableWarnings?.get(e.agentId);
-      const preset = getAcpAgentPreset(e.agentId);
-      const authUnverified = !preset.supportsLoginStatusCheck && e.stats.totalRuns === 0;
+      const authUnverified = e.authStatus === "unverified_binary_only";
       const parts = [
         `node=${e.nodeId}`,
         `role=${e.roleTag || "general_coding"}`,
@@ -1035,6 +1358,11 @@ export class AcpCapabilityStore {
         `probed=${e.lastProbedAt ? formatLocalTimestamp(e.lastProbedAt) : "unknown"}`,
         `stats=${statsSummary}`,
         ...(authUnverified ? ["auth=unverified_binary_only"] : []),
+        ...(e.health === "circuit_open"
+          ? [`health=circuit_open(failures=${e.consecutiveFailures}; DO NOT auto-dispatch)`]
+          : e.health === "degraded"
+            ? [`health=degraded(failures=${e.consecutiveFailures})`]
+            : []),
         ...(e.needsResearch ? ["needsResearch=true"] : []),
         ...(warn ? [`WARNING=user_reported_unavailable@${formatLocalTimestamp(warn.updatedAt)} (DO NOT auto-dispatch; disable via acp_agent_manage or verify with user)`] : []),
       ];
@@ -1057,9 +1385,11 @@ export class AcpCapabilityStore {
 
     lines.push(footer);
     const rendered = lines.join("\n");
-    if (rendered.length <= maxChars) return rendered;
-    const budget = Math.max(20, maxChars - footer.length - 2);
-    return `${rendered.slice(0, budget).trimEnd()}\n${footer}`;
+    const finalRendered = rendered.length <= maxChars
+      ? rendered
+      : `${rendered.slice(0, Math.max(20, maxChars - footer.length - 2)).trimEnd()}\n${footer}`;
+    this.rosterPromptCache = { key: cacheKey, value: finalRendered };
+    return finalRendered;
   }
 
   /**
@@ -1150,6 +1480,14 @@ export class AcpCapabilityStore {
   }
 }
 
+const ACP_AGENT_WARNING_REGEXES: Array<{ agentId: AcpAgentPresetId; regex: RegExp }> = ALL_ACP_AGENT_IDS.map((agentId) => {
+  const hyphen = agentId.replace(/_/g, "-");
+  return {
+    agentId,
+    regex: new RegExp(`(?:^|[^a-z0-9_-])(?:${agentId}|${hyphen})(?:$|[^a-z0-9_-])`, "i"),
+  };
+});
+
 export function collectWikiUnavailableAcpWarnings(
   cognitiveIndex: CognitiveIndex,
 ): Map<string, { updatedAt: string; note?: string }> {
@@ -1159,10 +1497,8 @@ export function collectWikiUnavailableAcpWarnings(
     for (const ep of episodes) {
       if ((ep.currentStatus ?? "").toLowerCase() !== "unavailable") continue;
       const candidates = [ep.entityKey ?? "", ep.title ?? ""].join(" ").toLowerCase();
-      for (const agentId of ALL_ACP_AGENT_IDS) {
-        const hyphen = agentId.replace(/_/g, "-");
-        const re = new RegExp(`(?:^|[^a-z0-9_-])(?:${agentId}|${hyphen})(?:$|[^a-z0-9_-])`, "i");
-        if (re.test(candidates)) {
+      for (const { agentId, regex } of ACP_AGENT_WARNING_REGEXES) {
+        if (regex.test(candidates)) {
           const prev = warnings.get(agentId);
           if (!prev || ep.updatedAt.localeCompare(prev.updatedAt) > 0) {
             warnings.set(agentId, { updatedAt: ep.updatedAt, note: ep.title });
@@ -1234,6 +1570,8 @@ export function createAcpAgentManageTool(deps: {
               ready: e.ready,
               available: e.available,
               authenticated: e.authenticated,
+              authStatus: e.authStatus,
+              health: e.health,
               roleTag: e.roleTag,
               lastProbedAt: e.lastProbedAt ? formatLocalTimestamp(e.lastProbedAt) : null,
               detail: e.detail,

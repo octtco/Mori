@@ -25,6 +25,17 @@ export class ReversibleWorkspace {
   private readonly maxFileBytes: number;
   private readonly maxTotalBytes: number;
   private readonly maxSnapshotBytes: number;
+  private readonly inspectCache = new Map<string, {
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    size: bigint;
+    ino: bigint;
+    dev: bigint;
+    mimeType: string;
+    isText: boolean;
+    isImage: boolean;
+    contentHash: string | null;
+  }>();
 
   constructor(config: WorkspaceConfig) {
     fs.mkdirSync(config.workspaceDir, { recursive: true });
@@ -39,7 +50,7 @@ export class ReversibleWorkspace {
   public resolveSafePath(relativePath: string, options: { allowRoot?: boolean } = {}): string {
     if (typeof relativePath !== "string" || relativePath.includes("\0")) throw new Error("Invalid workspace path.");
     const trimmed = relativePath.trim();
-    if (!trimmed || trimmed === ".") {
+    if (!trimmed || trimmed === "." || (options.allowRoot && (trimmed === "/" || trimmed === "./"))) {
       if (options.allowRoot) return this.workspaceDir;
       throw new Error("Workspace file path cannot be empty.");
     }
@@ -94,6 +105,7 @@ export class ReversibleWorkspace {
     const { full } = this.checkedFile(relativePath);
     if (this.computeDirSize(this.workspaceDir) > this.maxTotalBytes) throw new Error("Workspace disk quota exceeded.");
     fs.chmodSync(full, 0o600);
+    this.inspectCache.delete(path.relative(this.workspaceDir, full));
   }
 
   public readFileBytes(relativePath: string) {
@@ -116,19 +128,72 @@ export class ReversibleWorkspace {
   }
 
   public inspectFile(relativePath: string, bytes?: Buffer) {
-    const { full, stat } = this.checkedFile(relativePath), rel = path.relative(this.workspaceDir, full);
+    const full = this.resolveSafePath(relativePath);
+    const stat = fs.lstatSync(full, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Expected a regular, unlinked workspace file.");
+    const sizeBytes = Number(stat.size);
+    if (sizeBytes > this.maxFileBytes) throw new Error(`File exceeds maximum readable size (${this.maxFileBytes} bytes).`);
+    const rel = path.relative(this.workspaceDir, full);
+    const inodeKey = `${stat.dev.toString()}:${stat.ino.toString()}`;
+    const updatedAt = new Date(Number(stat.mtimeMs)).toISOString();
+
+    if (!bytes) {
+      const cached = this.inspectCache.get(rel);
+      if (
+        cached
+        && cached.mtimeNs === stat.mtimeNs
+        && cached.ctimeNs === stat.ctimeNs
+        && cached.size === stat.size
+        && cached.ino === stat.ino
+        && cached.dev === stat.dev
+      ) {
+        return {
+          path: rel,
+          basename: path.basename(full),
+          sizeBytes,
+          updatedAt,
+          mimeType: cached.mimeType,
+          isText: cached.isText,
+          isImage: cached.isImage,
+          snapshotsCount: this.listSnapshots(rel).length,
+          contentHash: cached.contentHash,
+          inodeKey,
+        };
+      }
+    }
+
     const mimeType = mimeTypes[path.extname(full).toLowerCase()] ?? "application/octet-stream";
     const isImage = mimeType.startsWith("image/") && mimeType !== "image/svg+xml";
-    const data = bytes ?? (stat.size <= 512 * 1024 ? this.readFileBytes(rel) : undefined);
+    const data = bytes ?? (sizeBytes <= 512 * 1024 ? this.readFileBytes(rel) : undefined);
     let isText = !isImage && mimeType !== "application/pdf";
     if (mimeType === "application/octet-stream") {
       const checkBytes = data ?? this.readFileBytes(rel);
       isText = !checkBytes.includes(0) && isUtf8(checkBytes);
     }
     const contentHash = data ? crypto.createHash("sha256").update(data).digest("hex") : null;
-    const inodeKey = `${stat.dev}:${stat.ino}`;
-    return { path: rel, basename: path.basename(full), sizeBytes: stat.size, updatedAt: stat.mtime.toISOString(),
-      mimeType, isText, isImage, snapshotsCount: this.listSnapshots(rel).length, contentHash, inodeKey };
+    this.inspectCache.set(rel, {
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs,
+      size: stat.size,
+      ino: stat.ino,
+      dev: stat.dev,
+      mimeType,
+      isText,
+      isImage,
+      contentHash,
+    });
+    return {
+      path: rel,
+      basename: path.basename(full),
+      sizeBytes,
+      updatedAt,
+      mimeType,
+      isText,
+      isImage,
+      snapshotsCount: this.listSnapshots(rel).length,
+      contentHash,
+      inodeKey,
+    };
   }
 
   public writeConflictCopy(relativePath: string, content: string): { path: string; sizeBytes: number } {
@@ -168,12 +233,14 @@ export class ReversibleWorkspace {
     const tmp = `${full}.tmp.${crypto.randomUUID().slice(0, 8)}`;
     fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, full);
+    this.inspectCache.delete(rel);
     return { path: rel, sizeBytes: bytes, snapshotId };
   }
 
   public deleteFile(relativePath: string, options: { privacyPurge?: boolean } = {}) {
     const full = this.resolveSafePath(relativePath), rel = path.relative(this.workspaceDir, full);
     if (!fs.existsSync(full)) return { path: rel, deleted: false, snapshotsPurged: false, snapshotId: null as string | null };
+    this.inspectCache.delete(rel);
     if (options.privacyPurge) {
       const snapDir = this.snapshotDirFor(rel);
       if (fs.existsSync(snapDir)) fs.rmSync(snapDir, { recursive: true, force: true });
@@ -201,6 +268,7 @@ export class ReversibleWorkspace {
     fs.copyFileSync(snapPath, tmp, fs.constants.COPYFILE_EXCL);
     try { fs.renameSync(tmp, full); } finally { fs.rmSync(tmp, { force: true }); }
     fs.unlinkSync(snapPath);
+    this.inspectCache.delete(rel);
     return { path: rel, restoredFrom: latest };
   }
 
@@ -273,14 +341,15 @@ export function createWorkspaceTools(
     {
       descriptor: {
         name: "workspace_read",
-        description: "只读访问助理专属安全工作区：action=read 读取文件，action=list 列出文件列表（禁止越界与符号链接）。",
+        description: "只读访问助理专属安全工作区：action=read 读取文件，action=list 列出文件列表（dir 省略或传 \".\" / \"/\" 均列出工作区根目录，禁止越界与符号链接）。",
         parameters: { type: "object", properties: { action: { type: "string", enum: ["read", "list"] }, path: { type: "string", minLength: 1, maxLength: 240 }, dir: { type: "string" } }, additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "personal",
       },
       async execute(args) {
         const action = typeof args.action === "string" ? args.action : (typeof args.path === "string" && args.path.trim() ? "read" : "list");
         if (action === "list") {
-          const dir = typeof args.dir === "string" ? args.dir : ".";
+          const rawDir = typeof args.dir === "string" ? args.dir.trim() : ".";
+          const dir = !rawDir || rawDir === "/" || rawDir === "./" ? "." : rawDir;
           return { output: { files: workspace.listFiles(dir) }, dataClass: dcOf(dir, true) };
         }
         if (typeof args.path !== "string" || !args.path.trim()) throw new Error("`path` is required for workspace_read(action=read).");

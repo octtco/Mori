@@ -24,6 +24,7 @@ export interface AcpInitializeResult {
     sessionCapabilities?: { resume?: Record<string, unknown>; fork?: Record<string, unknown>; list?: Record<string, unknown> };
   };
   authMethods?: Array<{ id: string; name?: string; description?: string }>;
+  _meta?: Record<string, unknown>;
 }
 
 export interface AcpSessionModeOption {
@@ -106,6 +107,40 @@ export interface AcpPromptResult {
   usage?: AcpUsageMetrics;
 }
 
+export interface AcpPromptOptions {
+  timeoutMs?: number;
+  /** Soft idle stall warning threshold in ms (default 90_000; <= 0 disables soft warning). */
+  softStallMs?: number;
+  /** Hard idle stall abort threshold in ms (default 180_000; <= 0 disables hard stall abort). */
+  hardStallMs?: number;
+  /** Invoked once per idle streak when softStallMs elapses without activity while not paused. */
+  onSoftStall?: (info: { sessionId: string; idleMs: number }) => void;
+  /** Returns true while human approval is pending; pauses BOTH idle-stall and overall timeout countdowns. */
+  isPaused?: () => boolean;
+}
+
+export class AcpPromptStallError extends Error {
+  public readonly code = "acp_idle_stall";
+  constructor(
+    public readonly sessionId: string,
+    public readonly idleMs: number,
+  ) {
+    super(`ACP session '${sessionId}' stalled with no activity for ${Math.round(idleMs)}ms (acp_idle_stall).`);
+    this.name = "AcpPromptStallError";
+  }
+}
+
+export class AcpPromptTimeoutError extends Error {
+  public readonly code = "acp_execution_timeout";
+  constructor(
+    public readonly timeoutMs: number,
+    public readonly activeElapsedMs: number,
+  ) {
+    super(`ACP request 'session/prompt' timed out after ${Math.round(activeElapsedMs)}ms active execution (limit ${timeoutMs}ms).`);
+    this.name = "AcpPromptTimeoutError";
+  }
+}
+
 export interface AcpClientOptions {
   command: string;
   args: readonly string[];
@@ -162,8 +197,10 @@ export class AcpStdioClient {
   private updateHandler?: (event: AcpSessionUpdateEvent) => void;
   private permissionHandler?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
   private frameHandler?: (event: AcpRawFrameEvent) => void;
+  private lastActivityAtMs = Date.now();
   public agentCapabilities: AcpInitializeResult["agentCapabilities"] = undefined;
   public agentInfo: AcpInitializeResult["agentInfo"] = undefined;
+  public initializeMeta: Record<string, unknown> | undefined = undefined;
 
   constructor(private readonly options: AcpClientOptions) {
     this.updateHandler = options.onSessionUpdate;
@@ -188,6 +225,8 @@ export class AcpStdioClient {
 
   public getStderrTail(): string { return this.stderrChunks.join("").trim().slice(-2000); }
   public getExitInfo(): { code: number | null; signal: NodeJS.Signals | null } | null { return this.exitInfo; }
+  public getLastActivityAtMs(): number { return this.lastActivityAtMs; }
+  public recordActivity(): void { this.lastActivityAtMs = Date.now(); }
 
   public setHandlers(handlers: {
     onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
@@ -207,6 +246,7 @@ export class AcpStdioClient {
   private bindStreams(): void {
     this.child.stdout?.setEncoding("utf8");
     this.child.stdout?.on("data", (chunk: string) => {
+      this.lastActivityAtMs = Date.now();
       this.stdoutBuf += chunk;
       let idx = this.stdoutBuf.indexOf("\n");
       while (idx !== -1) {
@@ -219,6 +259,7 @@ export class AcpStdioClient {
 
     this.child.stderr?.setEncoding("utf8");
     this.child.stderr?.on("data", (chunk: string) => {
+      this.lastActivityAtMs = Date.now();
       this.stderrChunks.push(chunk);
       while (this.stderrChunks.length > 60) this.stderrChunks.shift();
     });
@@ -451,6 +492,9 @@ export class AcpStdioClient {
     this.initialized = true;
     this.agentCapabilities = res.agentCapabilities;
     this.agentInfo = res.agentInfo;
+    this.initializeMeta = res._meta && typeof res._meta === "object" && !Array.isArray(res._meta)
+      ? res._meta
+      : undefined;
     return res;
   }
 
@@ -496,13 +540,144 @@ export class AcpStdioClient {
   public async prompt(
     sessionId: string,
     promptBlocks: ReadonlyArray<{ type: "text"; text: string }>,
-    options: { timeoutMs?: number } = {},
+    options: AcpPromptOptions = {},
   ): Promise<AcpPromptResult> {
-    return this.request<AcpPromptResult>(
-      "session/prompt",
-      { sessionId, prompt: promptBlocks },
-      options.timeoutMs ?? 900_000,
-    );
+    if (!this.isAlive()) return Promise.reject(new Error("ACP client is not alive for session/prompt."));
+    const timeoutMs = options.timeoutMs ?? 900_000;
+    const hardStallMs = options.hardStallMs !== undefined ? options.hardStallMs : 180_000;
+    const softStallMs = options.softStallMs !== undefined
+      ? options.softStallMs
+      : (hardStallMs > 0 ? Math.min(90_000, Math.floor(hardStallMs / 2)) : 0);
+
+    const id = this.nextId++;
+    const key = String(id);
+    this.lastActivityAtMs = Date.now();
+
+    return new Promise<AcpPromptResult>((resolve, reject) => {
+      let settled = false;
+      let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+      const cleanup = () => {
+        if (watchdogTimer) {
+          clearInterval(watchdogTimer);
+          watchdogTimer = null;
+        }
+      };
+      const finishResolve = (value: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value as AcpPromptResult);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      this.pending.set(key, {
+        method: "session/prompt",
+        resolve: finishResolve,
+        reject: finishReject,
+        timer: null,
+      });
+
+      const activeThresholds = [timeoutMs, softStallMs, hardStallMs].filter((v) => v > 0);
+      if (activeThresholds.length > 0) {
+        const minThreshold = Math.min(...activeThresholds);
+        const tickMs = Math.min(1000, Math.max(15, Math.floor(minThreshold / 4)));
+        let activeElapsedMs = 0;
+        let idleMs = 0;
+        let softStallNotified = false;
+        let lastTickMs = Date.now();
+        let lastObservedActivityMs = this.lastActivityAtMs;
+
+        watchdogTimer = setInterval(() => {
+          if (settled) {
+            cleanup();
+            return;
+          }
+          const now = Date.now();
+          const delta = Math.max(0, now - lastTickMs);
+          lastTickMs = now;
+
+          let paused = false;
+          try {
+            paused = options.isPaused?.() === true;
+          } catch {
+            paused = false;
+          }
+
+          if (paused) {
+            // Waiting for human approval pauses BOTH idle-stall and overall execution countdowns!
+            idleMs = 0;
+            softStallNotified = false;
+            lastObservedActivityMs = this.lastActivityAtMs;
+            return;
+          }
+
+          activeElapsedMs += delta;
+          if (this.lastActivityAtMs > lastObservedActivityMs) {
+            lastObservedActivityMs = this.lastActivityAtMs;
+            idleMs = 0;
+            softStallNotified = false;
+          } else {
+            idleMs += delta;
+          }
+
+          if (softStallMs > 0 && !softStallNotified && idleMs >= softStallMs) {
+            softStallNotified = true;
+            this.emitFrame({
+              direction: "meta",
+              rpcId: id,
+              method: "session/prompt",
+              eventKind: "idle_stall_warning",
+              payload: { sessionId, idleMs, softStallMs, hardStallMs },
+            });
+            try {
+              options.onSoftStall?.({ sessionId, idleMs });
+            } catch {
+              // Soft stall callback is strictly fail-open
+            }
+          }
+
+          if (hardStallMs > 0 && idleMs >= hardStallMs) {
+            this.pending.delete(key);
+            this.emitFrame({
+              direction: "meta",
+              rpcId: id,
+              method: "session/prompt",
+              eventKind: "idle_stall_abort",
+              payload: { sessionId, idleMs, hardStallMs },
+            });
+            try { this.cancel(sessionId); } catch { /* best-effort cancel on hard stall */ }
+            finishReject(new AcpPromptStallError(sessionId, idleMs));
+            return;
+          }
+
+          if (timeoutMs > 0 && activeElapsedMs >= timeoutMs) {
+            this.pending.delete(key);
+            this.emitFrame({
+              direction: "meta",
+              rpcId: id,
+              method: "session/prompt",
+              eventKind: "rpc_timeout",
+              payload: { method: "session/prompt", timeoutMs, activeElapsedMs },
+            });
+            try { this.cancel(sessionId); } catch { /* best-effort cancel on timeout */ }
+            finishReject(new AcpPromptTimeoutError(timeoutMs, activeElapsedMs));
+          }
+        }, tickMs);
+        watchdogTimer.unref?.();
+      }
+
+      try {
+        this.writeFrame({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId, prompt: promptBlocks } });
+      } catch (err) {
+        this.pending.delete(key);
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   public cancel(sessionId: string): void {

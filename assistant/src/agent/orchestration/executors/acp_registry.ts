@@ -57,18 +57,23 @@ export interface AcpAgentCommandConfig {
   extraArgs?: readonly string[];
 }
 
+export type AcpAuthStatus = "verified" | "unverified_binary_only" | "unauthenticated";
+
 export interface AcpAgentStatus {
   agentId: AcpAgentPresetId;
   displayName: string;
   protocol: "acp_v1";
   available: boolean;
   authenticated: boolean;
+  authStatus: AcpAuthStatus;
   version: string | null;
   binaryPath: string | null;
   commandPreview: string;
   installCommand: string;
   detail: string;
 }
+
+export const DEFAULT_ACP_PROBE_CACHE_TTL_MS = 60_000;
 
 export const AGY_INSTALL_COMMAND = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 
@@ -416,12 +421,118 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-/** Resolves an executable binary path via explicit path -> env override -> PATH -> known LaunchAgent install dirs -> which lookup. */
-export function resolveAcpBinary(
+interface ProbeCacheEntry {
+  status: AcpAgentStatus;
+  cachedAtMs: number;
+  expiresAtMs: number;
+}
+
+const probeStatusCache = new Map<string, ProbeCacheEntry>();
+const inFlightProbePromises = new Map<string, Promise<AcpAgentStatus>>();
+
+function buildProbeCacheKey(config: AcpAgentCommandConfig, env: NodeJS.ProcessEnv): string {
+  const preset = getAcpAgentPreset(config.agentId);
+  const envBin = preset.envBinKey ? (env[preset.envBinKey] ?? "") : "";
+  return JSON.stringify([
+    config.agentId,
+    config.binaryPath?.trim() ?? "",
+    (config.customArgs ?? []).map((a) => a.trim()).filter(Boolean),
+    Boolean(config.sandbox),
+    Boolean(config.dangerouslySkipPermissions),
+    (config.extraArgs ?? []).map((a) => a.trim()).filter(Boolean),
+    env.HOME ?? "",
+    env.PATH ?? "",
+    envBin,
+  ]);
+}
+
+export function clearAcpProbeCache(agentId?: AcpAgentPresetId): void {
+  if (!agentId) {
+    probeStatusCache.clear();
+    return;
+  }
+  const prefix = JSON.stringify([agentId]).slice(0, -1);
+  for (const key of Array.from(probeStatusCache.keys())) {
+    if (key.startsWith(prefix)) probeStatusCache.delete(key);
+  }
+}
+
+export function getCachedAcpAgentStatus(
+  config: AcpAgentCommandConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { allowStale?: boolean } = {},
+): { status: AcpAgentStatus; stale: boolean } | null {
+  const entry = probeStatusCache.get(buildProbeCacheKey(config, env));
+  if (!entry) return null;
+  const stale = Date.now() >= entry.expiresAtMs;
+  if (stale && !options.allowStale) return null;
+  return { status: { ...entry.status }, stale };
+}
+
+function storeProbeCache(
+  config: AcpAgentCommandConfig,
+  env: NodeJS.ProcessEnv,
+  status: AcpAgentStatus,
+  cacheTtlMs = DEFAULT_ACP_PROBE_CACHE_TTL_MS,
+): void {
+  const now = Date.now();
+  const ttl = Math.max(0, Number.isFinite(cacheTtlMs) ? cacheTtlMs : DEFAULT_ACP_PROBE_CACHE_TTL_MS);
+  if (ttl <= 0) return;
+  probeStatusCache.set(buildProbeCacheKey(config, env), {
+    status: { ...status },
+    cachedAtMs: now,
+    expiresAtMs: now + ttl,
+  });
+}
+
+async function spawnCaptureAsync(
+  cmd: readonly string[],
+  options: { env: NodeJS.ProcessEnv; timeoutMs: number },
+): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  let proc: ReturnType<typeof Bun.spawn> | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  try {
+    proc = Bun.spawn([...cmd], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: options.env as Record<string, string | undefined>,
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc?.kill("SIGKILL");
+      } catch {
+        // Process already exited before timeout kill
+      }
+    }, Math.max(100, options.timeoutMs));
+    timer.unref?.();
+    const stdoutPromise = proc.stdout && typeof proc.stdout !== "number"
+      ? new Response(proc.stdout).text().catch(() => "")
+      : Promise.resolve("");
+    const stderrPromise = proc.stderr && typeof proc.stderr !== "number"
+      ? new Response(proc.stderr).text().catch(() => "")
+      : Promise.resolve("");
+    const [exitCode, stdout, stderr] = await Promise.all([proc.exited, stdoutPromise, stderrPromise]);
+    return { exitCode, stdout, stderr, timedOut };
+  } catch (err) {
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: err instanceof Error ? err.message : String(err),
+      timedOut,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function collectAcpBinaryCandidates(
   agentId: AcpAgentPresetId,
   explicitPath?: string,
   env: NodeJS.ProcessEnv = process.env,
-): string | null {
+): { preset: AcpAgentPresetMeta; candidates: string[] } {
   const preset = getAcpAgentPreset(agentId);
   const home = resolveHomeDir(env);
   const candidates: string[] = [];
@@ -445,7 +556,16 @@ export function resolveAcpBinary(
   }
 
   for (const p of preset.extraCandidatePaths ?? []) pushCandidate(p);
+  return { preset, candidates };
+}
 
+/** Resolves an executable binary path via explicit path -> env override -> PATH -> known LaunchAgent install dirs -> which lookup. */
+export function resolveAcpBinary(
+  agentId: AcpAgentPresetId,
+  explicitPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const { preset, candidates } = collectAcpBinaryCandidates(agentId, explicitPath, env);
   for (const candidate of candidates) {
     if (isExecutableFile(candidate)) return candidate;
   }
@@ -463,12 +583,33 @@ export function resolveAcpBinary(
   return null;
 }
 
-export function buildAcpLaunchSpec(
-  config: AcpAgentCommandConfig,
+/** Non-blocking binary resolution using fast local stat checks and async `Bun.spawn` for `which`/`where` fallback. */
+export async function resolveAcpBinaryAsync(
+  agentId: AcpAgentPresetId,
+  explicitPath?: string,
   env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  const { preset, candidates } = collectAcpBinaryCandidates(agentId, explicitPath, env);
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  if (!preset.defaultCommand) return null;
+  const which = await spawnCaptureAsync(
+    [process.platform === "win32" ? "where" : "which", preset.defaultCommand],
+    { env: augmentAcpLaunchEnv(env), timeoutMs: 2500 },
+  );
+  if (which.exitCode === 0) {
+    const first = which.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+    if (first && isExecutableFile(first)) return first;
+  }
+  return null;
+}
+
+function formatLaunchSpec(
+  config: AcpAgentCommandConfig,
+  preset: AcpAgentPresetMeta,
+  binaryPath: string | null,
 ): { preset: AcpAgentPresetMeta; binaryPath: string | null; args: string[]; commandPreview: string } {
-  const preset = getAcpAgentPreset(config.agentId);
-  const binaryPath = resolveAcpBinary(config.agentId, config.binaryPath, env);
   const args: string[] = [...preset.defaultArgs];
 
   for (const a of config.customArgs ?? []) {
@@ -489,6 +630,24 @@ export function buildAcpLaunchSpec(
   const previewArgs = redactAcpArgsForPreview(args);
   const commandPreview = redactSecretString([displayBin, ...previewArgs].join(" ").trim()).value;
   return { preset, binaryPath, args, commandPreview };
+}
+
+export function buildAcpLaunchSpec(
+  config: AcpAgentCommandConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): { preset: AcpAgentPresetMeta; binaryPath: string | null; args: string[]; commandPreview: string } {
+  const preset = getAcpAgentPreset(config.agentId);
+  const binaryPath = resolveAcpBinary(config.agentId, config.binaryPath, env);
+  return formatLaunchSpec(config, preset, binaryPath);
+}
+
+export async function buildAcpLaunchSpecAsync(
+  config: AcpAgentCommandConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ preset: AcpAgentPresetMeta; binaryPath: string | null; args: string[]; commandPreview: string }> {
+  const preset = getAcpAgentPreset(config.agentId);
+  const binaryPath = await resolveAcpBinaryAsync(config.agentId, config.binaryPath, env);
+  return formatLaunchSpec(config, preset, binaryPath);
 }
 
 /**
@@ -522,12 +681,14 @@ function readNpmPackageVersionFallback(binaryPath: string): string | null {
   return null;
 }
 
-/** Probes installation, version, and (where supported) login status of any registered ACP agent. */
-export function probeAcpAgentStatus(
-  config: AcpAgentCommandConfig,
-  env: NodeJS.ProcessEnv = process.env,
-): AcpAgentStatus {
-  const { preset, binaryPath, commandPreview } = buildAcpLaunchSpec(config, env);
+function buildProbedStatusResult(params: {
+  preset: AcpAgentPresetMeta;
+  binaryPath: string | null;
+  commandPreview: string;
+  version: string | null;
+  loginChecked?: { ok: boolean; authDetail: string };
+}): AcpAgentStatus {
+  const { preset, binaryPath, commandPreview, version, loginChecked } = params;
   if (!binaryPath) {
     return {
       agentId: preset.id,
@@ -535,6 +696,7 @@ export function probeAcpAgentStatus(
       protocol: "acp_v1",
       available: false,
       authenticated: false,
+      authStatus: "unauthenticated",
       version: null,
       binaryPath: null,
       commandPreview,
@@ -543,6 +705,54 @@ export function probeAcpAgentStatus(
         ? "未配置可执行文件路径，请在下方填写自定义 ACP 命令路径。"
         : `未检测到 ${preset.defaultCommand} 可执行文件，请先安装后再开启。`,
     };
+  }
+
+  if (preset.supportsLoginStatusCheck) {
+    const verified = Boolean(loginChecked?.ok);
+    const authStatus: AcpAuthStatus = verified ? "verified" : "unauthenticated";
+    return {
+      agentId: preset.id,
+      displayName: preset.displayName,
+      protocol: "acp_v1",
+      available: true,
+      authenticated: verified,
+      authStatus,
+      version,
+      binaryPath,
+      commandPreview,
+      installCommand: preset.installCommand,
+      detail: verified
+        ? `${preset.displayName} 已就绪${version ? ` (${version})` : ""} · ACP v1`
+        : (loginChecked?.authDetail || "已安装但尚未登录（可运行 `agy login` 或 `agy acp --login` 完成登录）。"),
+    };
+  }
+
+  // Honest auth reporting: never fake `authenticated: true` purely from binary existence.
+  return {
+    agentId: preset.id,
+    displayName: preset.displayName,
+    protocol: "acp_v1",
+    available: true,
+    authenticated: false,
+    authStatus: "unverified_binary_only",
+    version,
+    binaryPath,
+    commandPreview,
+    installCommand: preset.installCommand,
+    detail: `${preset.displayName} 已检测到二进制${version ? ` (${version})` : ""}（未验证登录态/额度）· ACP v1`,
+  };
+}
+
+/** Probes installation, version, and (where supported) login status synchronously (legacy/test compatibility). */
+export function probeAcpAgentStatus(
+  config: AcpAgentCommandConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): AcpAgentStatus {
+  const { preset, binaryPath, commandPreview } = buildAcpLaunchSpec(config, env);
+  if (!binaryPath) {
+    const missing = buildProbedStatusResult({ preset, binaryPath: null, commandPreview, version: null });
+    storeProbeCache(config, env, missing);
+    return missing;
   }
 
   const probeEnv = augmentAcpLaunchEnv(env, binaryPath);
@@ -560,8 +770,7 @@ export function probeAcpAgentStatus(
     version = readNpmPackageVersionFallback(binaryPath);
   }
 
-  let authenticated = true;
-  let authDetail = "";
+  let loginChecked: { ok: boolean; authDetail: string } | undefined;
   if (preset.supportsLoginStatusCheck) {
     const auth = spawnSync(binaryPath, ["login", "--status"], {
       env: probeEnv,
@@ -570,26 +779,102 @@ export function probeAcpAgentStatus(
       timeout: 4000,
     });
     const text = `${auth.stdout ?? ""}\n${auth.stderr ?? ""}`.trim();
-    authenticated = auth.status === 0 && !/not\s+logged\s+in|unauthenticated|signed\s+out/i.test(text);
-    if (!authenticated) {
-      authDetail = "已安装但尚未登录（可运行 `agy login` 或 `agy acp --login` 完成登录）。";
+    const ok = auth.status === 0 && !/not\s+logged\s+in|unauthenticated|signed\s+out/i.test(text);
+    loginChecked = {
+      ok,
+      authDetail: ok ? "" : "已安装但尚未登录（可运行 `agy login` 或 `agy acp --login` 完成登录）。",
+    };
+  }
+
+  const result = buildProbedStatusResult({ preset, binaryPath, commandPreview, version, loginChecked });
+  storeProbeCache(config, env, result);
+  return result;
+}
+
+/**
+ * Non-blocking async ACP agent probe powered by `Bun.spawn` + 60s in-memory TTL cache.
+ * Deduplicates concurrent probes for identical launch configurations and never freezes the event loop.
+ */
+export async function probeAgentAsync(
+  config: AcpAgentCommandConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { forceRefresh?: boolean; cacheTtlMs?: number } = {},
+): Promise<AcpAgentStatus> {
+  const cacheKey = buildProbeCacheKey(config, env);
+  const ttlMs = options.cacheTtlMs ?? DEFAULT_ACP_PROBE_CACHE_TTL_MS;
+  if (!options.forceRefresh) {
+    const cached = probeStatusCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAtMs) {
+      return { ...cached.status };
+    }
+    const existingInFlight = inFlightProbePromises.get(cacheKey);
+    if (existingInFlight) {
+      return { ...(await existingInFlight) };
     }
   }
 
-  return {
-    agentId: preset.id,
-    displayName: preset.displayName,
-    protocol: "acp_v1",
-    available: true,
-    authenticated,
-    version,
-    binaryPath,
-    commandPreview,
-    installCommand: preset.installCommand,
-    detail: !authenticated
-      ? authDetail
-      : preset.supportsLoginStatusCheck
-        ? `${preset.displayName} 已就绪${version ? ` (${version})` : ""} · ACP v1`
-        : `${preset.displayName} 已检测到二进制${version ? ` (${version})` : ""}（未验证登录态/额度）· ACP v1`,
-  };
+  const runProbe = (async (): Promise<AcpAgentStatus> => {
+    const { preset, binaryPath, commandPreview } = await buildAcpLaunchSpecAsync(config, env);
+    if (!binaryPath) {
+      const missing = buildProbedStatusResult({ preset, binaryPath: null, commandPreview, version: null });
+      storeProbeCache(config, env, missing, ttlMs);
+      return missing;
+    }
+
+    const probeEnv = augmentAcpLaunchEnv(env, binaryPath);
+    const versionPromise = spawnCaptureAsync([binaryPath, "--version"], { env: probeEnv, timeoutMs: 4000 });
+    const loginPromise = preset.supportsLoginStatusCheck
+      ? spawnCaptureAsync([binaryPath, "login", "--status"], { env: probeEnv, timeoutMs: 4000 })
+      : Promise.resolve(null);
+
+    const [ver, auth] = await Promise.all([versionPromise, loginPromise]);
+    let version: string | null = null;
+    if (ver.exitCode === 0) {
+      version = (ver.stdout || ver.stderr || "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? null;
+    }
+    if (!version) {
+      version = readNpmPackageVersionFallback(binaryPath);
+    }
+
+    let loginChecked: { ok: boolean; authDetail: string } | undefined;
+    if (preset.supportsLoginStatusCheck && auth) {
+      const text = `${auth.stdout}\n${auth.stderr}`.trim();
+      const ok = !auth.timedOut && auth.exitCode === 0 && !/not\s+logged\s+in|unauthenticated|signed\s+out/i.test(text);
+      loginChecked = {
+        ok,
+        authDetail: ok ? "" : "已安装但尚未登录（可运行 `agy login` 或 `agy acp --login` 完成登录）。",
+      };
+    }
+
+    const result = buildProbedStatusResult({ preset, binaryPath, commandPreview, version, loginChecked });
+    storeProbeCache(config, env, result, ttlMs);
+    return result;
+  })();
+
+  inFlightProbePromises.set(cacheKey, runProbe);
+  try {
+    return { ...(await runProbe) };
+  } finally {
+    if (inFlightProbePromises.get(cacheKey) === runProbe) {
+      inFlightProbePromises.delete(cacheKey);
+    }
+  }
+}
+
+export const probeAcpAgentStatusAsync = probeAgentAsync;
+
+/** Probes multiple ACP agent configurations concurrently via non-blocking `Bun.spawn` + 60s TTL cache. */
+export async function probeAgentsAsync(
+  configs: readonly AcpAgentCommandConfig[],
+  env: NodeJS.ProcessEnv = process.env,
+  options: { forceRefresh?: boolean; cacheTtlMs?: number } = {},
+): Promise<Record<AcpAgentPresetId, AcpAgentStatus>> {
+  const results = await Promise.all(
+    configs.map(async (cfg) => [cfg.agentId, await probeAgentAsync(cfg, env, options)] as const),
+  );
+  const out = {} as Record<AcpAgentPresetId, AcpAgentStatus>;
+  for (const [id, status] of results) {
+    out[id] = status;
+  }
+  return out;
 }

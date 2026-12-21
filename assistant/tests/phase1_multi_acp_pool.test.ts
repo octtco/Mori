@@ -259,7 +259,8 @@ describe("Phase 1 — Multi-ACP Orchestration Pool & Capability Registry", () =>
 
       const piStatus = probeAcpAgentStatus({ agentId: "pi" }, minimalLaunchAgentEnv);
       expect(piStatus.available).toBe(true);
-      expect(piStatus.authenticated).toBe(true);
+      expect(piStatus.authenticated).toBe(false);
+      expect(piStatus.authStatus).toBe("unverified_binary_only");
       expect(piStatus.version).toBe("0.0.36");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -638,7 +639,8 @@ describe("Phase 1 — Multi-ACP Orchestration Pool & Capability Registry", () =>
       const claudeCard1 = snap1.entries.find((e) => e.agentId === "claude_code")!;
       const codexCard1 = snap1.entries.find((e) => e.agentId === "codex")!;
       expect(claudeCard1.available).toBe(true);
-      expect(claudeCard1.authenticated).toBe(true);
+      expect(claudeCard1.authenticated).toBe(false);
+      expect(claudeCard1.authStatus).toBe("unverified_binary_only");
       expect(claudeCard1.ready).toBe(true);
       expect(claudeCard1.version).toBe("claude-agent-acp 0.118.1");
       expect(claudeCard1.needsResearch).toBe(false);
