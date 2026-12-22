@@ -10,14 +10,46 @@ import type { TraceStore } from "../observability/trace_store.ts";
 
 export const DEFAULT_SIDE_CHAT_TOPIC = "新旁聊";
 
+const PLACEHOLDER_SIDE_TOPIC_RE = /^(?:新旁聊|new side chat|(?:旁聊|side chat)\s*[·•\-]\s*\d{1,2}:\d{2})$/i;
+
+export function isPlaceholderSideChatTopic(topic: string | null | undefined): boolean {
+  const trimmed = (topic ?? "").trim();
+  return !trimmed || PLACEHOLDER_SIDE_TOPIC_RE.test(trimmed);
+}
+
+function cleanGeneratedSideTitle(raw: string): string {
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0) ?? "";
+  let cleaned = firstLine
+    .replace(/^(?:标题|主题|title|topic)\s*[:：\-]\s*/i, "")
+    .replace(/^[\s"'`“”‘’「」『』《》【】\[\]()（）*#\-—·•]+/, "")
+    .replace(/[\s"'`“”‘’「」『』《》【】\[\]()（）*#\-—·•。！？!?.,，；;：:]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = Array.from(cleaned);
+  if (chars.length > 24) cleaned = chars.slice(0, 24).join("").trim();
+  if (Array.from(cleaned).length < 2 || isPlaceholderSideChatTopic(cleaned)) return "";
+  return cleaned;
+}
+
 interface RawSide {
   session_id: string; parent_session_id: string; anchor_message_id: string | null; topic: string;
   status: SideChatRecord["status"]; distilled_summary: string | null; distilled_refs_json: string;
   created_at: string; updated_at: string;
 }
 
+interface PendingAutoTitle {
+  fallbackTopic: string;
+  userContent: string;
+  dataClass: StoredDataClass;
+}
+
 export class SideChatManager {
   private readonly inFlightDistills = new Map<string, Promise<SideChatRecord>>();
+  private readonly pendingLlmTitles = new Map<string, PendingAutoTitle>();
+  private readonly inFlightTitleTasks = new Map<string, Promise<SideChatRecord | null>>();
 
   constructor(
     private readonly db: KernelDatabase,
@@ -32,6 +64,8 @@ export class SideChatManager {
         const isSys = event.message.metadata.systemContinuation === true
           || (event.message.metadata.userAuthored !== true && /^\[系统通知：用户已(?:批准|在对话提权卡片中批准)/.test(event.message.content.trim()));
         this.autoTitleFromFirstMessage(event.sessionId, event.message.content, event.message.dataClass, isSys);
+      } else if (event.type === "message.completed" && event.message.role === "assistant") {
+        void this.maybeSummarizeSideChatTitle(event.sessionId, event.message.content);
       }
     });
   }
@@ -79,15 +113,110 @@ export class SideChatManager {
     const trimmed = userContent.trim();
     if (!trimmed || isSystemContinuation) return null;
     const side = this.getSideChat(sessionId);
-    if (!side || side.topic !== DEFAULT_SIDE_CHAT_TOPIC) return null;
+    if (!side || !isPlaceholderSideChatTopic(side.topic)) return null;
     const session = this.db.getSession(sessionId);
-    const nextTopic = deriveSafeTitle(trimmed, sessionId, dataClass === "restricted" || session?.dataClass === "restricted").slice(0, 80);
-    if (!nextTopic || nextTopic === DEFAULT_SIDE_CHAT_TOPIC) return null;
+    const isRestricted = dataClass === "restricted" || session?.dataClass === "restricted";
+    const nextTopic = deriveSafeTitle(trimmed, sessionId, isRestricted).slice(0, 80);
+    if (!nextTopic || isPlaceholderSideChatTopic(nextTopic)) return null;
     this.db.updateSessionTitle(sessionId, nextTopic);
     this.db.raw.query("UPDATE side_chats SET topic = ?, updated_at = ? WHERE session_id = ?").run(nextTopic, new Date().toISOString(), sessionId);
     const updated = this.getSideChat(sessionId)!;
     this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
+    if (!isRestricted && this.gateway) {
+      this.pendingLlmTitles.set(sessionId, { fallbackTopic: nextTopic, userContent: trimmed, dataClass });
+    }
     return updated;
+  }
+
+  public waitForPendingTitle(sessionId: string): Promise<SideChatRecord | null> {
+    return this.inFlightTitleTasks.get(sessionId) ?? Promise.resolve(this.getSideChat(sessionId));
+  }
+
+  private maybeSummarizeSideChatTitle(sessionId: string, assistantContent: string): Promise<SideChatRecord | null> {
+    const pending = this.pendingLlmTitles.get(sessionId);
+    if (!pending) return Promise.resolve(null);
+    this.pendingLlmTitles.delete(sessionId);
+    const existing = this.inFlightTitleTasks.get(sessionId);
+    if (existing) return existing;
+    const task = this.runSummarizeSideChatTitle(sessionId, pending, assistantContent).finally(() => {
+      if (this.inFlightTitleTasks.get(sessionId) === task) this.inFlightTitleTasks.delete(sessionId);
+    });
+    this.inFlightTitleTasks.set(sessionId, task);
+    return task;
+  }
+
+  private async runSummarizeSideChatTitle(
+    sessionId: string,
+    pending: PendingAutoTitle,
+    assistantContent: string,
+  ): Promise<SideChatRecord | null> {
+    if (!this.gateway) return null;
+    const side = this.getSideChat(sessionId);
+    if (!side || side.topic !== pending.fallbackTopic) return null;
+    const session = this.db.getSession(sessionId);
+    if (!session || session.dataClass === "restricted" || pending.dataClass === "restricted") return null;
+
+    const promptClass: StoredDataClass = session.dataClass === "public" ? "public" : "personal";
+    const utilityInfo = this.gateway.getSlotInfo("utility");
+    const utilityScope = this.gateway.getChannelDataScope("utility");
+    const companionInfo = this.gateway.getSlotInfo("companion");
+    const companionScope = this.gateway.getChannelDataScope("companion");
+
+    const canUseUtility = !utilityInfo.isMock && (utilityScope === "full_trust" || promptClass === "public");
+    const canUseCompanion = !companionInfo.isMock && (companionScope !== "public_only" || promptClass === "public");
+    const roleSlot = canUseUtility ? "utility" : canUseCompanion ? "companion" : null;
+    if (!roleSlot) return null;
+
+    const userSnippet = pending.userContent.replace(/\s+/g, " ").trim().slice(0, 360);
+    const replySnippet = assistantContent.replace(/\s+/g, " ").trim().slice(0, 360);
+    if (!userSnippet) return null;
+
+    const prompt = [
+      "请根据以下旁聊首轮内容提炼一个简洁准确的主题标题。",
+      "要求：",
+      "- 与用户语言一致（中文 4-14 字，英文 2-6 词）",
+      "- 只输出标题文本本身，不要引号、书名号、序号、标点或解释",
+      "",
+      `用户：${userSnippet}`,
+      ...(replySnippet ? [`助手：${replySnippet}`] : []),
+    ].join("\n");
+
+    try {
+      let generated = "";
+      for await (const chunk of this.gateway.streamModel({
+        sessionId: side.parentSessionId,
+        roleSlot,
+        taskKind: "side_chat",
+        instructions: "你是一个极简对话标题生成器。只返回一行简短标题，不加任何前后缀或标点。",
+        messages: [{ role: "user", content: prompt, dataClass: promptClass }],
+        maxOutputTokens: 48,
+        reasoningEffort: "off",
+        reasoningSummary: false,
+        omitReasoningParameters: true,
+        metadata: { cacheLane: "side_title" },
+        queryPreview: `side_title:${userSnippet.slice(0, 60)}`,
+        allowRestrictedModelEgress: false,
+      })) {
+        if (chunk.type === "delta") generated += chunk.text;
+        else if (chunk.type === "completed") generated = chunk.text || generated;
+      }
+
+      const summarized = cleanGeneratedSideTitle(generated);
+      if (!summarized) return null;
+      // Never overwrite if the side chat was renamed manually while the LLM title request was in flight.
+      const latest = this.getSideChat(sessionId);
+      if (!latest || latest.topic !== pending.fallbackTopic) return null;
+      if (latest.topic === summarized) return latest;
+
+      this.db.updateSessionTitle(sessionId, summarized);
+      this.db.raw.query("UPDATE side_chats SET topic = ?, updated_at = ? WHERE session_id = ?")
+        .run(summarized, new Date().toISOString(), sessionId);
+      const updated = this.getSideChat(sessionId)!;
+      this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
+      return updated;
+    } catch {
+      return null;
+    }
   }
 
   private isAlreadyDistilledUpToDate(side: SideChatRecord, manualSummary?: string): boolean {

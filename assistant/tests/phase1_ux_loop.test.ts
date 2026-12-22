@@ -225,6 +225,32 @@ describe("side-chat instant creation and anti-duplicate distill", () => {
     expect(events.filter((e) => e.type === "side_chat.updated").at(-1)).toMatchObject({ sideChat: { sessionId: created.sessionId, topic: updated.topic } });
   });
 
+  test("legacy timestamp placeholder side-chat titles also auto-title and refine via non-mock LLM summary", async () => {
+    const { sideChats, runtime, db, sessionId, gateway, events } = fixture();
+    // Simulate a non-mock companion provider returning a crisp summarized title on side_title lane.
+    gateway.setProvider({
+      name: "test-real",
+      model: "test-model",
+      isMock: false,
+      async *stream(req) {
+        const isTitleCall = req.instructions.includes("标题生成器");
+        const text = isTitleCall ? "「Redis 与 SQLite 选型对比」" : "可以从并发写和运维复杂度两个维度来对比。";
+        yield { type: "delta", text };
+        yield { type: "completed", text, usage: { inputTokens: 12, cachedTokens: 0, outputTokens: 10, estimatedCostUsd: 0 } };
+      },
+    });
+    const created = sideChats.createSideChat({ parentSessionId: sessionId, topic: "旁聊 · 20:15" });
+    expect(created.topic).toBe("旁聊 · 20:15");
+    await runtime.sendMessage({ sessionId: created.sessionId, content: "帮我详细分析一下单机场景到底该用 Redis 还是 SQLite 存储会话状态" }).completion;
+    await sideChats.waitForPendingTitle(created.sessionId);
+    const updated = sideChats.getSideChat(created.sessionId)!;
+    expect(updated.topic).toBe("Redis 与 SQLite 选型对比");
+    expect(db.getSession(created.sessionId)?.title).toBe("Redis 与 SQLite 选型对比");
+    expect(events.filter((e) => e.type === "side_chat.updated").at(-1)).toMatchObject({
+      sideChat: { sessionId: created.sessionId, topic: "Redis 与 SQLite 选型对比" },
+    });
+  });
+
   test("concurrent and repeated distill calls coalesce and stay idempotent until new messages arrive", async () => {
     const gate = Promise.withResolvers<void>();
     const { sideChats, db, sessionId, requests, memoryStore } = fixture(gate.promise);
