@@ -2377,6 +2377,47 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     }
     return json({ started: true, proposal: result.proposal }, 202);
   }
+  const evoRetryM = /^\/api\/evolution\/proposals\/([^/]+)\/retry$/.exec(p);
+  if (evoRetryM && m === "POST") {
+    if (!deps.autoEvolutionRunner || !deps.selfEvolution) return err("Auto-evolution runner unavailable.", 503);
+    const id = decodeURIComponent(evoRetryM[1]!);
+    if (!deps.selfEvolution.getProposal(id)) return err("Self-evolution proposal not found.", 404);
+    const body = await readOptionalJsonObject(req);
+    if (body.implementerAgentId !== undefined && (typeof body.implementerAgentId !== "string" || !body.implementerAgentId.trim())) {
+      return err("`implementerAgentId` must be a non-empty string.", 400);
+    }
+    if (body.reviewerAgentId !== undefined && (typeof body.reviewerAgentId !== "string" || !body.reviewerAgentId.trim())) {
+      return err("`reviewerAgentId` must be a non-empty string.", 400);
+    }
+    if (body.sessionId !== undefined && (typeof body.sessionId !== "string" || !body.sessionId.trim())) {
+      return err("`sessionId` must be a non-empty string.", 400);
+    }
+    if (body.awaitCompletion !== undefined && typeof body.awaitCompletion !== "boolean") {
+      return err("`awaitCompletion` must be a boolean.", 400);
+    }
+    const result = deps.autoEvolutionRunner.retryProposal(id, {
+      implementerAgentId: typeof body.implementerAgentId === "string" ? body.implementerAgentId.trim() : undefined,
+      reviewerAgentId: typeof body.reviewerAgentId === "string" ? body.reviewerAgentId.trim() : undefined,
+      sessionId: typeof body.sessionId === "string" ? body.sessionId.trim() : undefined,
+    });
+    if (!result.started) {
+      return json(
+        { started: false, skippedReason: result.skippedReason, error: result.error },
+        result.skippedReason === "in_flight" ? 409 : 400,
+      );
+    }
+    result.completion?.catch(() => undefined);
+    if (body.awaitCompletion === true && result.completion) {
+      const completed = await result.completion;
+      return json({
+        started: true,
+        proposal: completed.proposal ?? result.proposal,
+        message: completed.message ?? result.message,
+        result: completed,
+      });
+    }
+    return json({ started: true, proposal: result.proposal, message: result.message }, 202);
+  }
   const evoActionM = /^\/api\/evolution\/proposals\/([^/]+)\/(prepare-worktree|verify|review|request-approval|apply|reject)$/.exec(p);
   if (evoActionM && m === "POST") {
     if (!deps.selfEvolution) return err("Self-evolution service unavailable.", 503);

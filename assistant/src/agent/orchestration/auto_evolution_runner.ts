@@ -80,6 +80,15 @@ export interface DirectEvolutionStartResult extends DirectEvolutionPipelineResul
   completion?: Promise<DirectEvolutionPipelineResult>;
 }
 
+export interface AutoEvolutionOutcomeEvent {
+  proposal: SelfEvolutionProposal;
+  mode: "auto_dream" | "direct";
+  outcome: "awaiting_approval" | "rejected" | "failed";
+  summary: string;
+  detail?: string;
+  sessionId: string;
+}
+
 export interface AutoEvolutionRunnerDeps {
   db: KernelDatabase;
   selfEvolution: SelfEvolutionService;
@@ -92,6 +101,7 @@ export interface AutoEvolutionRunnerDeps {
   } | null;
   implementerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionImplementerResult>;
   reviewerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionReviewerResult>;
+  onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
   now?: () => Date;
 }
 
@@ -214,6 +224,7 @@ export class AutoEvolutionRunner {
   private readonly selectAgentPairHook?: AutoEvolutionRunnerDeps["selectAgentPair"];
   private readonly implementerRunner: AutoEvolutionRunnerDeps["implementerRunner"];
   private readonly reviewerRunner: AutoEvolutionRunnerDeps["reviewerRunner"];
+  private readonly onEvolutionOutcome?: AutoEvolutionRunnerDeps["onEvolutionOutcome"];
   private readonly now: () => Date;
   private inFlight = false;
 
@@ -226,7 +237,18 @@ export class AutoEvolutionRunner {
     this.selectAgentPairHook = deps.selectAgentPair;
     this.implementerRunner = deps.implementerRunner;
     this.reviewerRunner = deps.reviewerRunner;
+    this.onEvolutionOutcome = deps.onEvolutionOutcome;
     this.now = deps.now ?? (() => new Date());
+  }
+
+  private notifyOutcome(event: AutoEvolutionOutcomeEvent): void {
+    if (!this.onEvolutionOutcome) return;
+    try {
+      this.onEvolutionOutcome(event);
+    } catch (err) {
+      // Outcome notification callbacks must never break evolution cleanup.
+      void err;
+    }
   }
 
   private async runEvolutionPhase<T>(
@@ -430,6 +452,80 @@ export class AutoEvolutionRunner {
     };
   }
 
+  public retryProposal(
+    proposalId: string,
+    options?: { implementerAgentId?: string; reviewerAgentId?: string; sessionId?: string },
+  ): DirectEvolutionStartResult {
+    const source = this.selfEvolution.getProposal(proposalId);
+    if (!source) {
+      return {
+        started: false,
+        skippedReason: "invalid_proposal_state",
+        error: `Self-evolution proposal not found: ${proposalId}`,
+      };
+    }
+    if (source.status !== "rejected" && source.status !== "failed") {
+      return {
+        started: false,
+        skippedReason: "invalid_proposal_state",
+        error: `Proposal '${source.id}' has status '${source.status}'; only 'rejected' or 'failed' proposals can be retried.`,
+      };
+    }
+
+    const roster = this.acpCapabilityStore.getRosterSnapshot();
+    const readyLocalIds = new Set(
+      roster.entries
+        .filter((entry) => entry.ready && entry.enabled && entry.nodeId === "local")
+        .map((entry) => entry.agentId.toLowerCase()),
+    );
+    const reqImpl = options?.implementerAgentId?.trim() || undefined;
+    const reqRev = options?.reviewerAgentId?.trim() || undefined;
+
+    let implementerAgentId = reqImpl;
+    let reviewerAgentId = reqRev;
+    if (!reqImpl && !reqRev) {
+      if (source.implementerAgentId && readyLocalIds.has(source.implementerAgentId.toLowerCase())) {
+        implementerAgentId = source.implementerAgentId;
+      }
+      if (
+        source.reviewerAgentId
+        && readyLocalIds.has(source.reviewerAgentId.toLowerCase())
+        && source.reviewerAgentId.toLowerCase() !== (implementerAgentId ?? "").toLowerCase()
+      ) {
+        reviewerAgentId = source.reviewerAgentId;
+      }
+    } else if (reqImpl && !reqRev) {
+      if (
+        source.reviewerAgentId
+        && source.reviewerAgentId.toLowerCase() !== reqImpl.toLowerCase()
+        && readyLocalIds.has(source.reviewerAgentId.toLowerCase())
+      ) {
+        reviewerAgentId = source.reviewerAgentId;
+      }
+    } else if (!reqImpl && reqRev) {
+      if (
+        source.implementerAgentId
+        && source.implementerAgentId.toLowerCase() !== reqRev.toLowerCase()
+        && readyLocalIds.has(source.implementerAgentId.toLowerCase())
+      ) {
+        implementerAgentId = source.implementerAgentId;
+      }
+    }
+
+    const evidenceRefs = Array.from(new Set([...source.evidenceRefs, `retry_of:${source.id}`]));
+    return this.startDirectProposal({
+      title: source.title,
+      summary: source.summary,
+      rationale: source.rationale,
+      category: source.category,
+      evidenceRefs,
+      targetFiles: [...source.targetFiles],
+      implementerAgentId,
+      reviewerAgentId,
+      sessionId: options?.sessionId?.trim() || source.sessionId || undefined,
+    });
+  }
+
   private async executeDirectPipeline(
     proposal: SelfEvolutionProposal,
     sessionId: string,
@@ -481,10 +577,11 @@ export class AutoEvolutionRunner {
       if (!implement.ok) {
         const reason = implement.error || "Direct implementer failed.";
         traceErrorCode = "evolution_implement_failed";
-        this.selfEvolution.rejectProposal(proposal.id, reason);
+        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
         summary = `主动自进化实现失败：${reason}`;
         this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-        return { started: true, proposal: this.selfEvolution.getProposal(proposal.id) ?? proposal, message: summary, error: reason };
+        this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: reason, sessionId });
+        return { started: true, proposal: rejected, message: summary, error: reason };
       }
       const verified = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "verify", proposal.id, sessionId, () =>
         this.selfEvolution.verifyWorktree(proposal.id),
@@ -492,10 +589,11 @@ export class AutoEvolutionRunner {
       if (verified.status !== "reviewing" || !verified.verifyPassed) {
         const reason = verified.failureReason || "Evolution verification failed.";
         traceErrorCode = "evolution_verify_failed";
-        this.selfEvolution.rejectProposal(proposal.id, reason);
+        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
         summary = `主动自进化验证失败：${reason}`;
         this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-        return { started: true, proposal: this.selfEvolution.getProposal(proposal.id) ?? verified, message: summary, error: reason };
+        this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: reason, sessionId });
+        return { started: true, proposal: rejected, message: summary, error: reason };
       }
       const review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, sessionId, () =>
         this.reviewerRunner(verified, verified.worktreePath!, { ignoreBackgroundPause: true }),
@@ -509,6 +607,14 @@ export class AutoEvolutionRunner {
         traceOutcome = "ok";
         summary = `提案 ${proposal.id} 已进入人工 Inbox 审批。`;
         this.dreamingService.enqueueTailNotice({ id: `direct_evo_approval_${proposal.id}`, source: "evolution", text: summary });
+        this.notifyOutcome({
+          proposal: approved,
+          mode: "direct",
+          outcome: "awaiting_approval",
+          summary,
+          detail: reviewed.crossReview?.summary,
+          sessionId,
+        });
         return { started: true, proposal: approved, message: summary };
       }
       const reviewSummary = (reviewed.crossReview?.findings ?? []).slice(0, 2).join("；") || reviewed.crossReview?.summary || "独立评审未通过";
@@ -516,14 +622,29 @@ export class AutoEvolutionRunner {
       const rejected = this.selfEvolution.rejectProposal(proposal.id, `独立评审要求修改：${reviewSummary}`);
       summary = `提案 ${proposal.id} 被评审要求修改并已清理工作树。`;
       this.dreamingService.enqueueTailNotice({ id: `direct_evo_changes_${proposal.id}`, source: "evolution", text: `主动自进化 ${proposal.id} 需要修改：${reviewSummary}` });
+      this.notifyOutcome({
+        proposal: rejected,
+        mode: "direct",
+        outcome: "rejected",
+        summary,
+        detail: `独立评审要求修改：${reviewSummary}`,
+        sessionId,
+      });
       return { started: true, proposal: rejected, message: summary };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       traceErrorCode = "evolution_exception";
-      try { this.selfEvolution.rejectProposal(proposal.id, message); } catch (cleanupError) { void cleanupError; }
+      let latest = proposal;
+      try {
+        latest = this.selfEvolution.rejectProposal(proposal.id, message);
+      } catch (cleanupError) {
+        void cleanupError;
+        latest = this.selfEvolution.getProposal(proposal.id) ?? proposal;
+      }
       summary = `主动自进化失败：${message}`;
       this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-      return { started: true, proposal: this.selfEvolution.getProposal(proposal.id) ?? proposal, error: message, message: summary };
+      this.notifyOutcome({ proposal: latest, mode: "direct", outcome: "failed", summary, detail: message, sessionId });
+      return { started: true, proposal: latest, error: message, message: summary };
     } finally {
       if (this.traceStore && evoTraceId && evoRootSpanId) {
         this.traceStore.finishSpan({
@@ -646,18 +767,48 @@ export class AutoEvolutionRunner {
         this.implementerRunner(prepared, prepared.worktreePath!),
       );
       if (!implement.ok) {
+        const reason = implement.error || "Autonomous implementer failed.";
         traceErrorCode = "evolution_implement_failed";
-        this.selfEvolution.rejectProposal(proposal.id, implement.error || "Autonomous implementer failed.");
-        return this.finish(selected.fingerprint, proposal.id, `自动实现失败：${implement.error || "unknown error"}`);
+        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
+        const summary = `自动实现失败：${implement.error || "unknown error"}`;
+        this.dreamingService.enqueueTailNotice({
+          id: `auto_evo_failed_${proposal.id}`,
+          source: "evolution",
+          text: `自动演进 ${proposal.id} 实现失败：${reason}`,
+        });
+        this.notifyOutcome({
+          proposal: rejected,
+          mode: "auto_dream",
+          outcome: "failed",
+          summary,
+          detail: reason,
+          sessionId: primarySessionId,
+        });
+        return this.finish(selected.fingerprint, proposal.id, summary);
       }
 
       const verified = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "verify", proposal.id, primarySessionId, () =>
         this.selfEvolution.verifyWorktree(proposal!.id),
       );
       if (verified.status !== "reviewing" || !verified.verifyPassed) {
+        const reason = verified.failureReason || "Evolution verification failed.";
         traceErrorCode = "evolution_verify_failed";
-        this.selfEvolution.rejectProposal(proposal.id, verified.failureReason || "Evolution verification failed.");
-        return this.finish(selected.fingerprint, proposal.id, `验证失败：${verified.failureReason || "unknown error"}`);
+        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
+        const summary = `验证失败：${verified.failureReason || "unknown error"}`;
+        this.dreamingService.enqueueTailNotice({
+          id: `auto_evo_verify_failed_${proposal.id}`,
+          source: "evolution",
+          text: `自动演进 ${proposal.id} 验证失败：${reason}`,
+        });
+        this.notifyOutcome({
+          proposal: rejected,
+          mode: "auto_dream",
+          outcome: "failed",
+          summary,
+          detail: reason,
+          sessionId: primarySessionId,
+        });
+        return this.finish(selected.fingerprint, proposal.id, summary);
       }
 
       const review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, primarySessionId, () =>
@@ -672,35 +823,71 @@ export class AutoEvolutionRunner {
       });
       if (review.verdict === "approved") {
         traceOutcome = "ok";
-        this.selfEvolution.requestMergeApproval(proposal.id, primarySessionId);
+        const approved = this.selfEvolution.requestMergeApproval(proposal.id, primarySessionId).proposal;
+        const summary = `提案 ${proposal.id} 已进入人工 Inbox 审批。`;
         this.dreamingService.enqueueTailNotice({
           id: `auto_evo_approval_${proposal.id}`,
           source: "evolution",
           text: `自动演进 ${proposal.id} 已通过独立评审，等待 Inbox 人工审批。`,
         });
-        return this.finish(selected.fingerprint, proposal.id, `提案 ${proposal.id} 已进入人工 Inbox 审批。`);
+        this.notifyOutcome({
+          proposal: approved,
+          mode: "auto_dream",
+          outcome: "awaiting_approval",
+          summary,
+          detail: reviewed.crossReview?.summary,
+          sessionId: primarySessionId,
+        });
+        return this.finish(selected.fingerprint, proposal.id, summary);
       }
 
       traceErrorCode = "evolution_review_changes_requested";
       const reviewSummary = (reviewed.crossReview?.findings ?? []).slice(0, 2).join("；") || reviewed.crossReview?.summary || "独立评审未通过";
-      this.selfEvolution.rejectProposal(proposal.id, `独立评审要求修改：${reviewSummary}`);
+      const rejected = this.selfEvolution.rejectProposal(proposal.id, `独立评审要求修改：${reviewSummary}`);
+      const summary = `提案 ${proposal.id} 被评审要求修改并已清理工作树。`;
       this.dreamingService.enqueueTailNotice({
         id: `auto_evo_changes_${proposal.id}`,
         source: "evolution",
         text: `自动演进 ${proposal.id} 需要修改：${reviewSummary}`,
       });
-      return this.finish(selected.fingerprint, proposal.id, `提案 ${proposal.id} 被评审要求修改并已清理工作树。`);
+      this.notifyOutcome({
+        proposal: rejected,
+        mode: "auto_dream",
+        outcome: "rejected",
+        summary,
+        detail: `独立评审要求修改：${reviewSummary}`,
+        sessionId: primarySessionId,
+      });
+      return this.finish(selected.fingerprint, proposal.id, summary);
     } catch (error) {
       traceErrorCode = "evolution_exception";
       const message = error instanceof Error ? error.message : String(error);
+      let latest: SelfEvolutionProposal | null = proposal;
       if (proposal) {
         try {
-          this.selfEvolution.rejectProposal(proposal.id, message);
+          latest = this.selfEvolution.rejectProposal(proposal.id, message);
         } catch (cleanupErr) {
           void cleanupErr;
+          latest = this.selfEvolution.getProposal(proposal.id) ?? proposal;
         }
       }
-      return this.finish(selected.fingerprint, proposal?.id, `自动演进失败：${message}`);
+      const summary = `自动演进失败：${message}`;
+      this.dreamingService.enqueueTailNotice({
+        id: `auto_evo_error_${proposal?.id ?? selected.fingerprint.slice(0, 10)}`,
+        source: "evolution",
+        text: `自动演进${proposal ? ` ${proposal.id}` : ""} 失败：${message}`,
+      });
+      if (latest) {
+        this.notifyOutcome({
+          proposal: latest,
+          mode: "auto_dream",
+          outcome: "failed",
+          summary,
+          detail: message,
+          sessionId: primarySessionId,
+        });
+      }
+      return this.finish(selected.fingerprint, proposal?.id, summary);
     } finally {
       if (this.traceStore && evoTraceId && evoRootSpanId) {
         this.traceStore.finishSpan({

@@ -315,7 +315,7 @@ const MULTI_SUBCOMMAND_BINARIES = new Set([
 ]);
 
 /** High-confidence secret paths (used to guard even `read`/`search` auto-approval). */
-function isHighConfidenceSecretFilePath(rawPath: string): boolean {
+export function isHighConfidenceSecretFilePath(rawPath: string): boolean {
   const p = rawPath.trim();
   if (!p) return false;
   if (/(?:^|[\\/])\.env(?:\.[A-Za-z0-9_.-]+)?$/i.test(p)) return true;
@@ -323,7 +323,11 @@ function isHighConfidenceSecretFilePath(rawPath: string): boolean {
     return true;
   }
   if (/^\/(?:private\/)?etc\/(?:shadow|gshadow|master\.passwd|sudoers)(?:$|[\\/])/i.test(p)) return true;
-  if (/keychain|login\.keychain|cookies\.sqlite|login data|personal-agent-relay/i.test(p)) return true;
+  if (
+    /(?:^|[\\/\s"'=])(?:library[\\/])?keychains?(?:$|[\\/\s"'])|(?:^|[\\/\s"'=])[^\s/\\"']*\.keychain(?:-db)?(?:$|[\\/\s"'])|\bsecurity\s+(?:find-(?:generic|internet)-password|find-key|find-certificate|dump-keychain|unlock-keychain|delete-(?:generic|internet)-password|add-(?:generic|internet)-password|set-keychain|export|import|show-keychain)\b|cookies\.sqlite|login data|personal-agent-relay/i.test(p)
+  ) {
+    return true;
+  }
   if (/(?:^|[\\/])(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys)(?:\.[A-Za-z0-9_-]+)?$/i.test(p)) return true;
   if (/\.(?:pem|key|p12|pfx|jks|keystore|kdbx|token|secret|secrets)$/i.test(p)) return true;
   if (/(?:^|[\\/])credentials?(?:\.[A-Za-z0-9_-]+)?$/i.test(p)) return true;
@@ -1191,8 +1195,41 @@ function hasSecretTargetInReadRequest(req: AcpPermissionRequest): boolean {
   return false;
 }
 
+const SAFE_TEST_ENV_ASSIGNMENTS: Readonly<Record<string, RegExp>> = {
+  ASSISTANT_DISABLE_KEYCHAIN: /^(?:1|true)$/i,
+  NO_COLOR: /^(?:1|true)$/i,
+  CI: /^(?:1|true)$/i,
+  NODE_ENV: /^test$/i,
+  BUN_ENV: /^test$/i,
+  FORCE_COLOR: /^(?:0|1)$/i,
+};
+
+function isSafeLeadingTestEnvAssignment(token: string): boolean {
+  const eqIdx = token.indexOf("=");
+  if (eqIdx <= 0) return false;
+  const key = token.slice(0, eqIdx);
+  const val = token.slice(eqIdx + 1);
+  const re = SAFE_TEST_ENV_ASSIGNMENTS[key];
+  return Boolean(re && re.test(val));
+}
+
+function stripLeadingSafeTestEnvAssignments(tokens: readonly string[]): {
+  envAssignments: string[];
+  rest: string[];
+} {
+  let idx = 0;
+  while (idx < tokens.length && isSafeLeadingTestEnvAssignment(tokens[idx]!)) {
+    idx += 1;
+  }
+  return {
+    envAssignments: tokens.slice(0, idx),
+    rest: tokens.slice(idx),
+  };
+}
+
 function computeSegmentFamilyKey(segment: ParsedShellSegment): string | null {
-  const [rawCmd, ...args] = segment.tokens;
+  const { rest } = stripLeadingSafeTestEnvAssignments(segment.tokens);
+  const [rawCmd, ...args] = rest;
   if (!rawCmd || rawCmd.includes("=")) return null;
   const bin = extractTrustedBinaryName(rawCmd);
   if (!bin) return null;
@@ -1315,6 +1352,7 @@ const DELETE_TOOL_KINDS = new Set(["delete", "remove"]);
 const DELETE_TOOL_NAME_RE = /(?:^|[_-])(?:delete|remove|rm|unlink|purge|destroy|drop|erase)(?:$|[_-])/i;
 
 const SAFE_DEV_SCRIPT_RE = /^(?:test|verify|lint|typecheck|check|build|compile|format|fmt|dev|preview|start|clean:build)(?:[:._-][a-z0-9._-]+)?$/i;
+const SAFE_VERIFY_SCRIPT_RE = /^(?:\.\/)?(?:assistant\/)?scripts\/verify\.ts$/;
 const SAFE_DEV_TOOL_BINS = new Set(["tsc", "eslint", "prettier", "biome", "oxlint", "vitest", "jest", "pytest", "mypy", "ruff"]);
 
 const HARD_RED_LINE_SHELL_BINS = new Set([
@@ -1380,7 +1418,8 @@ function stripHarmlessDevNullRedirects(command: string): string {
 }
 
 function isSafeBalancedDevSegment(segment: ParsedShellSegment): boolean {
-  const [rawCmd, ...args] = segment.tokens;
+  const { rest } = stripLeadingSafeTestEnvAssignments(segment.tokens);
+  const [rawCmd, ...args] = rest;
   if (!rawCmd || rawCmd.includes("=")) return false;
   const bin = extractTrustedBinaryName(rawCmd);
   if (!bin) return false;
@@ -1390,7 +1429,8 @@ function isSafeBalancedDevSegment(segment: ParsedShellSegment): boolean {
   switch (lowerBin) {
     case "bun": {
       if (args[0] === "test") return true;
-      if (args[0] === "run" && args[1] && SAFE_DEV_SCRIPT_RE.test(args[1])) return true;
+      if (args[0] === "run" && args[1] && (SAFE_DEV_SCRIPT_RE.test(args[1]) || SAFE_VERIFY_SCRIPT_RE.test(args[1]))) return true;
+      if (args[0] && SAFE_VERIFY_SCRIPT_RE.test(args[0]) && args.slice(1).every((a) => /^--only=(?:typecheck|lint|test|swift)$/.test(a))) return true;
       if ((args[0] === "x" || args[0] === "--bun") && args[1] && SAFE_DEV_TOOL_BINS.has(args[1].toLowerCase())) return true;
       return false;
     }
@@ -1487,7 +1527,8 @@ export function isHardRedLineAcpShellCommand(command: string): boolean {
     return true;
   }
   for (const seg of segments) {
-    const [rawCmd, ...args] = seg.tokens;
+    const { rest } = stripLeadingSafeTestEnvAssignments(seg.tokens);
+    const [rawCmd, ...args] = rest;
     if (!rawCmd) return true;
     const bin = extractTrustedBinaryName(rawCmd);
     if (!bin) return true;
@@ -1515,7 +1556,7 @@ export function isHardRedLineAcpShellCommand(command: string): boolean {
     if (lowerBin === "docker" && args.some((a) => ["rm", "rmi", "prune", "kill"].includes(a.toLowerCase()))) return true;
     if (lowerBin === "kubectl" && args.some((a) => ["delete", "apply", "patch", "exec"].includes(a.toLowerCase()))) return true;
     if (lowerBin === "gh" && args.some((a) => ["delete", "merge", "auth"].includes(a.toLowerCase()))) return true;
-    if (lowerBin === "security" && args.some((a) => /delete|add|dump|unlock|set-/i.test(a))) return true;
+    if (lowerBin === "security" && args.some((a) => /delete|add|dump|unlock|set-|find-generic-password|find-internet-password|find-key|find-certificate|export|import|show-keychain/i.test(a))) return true;
     if (lowerBin === "curl" && !isSafeCurlArgs(args)) return true;
     if (INLINE_CODE_INTERPRETERS.has(lowerBin) && args.some((a) => a === "-c" || a === "-e" || a === "--eval")) return true;
   }

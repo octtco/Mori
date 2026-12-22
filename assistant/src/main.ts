@@ -13,7 +13,12 @@ import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck }
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
-import { AutoEvolutionRunner, type AutoEvolutionImplementerResult, type AutoEvolutionReviewerResult } from "./agent/orchestration/auto_evolution_runner.ts";
+import {
+  AutoEvolutionRunner,
+  type AutoEvolutionImplementerResult,
+  type AutoEvolutionOutcomeEvent,
+  type AutoEvolutionReviewerResult,
+} from "./agent/orchestration/auto_evolution_runner.ts";
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "./agent/orchestration/evolution_reload.ts";
 import { HubPimBackend } from "./agent/orchestration/remote_pim_backend.ts";
 import {
@@ -176,6 +181,7 @@ export interface BootstrapOverrides {
   autoEvolutionImplementerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionImplementerResult>;
   autoEvolutionReviewerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionReviewerResult>;
   autoEvolutionSelectAgentPair?: (draft: { category: string; title: string; summary: string; rationale: string; evidenceRefs: string[]; suggestedFiles: string[] }, roster: unknown) => { implementerAgentId: string; reviewerAgentId: string } | null;
+  onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
   disableAutoEvolution?: boolean;
   learningIntervalMs?: number;
   watchdogIntervalMs?: number;
@@ -187,6 +193,39 @@ export interface BootstrapOverrides {
   fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
   debugWireCapture?: DebugWireCaptureMode;
+}
+
+const DAILY_DREAM_LOCAL_HOUR = 3;
+
+export function getLatestDailyDreamSlotStart(nowDate: Date): Date {
+  const todaySlot = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+    DAILY_DREAM_LOCAL_HOUR,
+    0,
+    0,
+    0,
+  );
+  if (nowDate.getTime() >= todaySlot.getTime()) {
+    return todaySlot;
+  }
+  return new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate() - 1,
+    DAILY_DREAM_LOCAL_HOUR,
+    0,
+    0,
+    0,
+  );
+}
+
+export function isDailyDreamDue(lastDreamAt: string | null, nowDate: Date): boolean {
+  if (!lastDreamAt) return true;
+  const lastDreamMs = Date.parse(lastDreamAt);
+  if (!Number.isFinite(lastDreamMs)) return true;
+  return lastDreamMs < getLatestDailyDreamSlotStart(nowDate).getTime();
 }
 
 function buildProvider(config: AssistantConfig, db: KernelDatabase, credBroker: CredentialBroker, override?: ModelProvider): ModelProvider {
@@ -943,6 +982,34 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     getDynamicSecrets,
   });
   workSessions.setEvolutionWorktreeResolver((proposalId) => selfEvolution.resolveActiveWorktreePath(proposalId));
+  const formatEvolutionOutcomeMessage = (event: AutoEvolutionOutcomeEvent): string => {
+    const { proposal, mode, outcome } = event;
+    const modeLabel = mode === "auto_dream" ? "自动演进" : "自进化任务";
+    const agentRoute = `${proposal.implementerAgentId ?? "未指定"} → ${proposal.reviewerAgentId ?? "未指定"}`;
+    const cleanDetail = redactSecretString(
+      (event.detail ?? proposal.rejectionReason ?? proposal.failureReason ?? event.summary ?? "").trim(),
+      getDynamicSecrets(),
+    ).value.slice(0, 360);
+    if (outcome === "awaiting_approval") {
+      return [
+        `🧬 ${modeLabel}已通过独立评审，等待人工审批`,
+        `- 提案：${proposal.title}（\`${proposal.id}\`）`,
+        `- 协作链路：${agentRoute}`,
+        `- 状态：等待人工审批（已推入 Inbox）`,
+        ...(cleanDetail ? [`- 评审摘要：${cleanDetail}`] : []),
+        `- 下一步：请在「收件箱 / 设置 → 自主进化记录」查看改动并决定是否合入。`,
+      ].join("\n");
+    }
+    const statusLabel = outcome === "rejected" ? "评审未通过（已驳回并清理工作树）" : "执行失败（已中止并清理工作树）";
+    return [
+      `⚠️ ${modeLabel}${outcome === "rejected" ? "被评审驳回" : "执行失败"}`,
+      `- 提案：${proposal.title}（\`${proposal.id}\`）`,
+      `- 协作链路：${agentRoute}`,
+      `- 状态：${statusLabel}`,
+      `- 原因：${cleanDetail || "未知原因"}`,
+      `- 下一步：可在设置 → 自主进化记录中一键重试，或直接回复让我换代理重跑 / 诊断原因。`,
+    ].join("\n");
+  };
   const autoEvolutionRunner = new AutoEvolutionRunner({
     db,
     selfEvolution,
@@ -952,6 +1019,47 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     selectAgentPair: overrides.autoEvolutionSelectAgentPair,
     implementerRunner: overrides.autoEvolutionImplementerRunner ?? defaultAutoEvolutionImplementerRunner,
     reviewerRunner: overrides.autoEvolutionReviewerRunner ?? defaultAutoEvolutionReviewerRunner,
+    onEvolutionOutcome: (event) => {
+      if (shuttingDown) return;
+      try {
+        const primarySession = db.getOrCreatePrimaryBotSession();
+        const maybeSession = event.sessionId ? db.getSession(event.sessionId) : null;
+        const chatSession = maybeSession && maybeSession.kind === "bot" && maybeSession.channel !== "web_sidechat"
+          ? maybeSession
+          : primarySession;
+        const msg = db.insertMessage({
+          sessionId: chatSession.id,
+          role: "assistant",
+          content: formatEvolutionOutcomeMessage(event),
+          status: "committed",
+          dataClass: "public",
+          metadata: {
+            evolutionOutcome: {
+              proposalId: event.proposal.id,
+              mode: event.mode,
+              outcome: event.outcome,
+              approvalId: event.proposal.approvalId,
+              implementerAgentId: event.proposal.implementerAgentId,
+              reviewerAgentId: event.proposal.reviewerAgentId,
+            },
+          },
+        });
+        runtime.emit({ type: "message.created", sessionId: chatSession.id, message: msg });
+      } catch (err) {
+        // Ignore notification write failure if database closed during shutdown.
+        void err;
+      }
+      try {
+        runtime.emit({ type: "inbox.updated", approvalId: event.proposal.approvalId ?? event.proposal.id });
+      } catch (err) {
+        void err;
+      }
+      try {
+        overrides.onEvolutionOutcome?.(event);
+      } catch (err) {
+        void err;
+      }
+    },
   });
   toolGateway.registerTool(createWorkDistillationTool(workDistillation));
   toolGateway.registerTool(createAcpAgentManageTool({
@@ -1197,8 +1305,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     }
 
     const lastDreamAt = db.getState("last_auto_dream_at");
-    const lastDreamMs = lastDreamAt ? Date.parse(lastDreamAt) : NaN;
-    const dreamDue = options.force === true || !Number.isFinite(lastDreamMs) || nowMs - lastDreamMs >= DAILY_MAINTENANCE_INTERVAL_MS;
+    const dreamDue = options.force === true || isDailyDreamDue(lastDreamAt, nowDate);
     if (dreamDue && !autoDreamInFlight) {
       autoDreamInFlight = true;
       report.dreamTriggered = true;
@@ -1273,7 +1380,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const maintenanceTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
     if (shuttingDown) return;
     runMaintenanceTick();
-  }, 60 * 60 * 1000);
+  }, 15 * 60 * 1000);
   maintenanceTimer?.unref?.();
   const startupMaintenanceTimer = overrides.disableBackgroundTimers ? undefined : setTimeout(() => {
     if (shuttingDown) return;

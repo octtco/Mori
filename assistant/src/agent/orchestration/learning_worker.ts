@@ -291,6 +291,17 @@ function parseLearningProposalJson(rawText: string): { ok: true; output: Learnin
   };
 }
 
+function isBudgetExceededError(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    const rec = err as { code?: unknown; name?: unknown };
+    if (rec.code === "BUDGET_EXCEEDED" || rec.name === "BudgetExceededError") return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /(?:BUDGET_EXCEEDED|budget[_\s-]?exceeded|exceeds\s+turn\s+limit)/i.test(msg);
+}
+
+const MIN_BUDGET_BACKOFF_MS = 60 * 60 * 1000;
+
 /**
  * F09: Strictly requires explicit `learningEligible === true` stamped at message creation;
  * messages created while auto-learning was OFF (including steered turns) or missing eligibility
@@ -404,8 +415,23 @@ export class LearningWorker {
       return;
     }
     const msg = err instanceof Error ? err.message : String(err);
+    const budgetExceeded = isBudgetExceededError(err);
     const nextRetry = event.retryCount + 1;
-    const backoffMs = Math.min(300_000, 1_000 * (2 ** Math.min(nextRetry, 8)));
+    let backoffMs: number;
+    if (budgetExceeded) {
+      const nextUtcMidnightMs = Date.UTC(
+        nowDate.getUTCFullYear(),
+        nowDate.getUTCMonth(),
+        nowDate.getUTCDate() + 1,
+        0,
+        0,
+        5,
+        0,
+      );
+      backoffMs = Math.max(MIN_BUDGET_BACKOFF_MS, nextUtcMidnightMs - nowDate.getTime());
+    } else {
+      backoffMs = Math.min(300_000, 1_000 * (2 ** Math.min(nextRetry, 8)));
+    }
     const nextRunAt = new Date(nowDate.getTime() + backoffMs).toISOString();
     this.db.updateLearningEvent(event.eventId, {
       status: nextRetry >= maxRetries ? "dead_letter" : "failed",
@@ -416,7 +442,13 @@ export class LearningWorker {
     });
     this.db.appendAuditEvent({
       eventType: "learning.event_failed", sessionId: event.sessionId, actor: "system", dataClass: "public",
-      payload: { eventId: event.eventId, eventType: event.eventType, retryCount: nextRetry, error: msg.slice(0, 240) },
+      payload: {
+        eventId: event.eventId,
+        eventType: event.eventType,
+        retryCount: nextRetry,
+        ...(budgetExceeded ? { reason: "BUDGET_EXCEEDED", nextRunAt } : {}),
+        error: msg.slice(0, 240),
+      },
     });
     report.failed += 1;
   }
@@ -671,7 +703,7 @@ export class LearningWorker {
           spanId: batchSpanId,
           traceId: batchTraceId,
           status: "error",
-          errorCode: "learning_batch_failed",
+          errorCode: isBudgetExceededError(err) ? "BUDGET_EXCEEDED" : "learning_batch_failed",
           errorClass: err instanceof Error ? err.name : "Error",
           summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
         });
@@ -742,7 +774,7 @@ export class LearningWorker {
           spanId: evSpanId,
           traceId: evTraceId,
           status: "error",
-          errorCode: "learning_event_failed",
+          errorCode: isBudgetExceededError(err) ? "BUDGET_EXCEEDED" : "learning_event_failed",
           errorClass: err instanceof Error ? err.name : "Error",
           summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
         });

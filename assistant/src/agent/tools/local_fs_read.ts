@@ -33,6 +33,7 @@ const DEFAULT_GREP_MAX_MATCHES = 40;
 const HARD_GREP_MAX_MATCHES = 100;
 const GREP_MAX_FILE_BYTES = 512 * 1024;
 const WALK_ENTRY_BUDGET = 15_000;
+const WALK_SUBTREE_ENTRY_BUDGET = 2_500;
 const WALK_TIME_BUDGET_MS = 2_500;
 
 const PRIORITY_HOME_DIRS = [
@@ -454,17 +455,23 @@ export function createLocalFsReadTool(options: LocalFsReadOptions = {}): ToolHan
         const lowerQuery = query.toLowerCase();
         const matches: Array<{ name: string; path: string; absolutePath: string; kind: "dir" | "file"; sizeBytes?: number }> = [];
         const visitedRealDirs = new Set<string>();
+        const subtreeVisited = new Map<string, number>();
+        const cappedSubtrees = new Set<string>();
         const startedAt = Date.now();
         let visitedEntries = 0;
         let stoppedReason: "complete" | "max_results" | "entry_budget" | "time_budget" = "complete";
 
-        const queue: Array<{ dir: string; depth: number }> = [];
+        const queue: Array<{ dir: string; depth: number; subtreeKey: string | null }> = [];
         visitedRealDirs.add(absPath);
 
         if (absPath === homeDir) {
           // Prioritize everyday user folders first when scanning `~` so finding `game` under Desktop/Documents/Projects is instant.
           const seenTop = new Set<string>();
           for (const folder of PRIORITY_HOME_DIRS) {
+            if (Date.now() - startedAt > WALK_TIME_BUDGET_MS) {
+              stoppedReason = "time_budget";
+              break;
+            }
             const p = path.join(homeDir, folder);
             if (!fs.existsSync(p) || isSensitiveLocalPath(p)) continue;
             try {
@@ -475,53 +482,80 @@ export function createLocalFsReadTool(options: LocalFsReadOptions = {}): ToolHan
                 }
                 if (!visitedRealDirs.has(real)) {
                   visitedRealDirs.add(real);
-                  queue.push({ dir: real, depth: 1 });
+                  queue.push({ dir: real, depth: 1, subtreeKey: folder });
                 }
                 seenTop.add(folder);
               }
-            } catch {
+            } catch (err) {
               // Skip unreadable/permission-restricted folders cleanly.
+              void err;
             }
           }
-          try {
-            for (const entry of fs.readdirSync(homeDir, { withFileTypes: true })) {
-              if (seenTop.has(entry.name)) continue;
-              if (!includeHidden && entry.name.startsWith(".")) continue;
-              if (SKIP_WALK_DIRS.has(entry.name.toLowerCase())) continue;
-              const full = path.join(homeDir, entry.name);
-              if (isSensitiveLocalPath(full)) continue;
-              let real: string;
-              let st: fs.Stats;
-              try {
-                real = fs.realpathSync(full);
-                if (isSensitiveLocalPath(real) || !allowedRoots.some((root) => isInsideRoot(real, root))) continue;
-                st = fs.statSync(real);
-              } catch {
-                continue;
+          if (stoppedReason === "complete") {
+            try {
+              for (const entry of fs.readdirSync(homeDir, { withFileTypes: true })) {
+                if (Date.now() - startedAt > WALK_TIME_BUDGET_MS) {
+                  stoppedReason = "time_budget";
+                  break;
+                }
+                if (seenTop.has(entry.name)) continue;
+                if (!includeHidden && entry.name.startsWith(".")) continue;
+                if (SKIP_WALK_DIRS.has(entry.name.toLowerCase())) continue;
+                const full = path.join(homeDir, entry.name);
+                if (isSensitiveLocalPath(full)) continue;
+                let real = full;
+                let isDir = false;
+                let isFile = false;
+                let sizeBytes: number | undefined;
+                if (entry.isSymbolicLink()) {
+                  try {
+                    real = fs.realpathSync(full);
+                    if (isSensitiveLocalPath(real) || !allowedRoots.some((root) => isInsideRoot(real, root))) continue;
+                    const st = fs.statSync(real);
+                    isDir = st.isDirectory();
+                    isFile = st.isFile();
+                    if (isFile) sizeBytes = st.size;
+                  } catch (err) {
+                    void err;
+                    continue;
+                  }
+                  if (isDir && SKIP_WALK_DIRS.has(path.basename(real).toLowerCase())) continue;
+                } else {
+                  isDir = entry.isDirectory();
+                  isFile = entry.isFile();
+                }
+                const hit = globRe ? globRe.test(entry.name) : entry.name.toLowerCase().includes(lowerQuery);
+                if (hit && matches.length < maxResults) {
+                  if (isFile && sizeBytes === undefined) {
+                    try {
+                      sizeBytes = fs.statSync(real).size;
+                    } catch (err) {
+                      void err;
+                    }
+                  }
+                  matches.push({
+                    name: entry.name,
+                    path: formatDisplayPath(real, homeDir, repoRoot),
+                    absolutePath: real,
+                    kind: isDir ? "dir" : "file",
+                    ...(isFile && sizeBytes !== undefined ? { sizeBytes } : {}),
+                  });
+                }
+                if (isDir && !visitedRealDirs.has(real)) {
+                  visitedRealDirs.add(real);
+                  queue.push({ dir: real, depth: 1, subtreeKey: entry.name });
+                }
               }
-              const hit = globRe ? globRe.test(entry.name) : entry.name.toLowerCase().includes(lowerQuery);
-              if (hit && matches.length < maxResults) {
-                matches.push({
-                  name: entry.name,
-                  path: formatDisplayPath(real, homeDir, repoRoot),
-                  absolutePath: real,
-                  kind: st.isDirectory() ? "dir" : "file",
-                  ...(st.isFile() ? { sizeBytes: st.size } : {}),
-                });
-              }
-              if (st.isDirectory() && !visitedRealDirs.has(real)) {
-                visitedRealDirs.add(real);
-                queue.push({ dir: real, depth: 1 });
-              }
+            } catch (err) {
+              // Best-effort top-level scan.
+              void err;
             }
-          } catch {
-            // Best-effort top-level scan.
           }
         } else {
-          queue.push({ dir: absPath, depth: 0 });
+          queue.push({ dir: absPath, depth: 0, subtreeKey: null });
         }
 
-        while (queue.length > 0) {
+        while (queue.length > 0 && stoppedReason === "complete") {
           if (matches.length >= maxResults) {
             stoppedReason = "max_results";
             break;
@@ -536,48 +570,88 @@ export function createLocalFsReadTool(options: LocalFsReadOptions = {}): ToolHan
           }
           const current = queue.shift()!;
           if (current.depth >= maxDepth) continue;
+          if (current.subtreeKey && (subtreeVisited.get(current.subtreeKey) ?? 0) >= WALK_SUBTREE_ENTRY_BUDGET) {
+            continue;
+          }
           let dirEntries: fs.Dirent[];
           try {
             dirEntries = fs.readdirSync(current.dir, { withFileTypes: true });
-          } catch {
+          } catch (err) {
+            void err;
             continue;
           }
           for (const entry of dirEntries) {
+            if (Date.now() - startedAt > WALK_TIME_BUDGET_MS) {
+              stoppedReason = "time_budget";
+              break;
+            }
             visitedEntries += 1;
             if (visitedEntries >= WALK_ENTRY_BUDGET) {
               stoppedReason = "entry_budget";
               break;
             }
+            if (current.subtreeKey) {
+              const nextSubtreeCount = (subtreeVisited.get(current.subtreeKey) ?? 0) + 1;
+              subtreeVisited.set(current.subtreeKey, nextSubtreeCount);
+              if (nextSubtreeCount > WALK_SUBTREE_ENTRY_BUDGET) {
+                cappedSubtrees.add(current.subtreeKey);
+                break;
+              }
+            }
             if (!includeHidden && entry.name.startsWith(".")) continue;
-            if (entry.isDirectory() && SKIP_WALK_DIRS.has(entry.name.toLowerCase())) continue;
+            const isSymlink = entry.isSymbolicLink();
+            if (!isSymlink && entry.isDirectory() && SKIP_WALK_DIRS.has(entry.name.toLowerCase())) continue;
             const full = path.join(current.dir, entry.name);
             if (isSensitiveLocalPath(full)) continue;
-            let real: string;
-            let st: fs.Stats;
-            try {
-              real = fs.realpathSync(full);
-              if (isSensitiveLocalPath(real) || !allowedRoots.some((root) => isInsideRoot(real, root))) continue;
-              st = fs.statSync(real);
-            } catch {
-              continue;
+            let real = full;
+            let isDir = false;
+            let isFile = false;
+            let sizeBytes: number | undefined;
+            if (isSymlink) {
+              try {
+                real = fs.realpathSync(full);
+                if (isSensitiveLocalPath(real) || !allowedRoots.some((root) => isInsideRoot(real, root))) continue;
+                const st = fs.statSync(real);
+                isDir = st.isDirectory();
+                isFile = st.isFile();
+                if (isFile) sizeBytes = st.size;
+              } catch (err) {
+                void err;
+                continue;
+              }
+              if (isDir && SKIP_WALK_DIRS.has(path.basename(real).toLowerCase())) continue;
+            } else {
+              isDir = entry.isDirectory();
+              isFile = entry.isFile();
             }
             const hit = globRe ? globRe.test(entry.name) : entry.name.toLowerCase().includes(lowerQuery);
             if (hit) {
+              if (isFile && sizeBytes === undefined) {
+                try {
+                  sizeBytes = fs.statSync(real).size;
+                } catch (err) {
+                  void err;
+                }
+              }
               matches.push({
                 name: entry.name,
                 path: formatDisplayPath(real, homeDir, repoRoot),
                 absolutePath: real,
-                kind: st.isDirectory() ? "dir" : "file",
-                ...(st.isFile() ? { sizeBytes: st.size } : {}),
+                kind: isDir ? "dir" : "file",
+                ...(isFile && sizeBytes !== undefined ? { sizeBytes } : {}),
               });
               if (matches.length >= maxResults) {
                 stoppedReason = "max_results";
                 break;
               }
             }
-            if (st.isDirectory() && current.depth + 1 < maxDepth && !visitedRealDirs.has(real)) {
+            if (isDir && current.depth + 1 < maxDepth && !visitedRealDirs.has(real)) {
               visitedRealDirs.add(real);
-              queue.push({ dir: real, depth: current.depth + 1 });
+              queue.push({
+                dir: real,
+                depth: current.depth + 1,
+                subtreeKey: current.subtreeKey ?? entry.name,
+              });
             }
           }
         }
@@ -589,6 +663,7 @@ export function createLocalFsReadTool(options: LocalFsReadOptions = {}): ToolHan
             query,
             count: matches.length,
             stoppedReason,
+            ...(cappedSubtrees.size > 0 ? { cappedSubtrees: Array.from(cappedSubtrees) } : {}),
             matches,
           },
           dataClass: "personal",
@@ -671,31 +746,46 @@ export function createLocalFsReadTool(options: LocalFsReadOptions = {}): ToolHan
               continue;
             }
             for (const entry of dirEntries) {
+              if (Date.now() - startedAt > WALK_TIME_BUDGET_MS) {
+                stoppedReason = "time_budget";
+                break;
+              }
               visitedEntries += 1;
               if (visitedEntries >= WALK_ENTRY_BUDGET) {
                 stoppedReason = "entry_budget";
                 break;
               }
               if (!includeHidden && entry.name.startsWith(".")) continue;
-              if (entry.isDirectory() && SKIP_WALK_DIRS.has(entry.name.toLowerCase())) continue;
+              const isSymlink = entry.isSymbolicLink();
+              if (!isSymlink && entry.isDirectory() && SKIP_WALK_DIRS.has(entry.name.toLowerCase())) continue;
               const full = path.join(current.dir, entry.name);
               if (isSensitiveLocalPath(full)) continue;
-              let real: string;
-              let st: fs.Stats;
-              try {
-                real = fs.realpathSync(full);
-                if (isSensitiveLocalPath(real) || !allowedRoots.some((root) => isInsideRoot(real, root))) continue;
-                st = fs.statSync(real);
-              } catch {
-                continue;
+              let real = full;
+              let isFile = false;
+              let isDir = false;
+              if (isSymlink) {
+                try {
+                  real = fs.realpathSync(full);
+                  if (isSensitiveLocalPath(real) || !allowedRoots.some((root) => isInsideRoot(real, root))) continue;
+                  const st = fs.statSync(real);
+                  isFile = st.isFile();
+                  isDir = st.isDirectory();
+                } catch (err) {
+                  void err;
+                  continue;
+                }
+                if (isDir && SKIP_WALK_DIRS.has(path.basename(real).toLowerCase())) continue;
+              } else {
+                isFile = entry.isFile();
+                isDir = entry.isDirectory();
               }
-              if (st.isFile()) {
+              if (isFile) {
                 scanFile(real);
                 if (matches.length >= maxMatches) {
                   stoppedReason = "max_matches";
                   break;
                 }
-              } else if (st.isDirectory() && current.depth < maxDepth && !visitedRealDirs.has(real)) {
+              } else if (isDir && current.depth < maxDepth && !visitedRealDirs.has(real)) {
                 visitedRealDirs.add(real);
                 queue.push({ dir: real, depth: current.depth + 1 });
               }

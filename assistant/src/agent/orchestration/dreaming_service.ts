@@ -178,6 +178,7 @@ export interface DreamReport {
   notes: string[];
   reportJsonPath: string;
   reportMarkdownPath: string;
+  reflectionMarkdownPath?: string;
 }
 
 export type DreamSkippedReason =
@@ -321,6 +322,13 @@ function atomicWriteText(filePath: string, content: string): void {
   fs.renameSync(tmp, filePath);
 }
 
+function formatLocalDateYmd(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 function clampWindowHours(raw?: number): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_WINDOW_HOURS;
   return Math.min(MAX_WINDOW_HOURS, Math.max(1, Math.round(raw)));
@@ -354,7 +362,7 @@ function extractSpanSampleMessage(span: TraceSpanRow): string | null {
   return null;
 }
 
-function classifyTracePainPoint(input: {
+export function classifyTracePainPoint(input: {
   errorCode: string;
   spanKind: string;
   spanName: string;
@@ -372,6 +380,15 @@ function classifyTracePainPoint(input: {
   if (code === "expected_human_wait") return "expected_human_wait";
   if (code === "low_prompt_cache_hit_rate" || name.startsWith("prompt_cache.")) {
     return "cache_efficiency_issue";
+  }
+
+  // Budget cap / quota limit configured by the user (NEVER route to agent_code_fix!).
+  if (
+    code === "budget_exceeded"
+    || code === "budgetexceedederror"
+    || /(?:budget[_\s-]?exceeded|budgetexceedederror|daily[_\s-]?budget|research[_\s-]?budget|exceeds\s+turn\s+limit|超出(?:每日|单轮|后台研究)?预算|预算上限)/.test(hay)
+  ) {
+    return "config_or_credential_error";
   }
 
   // Config / credential / device-key / OS-permission errors (NEVER route to agent_code_fix!).
@@ -2147,6 +2164,7 @@ export class DreamingService {
       const runId = `dream_${compactStamp}_${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`;
       const reportJsonPath = path.join(this.reportsDir, `${runId}.json`);
       const reportMarkdownPath = path.join(this.reportsDir, `${runId}.md`);
+      const reflectionMarkdownPath = path.join(this.dataDir, "dreaming", "reflections", `${formatLocalDateYmd(nowDate)}_alcor.md`);
 
       const report: DreamReport = {
         runId,
@@ -2168,10 +2186,13 @@ export class DreamingService {
         notes,
         reportJsonPath,
         reportMarkdownPath,
+        reflectionMarkdownPath,
       };
 
+      const markdownReport = renderReportMarkdown(report);
       atomicWriteText(reportJsonPath, JSON.stringify(report, null, 2));
-      atomicWriteText(reportMarkdownPath, renderReportMarkdown(report));
+      atomicWriteText(reportMarkdownPath, markdownReport);
+      atomicWriteText(reflectionMarkdownPath, markdownReport);
 
       if (this.traceStore && dreamTraceId) {
         const emitAt = clockStamp();
