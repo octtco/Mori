@@ -396,17 +396,18 @@ function checkSingleEvolutionPath(rawPath: string): { normalizedPath: string; vi
 
   // Strict allowlist check: ONLY canonical self-evolution zones are permitted.
   const inAgentZone = normalized.startsWith("assistant/src/agent/") && normalized.length > "assistant/src/agent/".length;
+  const inEntryWiring = normalized === "assistant/src/main.ts" || normalized === "assistant/src/types.ts";
   const inTestsZone = normalized.startsWith("assistant/tests/") && normalized.length > "assistant/tests/".length;
   const inTopLevelDocsMd = /^docs\/[^/.][^/]*\.md$/.test(normalized);
 
-  if (!inAgentZone && !inTestsZone && !inTopLevelDocsMd) {
+  if (!inAgentZone && !inEntryWiring && !inTestsZone && !inTopLevelDocsMd) {
     return {
       normalizedPath: normalized,
       violation: {
         rawPath,
         normalizedPath: normalized,
         code: "outside_allowlist",
-        reason: `Path '${normalized}' is outside allowlisted self-evolution zones (assistant/src/agent/**, assistant/tests/**, docs/*.md).`,
+        reason: `Path '${normalized}' is outside allowlisted self-evolution zones (assistant/src/agent/**, assistant/src/main.ts, assistant/src/types.ts, assistant/tests/**, docs/*.md).`,
       },
     };
   }
@@ -2053,7 +2054,7 @@ export function createSelfEvolutionTool(
     descriptor: {
       name: "self_evolution_manage",
       description:
-        "管理隔离的自进化代码提案。用户要求修改自身后端代码时，优先使用 action=run，一键在后台隔离 worktree 中完成实现、验证与独立评审，通过后自动推入 Inbox 等待人工审批。严禁直接合入主仓库，本工具不提供 apply/merge/approve 动作。",
+        "管理隔离的自进化代码提案。用户要求修改自身后端代码时，先用 local_fs_read(path='self_repo/...') 核实真实文件路径，再优先使用 action=run 一键在后台隔离 worktree 中完成实现、验证与独立评审，通过后自动推入 Inbox 等待人工审批。允许的具体文件路径范围：assistant/src/agent/**、assistant/src/main.ts、assistant/src/types.ts、assistant/tests/**、docs/*.md（禁止传目录路径；assistant/src/kernel/** 为不可变红线，但工具/权限/提示词/记忆/ACP 全在 assistant/src/agent/ 中）。严禁直接合入主仓库，本工具不提供 apply/merge/approve 动作。",
       parameters: {
         type: "object",
         required: ["action"],

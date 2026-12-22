@@ -65,6 +65,7 @@ import { TraceQueryService } from "./agent/observability/trace_queries.ts";
 import { cleanupExpiredToolSpills, TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
 import { createSpillReadTool } from "./agent/tools/spill_read.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
+import { createLocalFsReadTool } from "./agent/tools/local_fs_read.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
 import { CredentialBroker, type ProviderSecretName, type SecretStoreBackend } from "./kernel/cred_broker.ts";
 import { BackupService, KernelDatabase, runStartupRecovery } from "./kernel/db.ts";
@@ -299,8 +300,10 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const permissionPolicy = new PermissionPolicyManager(db);
   const getTrustProfile = () => permissionPolicy.getProfile();
 
+  const repoRoot = overrides.repoRoot ? path.resolve(overrides.repoRoot) : path.resolve(import.meta.dir, "../..");
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(config.dataDir, "workspace"), snapshotsDir: path.join(config.dataDir, "workspace_snapshots") });
   for (const t of createWorkspaceTools(workspace, { getTrustProfile })) toolGateway.registerTool(t);
+  toolGateway.registerTool(createLocalFsReadTool({ repoRoot, getDynamicSecrets }));
   toolGateway.registerTool(createSpillReadTool(db));
   toolGateway.registerAlias("workspace_list", "workspace_read", (a) => ({ ...a, action: "list" }));
   toolGateway.registerAlias("workspace_delete", "workspace_write", (a) => ({ ...a, action: "delete" }));
@@ -777,7 +780,6 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   );
   workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
-  const repoRoot = overrides.repoRoot ? path.resolve(overrides.repoRoot) : path.resolve(import.meta.dir, "../..");
   const dreamingService = new DreamingService({
     dataDir: config.dataDir,
     db,

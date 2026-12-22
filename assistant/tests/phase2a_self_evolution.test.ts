@@ -131,8 +131,6 @@ describe("Phase 2A SelfEvolutionService — Red-Line Path Fence", () => {
       "assistant/src/agent/keychain/store.ts",
       "assistant/src/agent/secrets.ts",
       "assistant/src/agent/.git/hooks/pre-commit",
-      "assistant/src/main.ts",
-      "assistant/src/types.ts",
       "assistant/migrations/004_new.sql",
     ];
 
@@ -151,6 +149,8 @@ describe("Phase 2A SelfEvolutionService — Red-Line Path Fence", () => {
       "assistant/src/agent/foo.ts",
       "./assistant/src/agent/orchestration/helper.ts",
       "assistant\\src\\agent\\core\\patch.ts",
+      "assistant/src/main.ts",
+      "assistant/src/types.ts",
       "assistant/tests/phase2a_self_evolution.test.ts",
       "docs/EVOLUTION_GUIDE.md",
     ];
@@ -161,6 +161,8 @@ describe("Phase 2A SelfEvolutionService — Red-Line Path Fence", () => {
       "assistant/src/agent/foo.ts",
       "assistant/src/agent/orchestration/helper.ts",
       "assistant/src/agent/core/patch.ts",
+      "assistant/src/main.ts",
+      "assistant/src/types.ts",
       "assistant/tests/phase2a_self_evolution.test.ts",
       "docs/EVOLUTION_GUIDE.md",
     ]);

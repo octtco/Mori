@@ -96,6 +96,14 @@ export function summarizeToolStart(toolName: string, args: Record<string, unknow
     case "memory_search": return `检索记忆：${f("query").slice(0, 60)}`;
     case "memory_write": return `写入长期记忆(${f("kind")})`;
     case "memory_forget": return `遗忘记忆：${(f("matchText") || f("itemId") || "指定记录").slice(0, 60)}`;
+    case "local_fs_read": {
+      const a = f("action") || "list";
+      const target = (f("query") || f("path") || "~").slice(0, 60);
+      if (a === "read") return `只读本机文件：${target}`;
+      if (a === "find") return `查找本机文件：${target}`;
+      if (a === "grep") return `搜索本机内容：${target}`;
+      return `浏览本机目录：${target}`;
+    }
     case "workspace_read":
     case "workspace_write": return `${toolName === "workspace_read" ? "读取" : "写入"}工作区：${f("path")}`;
     case "work_session": return f("action") === "spawn" ? `派发后台任务：${f("title").slice(0, 60)}` : `管理后台任务(${f("action") || "control"})：${f("workSessionId").slice(0, 24)}`;

@@ -123,6 +123,7 @@ const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
 export const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_history", "context_read_range", "context_outline"]);
 export const PRIVATE_SCOPE_TOOLS = new Set([
+  "local_fs_read",
   "memory_search",
   "memory_write",
   "memory_forget",
