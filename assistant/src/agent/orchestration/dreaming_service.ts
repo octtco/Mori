@@ -5,13 +5,13 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
-import type { AuditEventRecord, DeliveryFeedbackRecord } from "../../types.ts";
+import type { AuditEventRecord, DeliveryFeedbackRecord, PersistedToolTraceEntry } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { countIndependentCandidateSupport } from "../cognition/markdown_vault.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
-import type { TraceQueryService, TraceRunRow, TraceSpanRow } from "../observability/trace_queries.ts";
+import type { TraceQueryService, TraceRunRow, TraceSpanRow, TraceTimelineResult } from "../observability/trace_queries.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore } from "./acp_capability_store.ts";
 
@@ -57,8 +57,47 @@ export type DreamPainPointClassification =
   | "config_or_credential_error"
   | "expected_human_wait"
   | "provider_transient_error"
+  | "client_connectivity"
   | "cache_efficiency_issue"
   | "runtime_bug";
+
+export type DreamUxFrictionSignalKind =
+  | "user_correction_or_frustration"
+  | "high_step_or_empty_tool_loop"
+  | "slow_user_turn"
+  | "builtin_capability_web_lookup"
+  | "defensive_policy_change";
+
+export interface DreamUxFrictionEpisode {
+  id: string;
+  signals: DreamUxFrictionSignalKind[];
+  sessionId: string | null;
+  traceId: string | null;
+  messageId: string | null;
+  at: string;
+  durationMs: number | null;
+  toolCallCount: number;
+  maxToolDurationMs: number | null;
+  toolsUsed: string[];
+  userSnippet: string | null;
+  assistantSnippet: string | null;
+  followUpUserSnippet: string | null;
+  summary: string;
+  severity: number;
+}
+
+export interface DreamUxReflectionFinding {
+  title: string;
+  blindSpot: string;
+  minimalImprovement: string;
+  evidenceRefs: string[];
+  suggestedArea?: string;
+}
+
+export interface DreamUxReflectionResult {
+  summary: string | null;
+  findings: DreamUxReflectionFinding[];
+}
 
 export interface DreamTracePainPoint {
   key: string;
@@ -137,6 +176,7 @@ export interface DreamFrozenSnapshot {
   acpResearchNeeded: DreamAcpResearchItem[];
   acpLowPassAgents: DreamAcpLowPassItem[];
   gitSummary: DreamGitDiffSummary;
+  uxFrictionEpisodes?: DreamUxFrictionEpisode[];
 }
 
 export interface DreamSynthesisOutput {
@@ -155,6 +195,7 @@ export interface DreamReportSummary {
   painPointCount: number;
   acpResearchCount: number;
   proposalCount: number;
+  uxFrictionCount?: number;
   oneLineNotice: string | null;
 }
 
@@ -174,6 +215,9 @@ export interface DreamReport {
   acpResearchNeeded: DreamAcpResearchItem[];
   acpLowPassAgents: DreamAcpLowPassItem[];
   evolutionProposals: DreamEvolutionProposalDraft[];
+  uxFrictionEpisodes?: DreamUxFrictionEpisode[];
+  uxReflectionSummary?: string | null;
+  uxReflectionFindings?: DreamUxReflectionFinding[];
   oneLineNotice: string | null;
   notes: string[];
   reportJsonPath: string;
@@ -244,12 +288,42 @@ const MAX_GIT_DIFF_BYTES = 6 * 1024;
 const SLOW_TRACE_THRESHOLD_MS = 30_000;
 const ACP_SLOW_ACTIVE_THRESHOLD_MS = 300_000;
 const STUCK_RUNNING_THRESHOLD_MS = 30 * 60_000;
+const UX_HIGH_STEP_TOOL_COUNT = 4;
+const UX_SLOW_TOOL_THRESHOLD_MS = 15_000;
+const UX_SLOW_USER_TURN_THRESHOLD_MS = 25_000;
+const MAX_UX_FRICTION_EPISODES = 12;
+const MAX_UX_REFLECTION_EPISODES = 6;
+const MAX_UX_REFLECTION_INPUT_CHARS = 3_500;
+const MAX_UX_REFLECTION_OUTPUT_TOKENS = 700;
 const MAX_TAIL_NOTICES = 5;
 const MAX_SESSION_CURSORS = 200;
 const MAX_NOTICE_CHARS = 160;
 const VALID_RUN_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const VALID_NOTICE_SOURCES = new Set<DreamTailNoticeSource>(["dreaming", "memory", "evolution"]);
 const VALID_PROPOSAL_CATEGORIES = new Set<DreamProposalCategory>(["memory_or_prompt", "agent_code_fix", "acp_routing"]);
+
+const USER_CORRECTION_FRUSTRATION_RE =
+  /(?:为什么不用|为啥不用|已经.{0,16}接入|已经有|不是已经|不对|不是让你|不是要你|怎么这么笨|这么笨|太笨了|找不到|答非所问|搞反了|弄反了|搞错了|弄错了|重来|重新来|再试试|再试一次|没用到|没用上|盲搜|胡说|瞎编|\bwhy\s+didn'?t\s+you\b|\balready\s+have\b|\balready\s+integrated\b|\bthat'?s\s+wrong\b|\bwrong\b|\btry\s+again\b|\bnot\s+what\s+i\s+asked\b|\bstart\s+over\b)/i;
+
+const BUILTIN_CAPABILITY_LOOKUP_RE =
+  /(?:simple[-_\s]?intelligent[-_\s]?ui|intelligent[-_\s]?ui|\balcor\b)/i;
+
+const EMPTY_TOOL_OUTPUT_RE =
+  /(?:"(?:results|matches|entries|files|items|events|reminders|hits)"\s*:\s*\[\s*\]|"(?:count|total|matchCount|resultCount|hitCount)"\s*:\s*0\b|\b0\s+(?:results|matches|files|items)\b|未找到|没有找到|无匹配|空结果|no\s+(?:results|matches|files)\s+found)/i;
+
+const TRUST_PROFILE_STRICTNESS: Readonly<Record<string, number>> = {
+  strict: 2,
+  balanced: 1,
+  autonomous: 0,
+};
+
+const UX_SIGNAL_ORDER: Readonly<Record<DreamUxFrictionSignalKind, number>> = {
+  user_correction_or_frustration: 0,
+  builtin_capability_web_lookup: 1,
+  high_step_or_empty_tool_loop: 2,
+  slow_user_turn: 3,
+  defensive_policy_change: 4,
+};
 
 const NEGATIVE_AUDIT_PATTERNS = [
   "correction",
@@ -348,16 +422,125 @@ function extractSpanToolName(span: TraceSpanRow): string | null {
 function extractSpanSampleMessage(span: TraceSpanRow): string | null {
   const candidates = [
     span.summary.errorMessage,
+    span.summary.errorText,
     span.summary.error,
     span.summary.reason,
     span.summary.message,
     span.summary.detail,
+    span.summary.summary,
+    span.summary.note,
   ];
   for (const cand of candidates) {
     if (typeof cand === "string" && cand.trim()) {
       const cleaned = sanitizeSingleLine(cand, 200);
       if (cleaned) return cleaned;
     }
+  }
+  return null;
+}
+
+function extractSpanHttpStatus(span: TraceSpanRow): number | null {
+  if (typeof span.summary.httpStatus === "number") return span.summary.httpStatus;
+  if (typeof span.summary.statusCode === "number") return span.summary.statusCode;
+  if (typeof span.summary.status === "number") return span.summary.status;
+  return null;
+}
+
+function extractSpanEffectiveDurationMs(span: TraceSpanRow): number | null {
+  if (span.durationMs !== null && Number.isFinite(span.durationMs) && span.durationMs >= 0) {
+    return Math.round(span.durationMs);
+  }
+  const summaryMs = span.summary.durationMs;
+  if (typeof summaryMs === "number" && Number.isFinite(summaryMs) && summaryMs >= 0) {
+    return Math.round(summaryMs);
+  }
+  return null;
+}
+
+function isToolSpanEmptyResult(span: TraceSpanRow): boolean {
+  if (span.summary.dataClass === "restricted") return false;
+  const s = span.summary;
+  if (s.empty === true || s.emptyResult === true) return true;
+  for (const key of ["resultCount", "matchCount", "hitCount", "count", "total"] as const) {
+    if (typeof s[key] === "number" && s[key] === 0) return true;
+  }
+  for (const key of ["outputPreview", "resultPreview", "summary", "detail", "message"] as const) {
+    const val = s[key];
+    if (typeof val === "string" && EMPTY_TOOL_OUTPUT_RE.test(val)) return true;
+  }
+  return false;
+}
+
+function extractToolArgsTextFromSpan(span: TraceSpanRow): string {
+  if (span.summary.dataClass === "restricted") return "";
+  const parts: string[] = [];
+  for (const key of ["argsSummary", "argsPreview", "query", "url", "argumentsJson", "input"] as const) {
+    const v = span.summary[key];
+    if (typeof v === "string" && v.trim()) parts.push(v);
+  }
+  if (span.summary.args && typeof span.summary.args === "object") {
+    try {
+      parts.push(JSON.stringify(span.summary.args));
+    } catch {
+      // Ignore non-serializable tool args objects.
+    }
+  } else if (typeof span.summary.args === "string" && span.summary.args.trim()) {
+    parts.push(span.summary.args);
+  }
+  return parts.join(" ");
+}
+
+function isToolTraceEntryEmptyResult(entry: PersistedToolTraceEntry): boolean {
+  if (entry.dataClass === "restricted") return false;
+  return typeof entry.outputPreview === "string" && EMPTY_TOOL_OUTPUT_RE.test(entry.outputPreview);
+}
+
+function isWebLookupToolName(toolName: string | null | undefined): boolean {
+  const normalized = (toolName ?? "").trim().toLowerCase();
+  return normalized === "web_search" || normalized === "web_fetch";
+}
+
+function extractTraceIdFromMessageMeta(meta: Record<string, unknown>): string | null {
+  if (typeof meta.traceId === "string" && meta.traceId.trim()) return meta.traceId.trim();
+  const carrier = meta._trace;
+  if (carrier && typeof carrier === "object" && !Array.isArray(carrier)) {
+    const tid = (carrier as Record<string, unknown>).traceId;
+    if (typeof tid === "string" && tid.trim()) return tid.trim();
+  }
+  return null;
+}
+
+function detectDefensivePolicyChange(ev: AuditEventRecord): string | null {
+  const et = ev.eventType.toLowerCase();
+  const payload = ev.payload ?? {};
+  if (et === "permission_policy.profile_updated" || et === "policy.profile_updated") {
+    const from = typeof payload.from === "string"
+      ? payload.from.trim().toLowerCase()
+      : (typeof payload.previousProfile === "string" ? payload.previousProfile.trim().toLowerCase() : "");
+    const to = typeof payload.to === "string"
+      ? payload.to.trim().toLowerCase()
+      : (typeof payload.profile === "string" ? payload.profile.trim().toLowerCase() : "");
+    if (!to || from === to) return null;
+    const fromScore = TRUST_PROFILE_STRICTNESS[from];
+    const toScore = TRUST_PROFILE_STRICTNESS[to];
+    const loosened =
+      (to === "autonomous" && from !== "autonomous")
+      || (fromScore !== undefined && toScore !== undefined && toScore < fromScore);
+    if (!loosened) return null;
+    return sanitizeSingleLine(`权限策略放宽：trust profile ${from || "unknown"} -> ${to}`, 180);
+  }
+  if (et === "policy.rule_updated") {
+    const mode = typeof payload.mode === "string" ? payload.mode.trim().toLowerCase() : "";
+    const enabled = payload.enabled !== false;
+    if (mode !== "auto_allow" || !enabled) return null;
+    const toolName = typeof payload.toolName === "string" ? payload.toolName.trim() : "unknown";
+    return sanitizeSingleLine(`权限策略放宽：工具 ${toolName} 设为 auto_allow`, 180);
+  }
+  if (et === "permission_policy.rule_added") {
+    const decision = typeof payload.decision === "string" ? payload.decision.trim().toLowerCase() : "";
+    if (decision !== "allow") return null;
+    const pattern = typeof payload.pattern === "string" ? payload.pattern.trim() : "*";
+    return sanitizeSingleLine(`权限策略放宽：新增持久 allow 规则 (${pattern})`, 180);
   }
   return null;
 }
@@ -377,9 +560,50 @@ export function classifyTracePainPoint(input: {
   const hay = `${code} ${kind} ${name} ${msg}`;
   const httpStatus = input.httpStatus ?? null;
 
-  if (code === "expected_human_wait") return "expected_human_wait";
+  // Expected human waits & approval expiries (NEVER route to agent_code_fix!).
+  if (
+    code === "expected_human_wait"
+    || code === "acp_permission_expired"
+    || code === "approval.resolved.expired"
+    || name === "approval.resolved.expired"
+    || (kind === "approval_resolved" && (name.includes("expired") || code.includes("expired") || msg.includes("expired")))
+    || /(?:acp_permission_expired|approval\.resolved\.expired|approval_stale_expired|approval\s+request\s+expired|expired\s+past\s+expiresat|acp\s+permission\s+request\s+expired)/.test(hay)
+  ) {
+    return "expected_human_wait";
+  }
+
   if (code === "low_prompt_cache_hit_rate" || name.startsWith("prompt_cache.")) {
     return "cache_efficiency_issue";
+  }
+
+  // Client connectivity & HTTP 404 noise (NEVER route to agent_code_fix or turn_loop.ts!).
+  const isWsConnectivity =
+    code === "ws.abnormal_close"
+    || code === "ws.close_abnormal"
+    || code === "client.ws_disconnect"
+    || code === "ws_disconnect"
+    || name === "ws.abnormal_close"
+    || name === "ws.close_abnormal"
+    || name === "client.ws_disconnect"
+    || (/(?:\bws\b|ws[._-]|websocket)/.test(hay)
+      && /(?:abnormal[_\s.-]?close|close[_\s.-]?abnormal|disconnect|inactivity[_\s.-]?timeout|idle[_\s.-]?timeout|pong[_\s.-]?timeout|closed?\s*\(\s*100[56]\s*\))/.test(hay))
+    || (kind === "ws_connect" && /(?:inactivity|idle|timeout|disconnect|close)/.test(hay));
+  if (isWsConnectivity) {
+    return "client_connectivity";
+  }
+
+  const isHttpRequestSpan =
+    kind === "http_request"
+    || kind === "http"
+    || name.startsWith("http.")
+    || name.startsWith("http_")
+    || /^(?:get|post|put|patch|delete|head|options)\s+\//.test(name);
+  const isHttp404 =
+    code === "http_404"
+    || httpStatus === 404
+    || /\bhttp[_\s]?404\b/.test(hay);
+  if (isHttpRequestSpan && isHttp404) {
+    return "client_connectivity";
   }
 
   // Budget cap / quota limit configured by the user (NEVER route to agent_code_fix!).
@@ -494,7 +718,10 @@ function suggestFilesForPainPoint(painPoint: DreamTracePainPoint): string[] {
       "assistant/src/agent/orchestration/self_evolution_service.ts",
     ];
   }
-  if (lowerKind === "client_diagnostic" || lowerCode.startsWith("client.")) {
+  if (lowerKind === "ws_connect" || lowerCode.startsWith("ws.")) {
+    return ["assistant/src/agent/server/server.ts"];
+  }
+  if (lowerKind === "http_request" || lowerKind === "client_diagnostic" || lowerCode.startsWith("client.")) {
     return ["assistant/src/agent/server/routes.ts"];
   }
   if (lowerKind === "context" || lowerKind === "context_manifest") {
@@ -608,6 +835,51 @@ function renderReportMarkdown(report: DreamReport): string {
       const waitTag = tp.approvalWaitMs ? ` approvalWait=${tp.approvalWaitMs}ms` : "";
       const sampleTag = tp.sampleMessage ? ` — ${tp.sampleMessage}` : "";
       lines.push(`- [${tp.errorCode}]${clsTag} (${tp.spanKind}/${tp.spanName}${toolTag}) x${tp.count}${avgTag}${waitTag} | traces: ${tp.traceIds.slice(0, 5).map((id) => `\`${id}\``).join(", ")}${sampleTag}`);
+    }
+  }
+  lines.push("");
+
+  const uxEpisodes = Array.isArray(report.uxFrictionEpisodes) ? report.uxFrictionEpisodes : [];
+  const uxFindings = Array.isArray(report.uxReflectionFindings) ? report.uxReflectionFindings : [];
+  const uxSummary = typeof report.uxReflectionSummary === "string" && report.uxReflectionSummary.trim()
+    ? report.uxReflectionSummary.trim()
+    : null;
+  lines.push("## Conversation UX & Soft-Friction Review");
+  if (uxEpisodes.length === 0 && uxFindings.length === 0 && !uxSummary) {
+    lines.push("- (no soft-friction episodes detected)");
+  } else {
+    for (const ep of uxEpisodes) {
+      const refs: string[] = [];
+      if (ep.sessionId) refs.push(`session=\`${ep.sessionId}\``);
+      if (ep.traceId) refs.push(`trace=\`${ep.traceId}\``);
+      if (!ep.traceId && ep.messageId) refs.push(`msg=\`${ep.messageId}\``);
+      if (refs.length === 0) refs.push(`ref=\`${ep.id}\``);
+      const metrics: string[] = [];
+      if (ep.toolCallCount > 0) metrics.push(`tools=${ep.toolCallCount}`);
+      if (ep.maxToolDurationMs !== null && ep.maxToolDurationMs > 0) metrics.push(`maxTool=${ep.maxToolDurationMs}ms`);
+      if (ep.durationMs !== null && ep.durationMs > 0) metrics.push(`dur=${ep.durationMs}ms`);
+      const metricPart = metrics.length > 0 ? ` (${metrics.join(", ")})` : "";
+      lines.push(`- [${ep.signals.join(", ")}] ${refs.join(" ")}${metricPart} — ${ep.summary}`);
+      if (ep.userSnippet) {
+        lines.push(`  - User: ${ep.userSnippet}`);
+      }
+      if (ep.followUpUserSnippet) {
+        lines.push(`  - Follow-up: ${ep.followUpUserSnippet}`);
+      }
+    }
+    if (uxSummary || uxFindings.length > 0) {
+      lines.push("");
+      lines.push("### UX Reflection Findings");
+      if (uxSummary) {
+        lines.push(`- Summary: ${uxSummary}`);
+      }
+      for (const f of uxFindings) {
+        const areaTag = f.suggestedArea ? ` [${f.suggestedArea}]` : "";
+        const evTag = f.evidenceRefs.length > 0 ? ` | evidence: ${f.evidenceRefs.map((r) => `\`${r}\``).join(", ")}` : "";
+        lines.push(`- **${f.title}**${areaTag}${evTag}`);
+        if (f.blindSpot) lines.push(`  - Blind spot: ${f.blindSpot}`);
+        if (f.minimalImprovement) lines.push(`  - Minimal improvement: ${f.minimalImprovement}`);
+      }
     }
   }
   lines.push("");
@@ -861,6 +1133,7 @@ export class DreamingService {
           painPointCount: Array.isArray(parsed.tracePainPoints) ? parsed.tracePainPoints.length : 0,
           acpResearchCount: Array.isArray(parsed.acpResearchNeeded) ? parsed.acpResearchNeeded.length : 0,
           proposalCount: Array.isArray(parsed.evolutionProposals) ? parsed.evolutionProposals.length : 0,
+          ...(Array.isArray(parsed.uxFrictionEpisodes) ? { uxFrictionCount: parsed.uxFrictionEpisodes.length } : {}),
           oneLineNotice: typeof parsed.oneLineNotice === "string" ? parsed.oneLineNotice : null,
         });
       } catch {
@@ -1078,6 +1351,736 @@ export class DreamingService {
     return items;
   }
 
+  private computeTimelineApprovalWait(
+    tl: TraceTimelineResult,
+    endMs: number,
+  ): { approvalWaitMs: number; hasAcpSpan: boolean; hasApprovalActivity: boolean } {
+    let approvalWaitMs = 0;
+    let hasAcpSpan = false;
+    let hasApprovalActivity = false;
+    let earliestApprovalCreatedMs: number | null = null;
+    let latestApprovalResolvedMs: number | null = null;
+
+    for (const sp of tl.spans) {
+      if (sp.kind === "acp_execute" || sp.kind === "acp_tool") {
+        hasAcpSpan = true;
+        if (typeof sp.summary.approvalWaitMs === "number" && sp.summary.approvalWaitMs > 0) {
+          approvalWaitMs += sp.summary.approvalWaitMs;
+          hasApprovalActivity = true;
+        }
+        if (typeof sp.summary.permissionRequestCount === "number" && sp.summary.permissionRequestCount > 0) {
+          hasApprovalActivity = true;
+        }
+      }
+      if (sp.kind === "approval_created") {
+        hasApprovalActivity = true;
+        const ms = Date.parse(sp.startedAt);
+        if (Number.isFinite(ms)) {
+          earliestApprovalCreatedMs = earliestApprovalCreatedMs === null ? ms : Math.min(earliestApprovalCreatedMs, ms);
+        }
+      }
+      if (sp.kind === "approval_resolved" || sp.kind === "approval") {
+        hasApprovalActivity = true;
+        const w = Number(sp.summary.approvalWaitMs ?? sp.summary.waitMs ?? 0);
+        if (Number.isFinite(w) && w > 0) approvalWaitMs += w;
+        const ms = Date.parse(sp.startedAt);
+        if (Number.isFinite(ms)) {
+          latestApprovalResolvedMs = latestApprovalResolvedMs === null ? ms : Math.max(latestApprovalResolvedMs, ms);
+        }
+      }
+    }
+
+    for (const lt of tl.linkedTraces) {
+      if (lt.relation === "approval_resolution") {
+        hasApprovalActivity = true;
+        const resTl = this.traceQueries?.getTimeline(lt.run.traceId, { depth: 0, maxSpans: 10, includePayloads: false });
+        if (resTl) {
+          for (const rsp of resTl.spans) {
+            const w = Number(rsp.summary.approvalWaitMs ?? rsp.summary.waitMs ?? 0);
+            if (Number.isFinite(w) && w > 0) approvalWaitMs += w;
+          }
+        }
+        const ms = Date.parse(lt.run.rootAt);
+        if (Number.isFinite(ms)) {
+          latestApprovalResolvedMs = latestApprovalResolvedMs === null ? ms : Math.max(latestApprovalResolvedMs, ms);
+        }
+      }
+    }
+
+    if (approvalWaitMs === 0 && earliestApprovalCreatedMs !== null && latestApprovalResolvedMs !== null && latestApprovalResolvedMs > earliestApprovalCreatedMs) {
+      approvalWaitMs = latestApprovalResolvedMs - earliestApprovalCreatedMs;
+    }
+    if (approvalWaitMs === 0 && hasApprovalActivity && earliestApprovalCreatedMs !== null && Number.isFinite(endMs) && endMs > earliestApprovalCreatedMs) {
+      approvalWaitMs = endMs - earliestApprovalCreatedMs;
+    }
+
+    return { approvalWaitMs, hasAcpSpan, hasApprovalActivity };
+  }
+
+  private collectConversationUxEpisodes(
+    windowStartIso: string,
+    excludedCache: Map<string, boolean>,
+  ): DreamUxFrictionEpisode[] {
+    interface RawMessageRow {
+      id: string;
+      session_id: string;
+      role: string;
+      content: string;
+      status: string;
+      data_class: string;
+      metadata_json: string;
+      created_at: string;
+    }
+    interface ParsedMsg {
+      id: string;
+      sessionId: string;
+      role: "user" | "assistant";
+      content: string;
+      status: string;
+      dataClass: string;
+      metadata: Record<string, unknown>;
+      createdAt: string;
+    }
+    interface MutableEpisode {
+      id: string;
+      signals: Set<DreamUxFrictionSignalKind>;
+      reasons: string[];
+      sessionId: string | null;
+      traceId: string | null;
+      messageId: string | null;
+      at: string;
+      durationMs: number | null;
+      toolCallCount: number;
+      maxToolDurationMs: number | null;
+      toolsUsed: Set<string>;
+      userSnippet: string | null;
+      assistantSnippet: string | null;
+      followUpUserSnippet: string | null;
+    }
+
+    const episodesByKey = new Map<string, MutableEpisode>();
+    const msgIdToEpisodeKey = new Map<string, string>();
+    const traceInspectedMsgIds = new Set<string>();
+
+    const upsertEpisode = (
+      key: string,
+      patch: {
+        signals?: readonly DreamUxFrictionSignalKind[];
+        reason?: string | null;
+        sessionId?: string | null;
+        traceId?: string | null;
+        messageId?: string | null;
+        at: string;
+        durationMs?: number | null;
+        toolCallCount?: number;
+        maxToolDurationMs?: number | null;
+        toolsUsed?: readonly string[];
+        userSnippet?: string | null;
+        assistantSnippet?: string | null;
+        followUpUserSnippet?: string | null;
+      },
+    ): MutableEpisode => {
+      let ep = episodesByKey.get(key);
+      if (!ep) {
+        ep = {
+          id: key,
+          signals: new Set<DreamUxFrictionSignalKind>(),
+          reasons: [],
+          sessionId: patch.sessionId ?? null,
+          traceId: patch.traceId ?? null,
+          messageId: patch.messageId ?? null,
+          at: patch.at,
+          durationMs: patch.durationMs ?? null,
+          toolCallCount: patch.toolCallCount ?? 0,
+          maxToolDurationMs: patch.maxToolDurationMs ?? null,
+          toolsUsed: new Set<string>(),
+          userSnippet: null,
+          assistantSnippet: null,
+          followUpUserSnippet: null,
+        };
+        episodesByKey.set(key, ep);
+      }
+      if (patch.signals) {
+        for (const sig of patch.signals) ep.signals.add(sig);
+      }
+      if (patch.reason) {
+        const cleanReason = sanitizeSingleLine(patch.reason, 180);
+        if (cleanReason && !ep.reasons.includes(cleanReason)) {
+          ep.reasons.push(cleanReason);
+        }
+      }
+      if (!ep.sessionId && patch.sessionId) ep.sessionId = patch.sessionId;
+      if (!ep.traceId && patch.traceId) ep.traceId = patch.traceId;
+      if (!ep.messageId && patch.messageId) ep.messageId = patch.messageId;
+      if (patch.at && (!ep.at || patch.at > ep.at)) ep.at = patch.at;
+      if (typeof patch.durationMs === "number" && Number.isFinite(patch.durationMs) && patch.durationMs >= 0) {
+        ep.durationMs = ep.durationMs === null ? Math.round(patch.durationMs) : Math.max(ep.durationMs, Math.round(patch.durationMs));
+      }
+      if (typeof patch.toolCallCount === "number" && patch.toolCallCount > ep.toolCallCount) {
+        ep.toolCallCount = patch.toolCallCount;
+      }
+      if (typeof patch.maxToolDurationMs === "number" && Number.isFinite(patch.maxToolDurationMs) && patch.maxToolDurationMs >= 0) {
+        ep.maxToolDurationMs = ep.maxToolDurationMs === null
+          ? Math.round(patch.maxToolDurationMs)
+          : Math.max(ep.maxToolDurationMs, Math.round(patch.maxToolDurationMs));
+      }
+      if (patch.toolsUsed) {
+        for (const t of patch.toolsUsed) {
+          const cleanTool = sanitizeSingleLine(t, 60);
+          if (cleanTool) ep.toolsUsed.add(cleanTool);
+        }
+      }
+      if (!ep.userSnippet && patch.userSnippet) {
+        const clean = sanitizeSingleLine(patch.userSnippet, 160);
+        if (clean) ep.userSnippet = clean;
+      }
+      if (!ep.assistantSnippet && patch.assistantSnippet) {
+        const clean = sanitizeSingleLine(patch.assistantSnippet, 160);
+        if (clean) ep.assistantSnippet = clean;
+      }
+      if (!ep.followUpUserSnippet && patch.followUpUserSnippet) {
+        const clean = sanitizeSingleLine(patch.followUpUserSnippet, 160);
+        if (clean) ep.followUpUserSnippet = clean;
+      }
+      return ep;
+    };
+
+    // 1. Collect bounded, non-restricted messages from non-excluded sessions within window.
+    const messagesBySession = new Map<string, ParsedMsg[]>();
+    const msgById = new Map<string, ParsedMsg>();
+    try {
+      const rawRows = this.db.raw.query<RawMessageRow, [string]>(
+        `SELECT id, session_id, role, content, status, data_class, metadata_json, created_at
+         FROM messages
+         WHERE created_at >= ?
+           AND data_class != 'restricted'
+           AND role IN ('user', 'assistant')
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 240`,
+      ).all(windowStartIso);
+
+      for (let i = rawRows.length - 1; i >= 0; i -= 1) {
+        const r = rawRows[i]!;
+        if (r.data_class === "restricted") continue;
+        if (this.isSessionExcludedFromGlobalDreaming(r.session_id, excludedCache)) continue;
+        let meta: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(r.metadata_json);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            meta = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Ignore malformed message metadata JSON.
+        }
+        if (meta.superseded === true) continue;
+        const msg: ParsedMsg = {
+          id: r.id,
+          sessionId: r.session_id,
+          role: r.role === "assistant" ? "assistant" : "user",
+          content: r.content,
+          status: r.status,
+          dataClass: r.data_class,
+          metadata: meta,
+          createdAt: r.created_at,
+        };
+        msgById.set(msg.id, msg);
+        const list = messagesBySession.get(msg.sessionId) ?? [];
+        list.push(msg);
+        messagesBySession.set(msg.sessionId, list);
+      }
+    } catch {
+      // Fail-open if messages table query fails.
+    }
+
+    const isGenuineUserMessage = (m: ParsedMsg): boolean =>
+      m.role === "user" && m.metadata.systemContinuation !== true && m.metadata.userAuthored !== false;
+
+    const assistantByUserMsgId = new Map<string, ParsedMsg>();
+    const userBeforeAssistantId = new Map<string, ParsedMsg>();
+    const followUpUserByAssistantId = new Map<string, ParsedMsg>();
+    const turnByTraceId = new Map<string, { sessionId: string; userMsg?: ParsedMsg; assistantMsg?: ParsedMsg; followUpUserMsg?: ParsedMsg }>();
+
+    for (const [sessionId, msgs] of messagesBySession) {
+      for (let i = 0; i < msgs.length; i += 1) {
+        const cur = msgs[i]!;
+        if (cur.role !== "assistant") continue;
+        let prevUser: ParsedMsg | undefined;
+        for (let j = i - 1; j >= 0; j -= 1) {
+          if (msgs[j]!.role === "assistant") break;
+          if (isGenuineUserMessage(msgs[j]!)) {
+            prevUser = msgs[j]!;
+            break;
+          }
+        }
+        let followUpUser: ParsedMsg | undefined;
+        for (let k = i + 1; k < msgs.length; k += 1) {
+          if (msgs[k]!.role === "assistant") break;
+          if (isGenuineUserMessage(msgs[k]!)) {
+            followUpUser = msgs[k]!;
+            break;
+          }
+        }
+        if (prevUser) {
+          assistantByUserMsgId.set(prevUser.id, cur);
+          userBeforeAssistantId.set(cur.id, prevUser);
+        }
+        if (followUpUser) {
+          followUpUserByAssistantId.set(cur.id, followUpUser);
+        }
+        const linkedTraceId = extractTraceIdFromMessageMeta(cur.metadata)
+          ?? (prevUser ? extractTraceIdFromMessageMeta(prevUser.metadata) : null);
+        if (linkedTraceId) {
+          turnByTraceId.set(linkedTraceId, {
+            sessionId,
+            userMsg: prevUser,
+            assistantMsg: cur,
+            followUpUserMsg: followUpUser,
+          });
+        }
+      }
+    }
+
+    // 2. Inspect recent conversational trace runs (even status === "ok"!) for soft friction.
+    if (this.traceQueries) {
+      let conversationalRuns: Array<TraceRunRow & { spanCount: number; errorCount: number; lastErrorCode: string | null }> = [];
+      try {
+        conversationalRuns = this.traceQueries.findTraces({
+          since: windowStartIso,
+          rootKind: ["user_turn", "task_followup", "card_action", "routine_run"],
+          limit: 40,
+        });
+      } catch {
+        // Fail-open if trace lookup fails.
+        conversationalRuns = [];
+      }
+
+      for (const run of conversationalRuns) {
+        if (
+          this.isSessionExcludedFromGlobalDreaming(run.sessionId, excludedCache)
+          || this.isSessionExcludedFromGlobalDreaming(run.taskId, excludedCache)
+          || this.isMessageExcludedFromGlobalDreaming(run.messageId, excludedCache)
+        ) {
+          continue;
+        }
+        let tl: TraceTimelineResult | null = null;
+        try {
+          tl = this.traceQueries.getTimeline(run.traceId, { depth: 1, maxSpans: 80, includePayloads: false });
+        } catch {
+          // Fail-open on unreadable trace timeline.
+          tl = null;
+        }
+        if (!tl) continue;
+
+        // Strictly exclude any trace containing restricted blobs or restricted/excluded span references.
+        if (tl.blobs.some((b) => b.dataClass === "restricted")) continue;
+        let hasExcludedSpan = false;
+        for (const sp of tl.spans) {
+          if (
+            sp.summary.dataClass === "restricted"
+            || this.isSessionExcludedFromGlobalDreaming(sp.sessionId, excludedCache)
+            || this.isSessionExcludedFromGlobalDreaming(sp.taskId, excludedCache)
+            || this.isMessageExcludedFromGlobalDreaming(sp.messageId, excludedCache)
+          ) {
+            hasExcludedSpan = true;
+            break;
+          }
+        }
+        if (hasExcludedSpan) continue;
+
+        const linkedTurn = turnByTraceId.get(run.traceId);
+        let userMsg = linkedTurn?.userMsg;
+        let assistantMsg = linkedTurn?.assistantMsg;
+        if (!userMsg && run.messageId) {
+          const runMsg = msgById.get(run.messageId);
+          if (runMsg?.role === "user") {
+            userMsg = runMsg;
+            if (!assistantMsg) assistantMsg = assistantByUserMsgId.get(runMsg.id);
+          } else if (runMsg?.role === "assistant") {
+            assistantMsg = runMsg;
+            userMsg = userBeforeAssistantId.get(runMsg.id);
+          }
+        }
+        if (!assistantMsg) {
+          for (const sp of tl.spans) {
+            if (!sp.messageId) continue;
+            const spanMsg = msgById.get(sp.messageId);
+            if (spanMsg?.role === "assistant") {
+              assistantMsg = spanMsg;
+              if (!userMsg) userMsg = userBeforeAssistantId.get(spanMsg.id);
+              break;
+            }
+          }
+        }
+        const followUpUserMsg = linkedTurn?.followUpUserMsg
+          ?? (assistantMsg ? followUpUserByAssistantId.get(assistantMsg.id) : undefined);
+
+        if (userMsg) traceInspectedMsgIds.add(userMsg.id);
+        if (assistantMsg) traceInspectedMsgIds.add(assistantMsg.id);
+
+        const toolSpans = tl.spans.filter((sp) => sp.kind === "tool" || sp.kind === "acp_tool");
+        const toolCallCount = toolSpans.length;
+        const toolsUsed: string[] = [];
+        const toolNameCounts = new Map<string, number>();
+        let maxToolDurationMs: number | null = null;
+        let slowToolName: string | null = null;
+        let failedToolCount = 0;
+        let firstFailedIdx = -1;
+        let emptyToolCount = 0;
+        let hasLoopGuard = false;
+        const errorOrEmptyToolNames = new Set<string>();
+        let builtinWebLookupDetail: string | null = null;
+
+        for (let idx = 0; idx < toolSpans.length; idx += 1) {
+          const sp = toolSpans[idx]!;
+          const tName = extractSpanToolName(sp) ?? sp.name;
+          toolsUsed.push(tName);
+          toolNameCounts.set(tName, (toolNameCounts.get(tName) ?? 0) + 1);
+
+          const waitedOnApproval = Boolean(
+            sp.approvalId
+            || sp.summary.approvalId
+            || sp.summary.status === "awaiting_approval",
+          );
+          const durMs = extractSpanEffectiveDurationMs(sp);
+          if (!waitedOnApproval && durMs !== null && (maxToolDurationMs === null || durMs > maxToolDurationMs)) {
+            maxToolDurationMs = durMs;
+            slowToolName = tName;
+          }
+
+          const isFailed = sp.status === "error" || Boolean(sp.errorCode);
+          if (isFailed) {
+            failedToolCount += 1;
+            if (firstFailedIdx < 0) firstFailedIdx = idx;
+            errorOrEmptyToolNames.add(tName);
+          }
+          if (sp.errorCode === "tool.loop_detected" || sp.summary.reason === "tool_loop_detected") {
+            hasLoopGuard = true;
+          }
+          if (isToolSpanEmptyResult(sp)) {
+            emptyToolCount += 1;
+            errorOrEmptyToolNames.add(tName);
+          }
+
+          if (isWebLookupToolName(tName)) {
+            const argsText = extractToolArgsTextFromSpan(sp);
+            if (argsText && BUILTIN_CAPABILITY_LOOKUP_RE.test(argsText)) {
+              builtinWebLookupDetail = sanitizeSingleLine(`${tName}(${argsText})`, 140);
+            }
+          }
+        }
+
+        const hasRepeatedErrorOrEmptyTool = Array.from(errorOrEmptyToolNames).some(
+          (name) => (toolNameCounts.get(name) ?? 0) >= 2,
+        );
+        const hasErrorThenDetour = failedToolCount >= 1 && firstFailedIdx >= 0 && firstFailedIdx < toolCallCount - 1;
+        const hasErrorOrEmptyDetour =
+          hasLoopGuard
+          || failedToolCount >= 2
+          || emptyToolCount >= 2
+          || hasErrorThenDetour
+          || hasRepeatedErrorOrEmptyTool
+          || (toolCallCount >= 3 && (failedToolCount >= 1 || emptyToolCount >= 1));
+
+        const signals: DreamUxFrictionSignalKind[] = [];
+        const reasons: string[] = [];
+
+        if (
+          toolCallCount >= UX_HIGH_STEP_TOOL_COUNT
+          || (maxToolDurationMs !== null && maxToolDurationMs >= UX_SLOW_TOOL_THRESHOLD_MS)
+          || hasErrorOrEmptyDetour
+        ) {
+          signals.push("high_step_or_empty_tool_loop");
+          const parts: string[] = [];
+          if (toolCallCount >= UX_HIGH_STEP_TOOL_COUNT) parts.push(`单轮调用 ${toolCallCount} 次工具`);
+          if (maxToolDurationMs !== null && maxToolDurationMs >= UX_SLOW_TOOL_THRESHOLD_MS) {
+            parts.push(`单次工具 ${slowToolName ?? "tool"} 耗时 ${maxToolDurationMs}ms`);
+          }
+          if (hasErrorOrEmptyDetour) {
+            parts.push(`工具报错/空结果绕路（failed=${failedToolCount}, empty=${emptyToolCount}）`);
+          }
+          reasons.push(parts.join("；"));
+        }
+
+        if (builtinWebLookupDetail) {
+          signals.push("builtin_capability_web_lookup");
+          reasons.push(`对内置能力发起外网检索：${builtinWebLookupDetail}`);
+        }
+
+        const startMs = Date.parse(run.rootAt);
+        const endMs = Date.parse(run.lastAt);
+        const runDurationMs = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+          ? endMs - startMs
+          : null;
+        let activeDurationMs = runDurationMs;
+        if (run.rootKind === "user_turn" && run.status === "ok" && runDurationMs !== null) {
+          const waitStats = this.computeTimelineApprovalWait(tl, endMs);
+          activeDurationMs = Math.max(0, runDurationMs - waitStats.approvalWaitMs);
+          if (activeDurationMs >= UX_SLOW_USER_TURN_THRESHOLD_MS) {
+            signals.push("slow_user_turn");
+            reasons.push(
+              `用户回合活跃耗时 ${activeDurationMs}ms${waitStats.approvalWaitMs > 0 ? `（已扣除审批等待 ${waitStats.approvalWaitMs}ms）` : ""}`,
+            );
+          }
+        }
+
+        const key = `trace:${run.traceId}`;
+        if (signals.length > 0) {
+          upsertEpisode(key, {
+            signals,
+            reason: reasons.join("；"),
+            sessionId: run.sessionId ?? userMsg?.sessionId ?? assistantMsg?.sessionId ?? null,
+            traceId: run.traceId,
+            messageId: assistantMsg?.id ?? userMsg?.id ?? run.messageId ?? null,
+            at: run.rootAt,
+            durationMs: activeDurationMs,
+            toolCallCount,
+            maxToolDurationMs,
+            toolsUsed,
+            userSnippet: userMsg?.content ?? null,
+            assistantSnippet: assistantMsg?.content ?? null,
+            followUpUserSnippet: followUpUserMsg?.content ?? null,
+          });
+          if (userMsg) msgIdToEpisodeKey.set(userMsg.id, key);
+          if (assistantMsg) msgIdToEpisodeKey.set(assistantMsg.id, key);
+        } else if (userMsg || assistantMsg) {
+          // Even if the trace itself had no tool/latency friction, map message IDs to this traceId
+          // so a follow-up user correction links back to this exact traceId!
+          if (userMsg && !msgIdToEpisodeKey.has(userMsg.id)) msgIdToEpisodeKey.set(userMsg.id, key);
+          if (assistantMsg && !msgIdToEpisodeKey.has(assistantMsg.id)) msgIdToEpisodeKey.set(assistantMsg.id, key);
+        }
+      }
+    }
+
+    // 3. Inspect recent messages for follow-up user corrections/frustration and persisted toolTrace friction.
+    for (const [sessionId, msgs] of messagesBySession) {
+      for (const msg of msgs) {
+        if (msg.role !== "assistant") continue;
+        const prevUser = userBeforeAssistantId.get(msg.id);
+        const followUpUser = followUpUserByAssistantId.get(msg.id);
+        const linkedTraceId = extractTraceIdFromMessageMeta(msg.metadata)
+          ?? (prevUser ? extractTraceIdFromMessageMeta(prevUser.metadata) : null);
+
+        const signals: DreamUxFrictionSignalKind[] = [];
+        const reasons: string[] = [];
+        const toolsUsed: string[] = [];
+        let toolCallCount = 0;
+
+        if (followUpUser && USER_CORRECTION_FRUSTRATION_RE.test(followUpUser.content)) {
+          signals.push("user_correction_or_frustration");
+          reasons.push(`用户后续纠偏/不满：「${sanitizeSingleLine(followUpUser.content, 100)}」`);
+        }
+
+        const rawToolTrace = Array.isArray(msg.metadata.toolTrace)
+          ? (msg.metadata.toolTrace as PersistedToolTraceEntry[])
+          : [];
+        if (rawToolTrace.length > 0) {
+          toolCallCount = rawToolTrace.length;
+          let failedCount = 0;
+          let firstFailedIdx = -1;
+          let emptyCount = 0;
+          const countsByTool = new Map<string, number>();
+          const errOrEmptyNames = new Set<string>();
+          let webLookupDetail: string | null = null;
+
+          for (let idx = 0; idx < rawToolTrace.length; idx += 1) {
+            const entry = rawToolTrace[idx]!;
+            const tName = typeof entry.toolName === "string" ? entry.toolName : "";
+            if (tName) {
+              toolsUsed.push(tName);
+              countsByTool.set(tName, (countsByTool.get(tName) ?? 0) + 1);
+            }
+            const failed = entry.status === "failed" || entry.status === "rejected" || entry.status === "unknown" || Boolean(entry.errorText);
+            if (failed) {
+              failedCount += 1;
+              if (firstFailedIdx < 0) firstFailedIdx = idx;
+              if (tName) errOrEmptyNames.add(tName);
+            }
+            if (isToolTraceEntryEmptyResult(entry)) {
+              emptyCount += 1;
+              if (tName) errOrEmptyNames.add(tName);
+            }
+            if (entry.dataClass !== "restricted" && isWebLookupToolName(tName)) {
+              const argsText = `${entry.argsPreview ?? ""} ${entry.argumentsJson ?? ""}`;
+              if (BUILTIN_CAPABILITY_LOOKUP_RE.test(argsText)) {
+                webLookupDetail = sanitizeSingleLine(`${tName}(${entry.argsPreview || argsText})`, 140);
+              }
+            }
+          }
+
+          const repeatedErrOrEmpty = Array.from(errOrEmptyNames).some((n) => (countsByTool.get(n) ?? 0) >= 2);
+          const hasDetour =
+            msg.metadata.stepLimitReached === true
+            || failedCount >= 2
+            || emptyCount >= 2
+            || (failedCount >= 1 && firstFailedIdx >= 0 && firstFailedIdx < rawToolTrace.length - 1)
+            || repeatedErrOrEmpty
+            || (rawToolTrace.length >= 3 && (failedCount >= 1 || emptyCount >= 1));
+
+          if (rawToolTrace.length >= UX_HIGH_STEP_TOOL_COUNT || hasDetour) {
+            signals.push("high_step_or_empty_tool_loop");
+            reasons.push(
+              rawToolTrace.length >= UX_HIGH_STEP_TOOL_COUNT
+                ? `回合内执行 ${rawToolTrace.length} 次工具调用`
+                : `工具报错/空结果绕路（failed=${failedCount}, empty=${emptyCount}）`,
+            );
+          }
+          if (webLookupDetail) {
+            signals.push("builtin_capability_web_lookup");
+            reasons.push(`对内置能力发起外网检索：${webLookupDetail}`);
+          }
+        }
+
+        if (signals.length === 0) continue;
+
+        const existingKey = msgIdToEpisodeKey.get(msg.id)
+          ?? (prevUser ? msgIdToEpisodeKey.get(prevUser.id) : undefined)
+          ?? (linkedTraceId ? `trace:${linkedTraceId}` : undefined);
+        const key = existingKey ?? `msg:${msg.id}`;
+        const resolvedTraceId = linkedTraceId
+          ?? (existingKey?.startsWith("trace:") ? existingKey.slice("trace:".length) : null);
+
+        upsertEpisode(key, {
+          signals,
+          reason: reasons.join("；"),
+          sessionId,
+          traceId: resolvedTraceId,
+          messageId: msg.id,
+          at: followUpUser?.createdAt ?? msg.createdAt,
+          toolCallCount,
+          toolsUsed,
+          userSnippet: prevUser?.content ?? null,
+          assistantSnippet: msg.content,
+          followUpUserSnippet: followUpUser?.content ?? null,
+        });
+        msgIdToEpisodeKey.set(msg.id, key);
+        if (prevUser) msgIdToEpisodeKey.set(prevUser.id, key);
+      }
+    }
+
+    // 4. Inspect turn_traces for user_corrected signals and slow bot turns missed by trace_runs.
+    try {
+      const turnTraces = this.db.listTurnTraces(100);
+      for (const tt of turnTraces) {
+        if (tt.createdAt < windowStartIso) continue;
+        if (tt.dataClass === "restricted") continue;
+        if (this.isSessionExcludedFromGlobalDreaming(tt.sessionId, excludedCache)) continue;
+        if (this.isMessageExcludedFromGlobalDreaming(tt.messageId, excludedCache)) continue;
+        const lane = typeof tt.metadata?.cacheLane === "string" ? tt.metadata.cacheLane : "";
+        const pool = typeof tt.metadata?.pool === "string" ? tt.metadata.pool : "";
+        if (
+          pool === "background_research"
+          || lane === "dreaming"
+          || lane === "dreaming_ux_review"
+          || lane === "learning_extract"
+          || tt.queryPreview === "dreaming_synthesis"
+          || tt.queryPreview === "dreaming_ux_reflection"
+        ) {
+          continue;
+        }
+
+        const signals: DreamUxFrictionSignalKind[] = [];
+        const reasons: string[] = [];
+        if (tt.outcomeSignal === "user_corrected") {
+          signals.push("user_correction_or_frustration");
+          reasons.push("turn_trace 标记 outcomeSignal=user_corrected");
+        }
+        const alreadyTraceInspected = Boolean(tt.messageId && traceInspectedMsgIds.has(tt.messageId));
+        const session = tt.sessionId ? this.db.getSession(tt.sessionId) : null;
+        if (
+          !alreadyTraceInspected
+          && tt.latencyMs >= UX_SLOW_USER_TURN_THRESHOLD_MS
+          && (!session || session.kind === "bot")
+        ) {
+          signals.push("slow_user_turn");
+          reasons.push(`用户回合耗时 ${tt.latencyMs}ms (>= ${UX_SLOW_USER_TURN_THRESHOLD_MS}ms)`);
+        }
+        if (signals.length === 0) continue;
+
+        const mappedKey = tt.messageId ? msgIdToEpisodeKey.get(tt.messageId) : undefined;
+        const key = mappedKey ?? `turn_trace:${tt.id}`;
+        const resolvedTraceId = mappedKey?.startsWith("trace:") ? mappedKey.slice("trace:".length) : null;
+        upsertEpisode(key, {
+          signals,
+          reason: reasons.join("；"),
+          sessionId: tt.sessionId,
+          traceId: resolvedTraceId,
+          messageId: tt.messageId,
+          at: tt.createdAt,
+          durationMs: tt.latencyMs,
+          userSnippet: tt.queryPreview,
+        });
+      }
+    } catch {
+      // Fail-open if turn_traces query fails.
+    }
+
+    // 5. Detect defensive permission policy loosenings in audit events within the window.
+    try {
+      const audits = this.db.listAuditEvents(200);
+      for (const ev of audits) {
+        if (ev.createdAt < windowStartIso) continue;
+        if (ev.dataClass === "restricted") continue;
+        if (this.isSessionExcludedFromGlobalDreaming(ev.sessionId, excludedCache)) continue;
+        const policyReason = detectDefensivePolicyChange(ev);
+        if (!policyReason) continue;
+        upsertEpisode(`audit:${ev.id}`, {
+          signals: ["defensive_policy_change"],
+          reason: policyReason,
+          sessionId: ev.sessionId,
+          traceId: ev.traceId ?? null,
+          at: ev.createdAt,
+        });
+      }
+    } catch {
+      // Fail-open if audit log is unreadable.
+    }
+
+    const computeSeverity = (ep: MutableEpisode): number => {
+      let score = 0;
+      if (ep.signals.has("user_correction_or_frustration")) score += 4;
+      if (ep.signals.has("builtin_capability_web_lookup")) score += 4;
+      if (ep.signals.has("high_step_or_empty_tool_loop")) {
+        score += 3;
+        if (ep.toolCallCount >= 8 || (ep.maxToolDurationMs !== null && ep.maxToolDurationMs >= 30_000)) {
+          score += 1;
+        }
+      }
+      if (ep.signals.has("slow_user_turn")) score += 2;
+      if (ep.signals.has("defensive_policy_change")) score += 2;
+      return score;
+    };
+
+    return Array.from(episodesByKey.values())
+      .filter((ep) => ep.signals.size > 0)
+      .map((ep): DreamUxFrictionEpisode => {
+        const sortedSignals = Array.from(ep.signals).sort((a, b) => UX_SIGNAL_ORDER[a] - UX_SIGNAL_ORDER[b]);
+        const sortedTools = Array.from(ep.toolsUsed).sort().slice(0, 12);
+        const summary = sanitizeSingleLine(
+          ep.reasons.join("；") || `检测到体验摩擦信号：${sortedSignals.join(", ")}`,
+          240,
+        );
+        return {
+          id: ep.id,
+          signals: sortedSignals,
+          sessionId: ep.sessionId,
+          traceId: ep.traceId,
+          messageId: ep.messageId,
+          at: ep.at,
+          durationMs: ep.durationMs,
+          toolCallCount: ep.toolCallCount,
+          maxToolDurationMs: ep.maxToolDurationMs,
+          toolsUsed: sortedTools,
+          userSnippet: ep.userSnippet,
+          assistantSnippet: ep.assistantSnippet,
+          followUpUserSnippet: ep.followUpUserSnippet,
+          summary,
+          severity: computeSeverity(ep),
+        };
+      })
+      .sort((a, b) => b.severity - a.severity || b.at.localeCompare(a.at) || a.id.localeCompare(b.id))
+      .slice(0, MAX_UX_FRICTION_EPISODES);
+  }
+
   private collectTracePainPoints(
     windowStartIso: string,
     excludedCache: Map<string, boolean>,
@@ -1229,9 +2232,7 @@ export class DreamingService {
       errorCoveredTraceIds.add(span.traceId);
       slowOrFailedTraceIds.add(span.traceId);
       if (span.taskId) observedTaskIds.add(span.taskId);
-      const httpStatus = typeof span.summary.httpStatus === "number"
-        ? span.summary.httpStatus
-        : (typeof span.summary.statusCode === "number" ? span.summary.statusCode : null);
+      const httpStatus = extractSpanHttpStatus(span);
       upsertCluster({
         traceId: span.traceId,
         errorCode: sanitizeSingleLine(span.errorCode || span.errorClass || "span_error", 80) || "span_error",
@@ -1306,53 +2307,10 @@ export class DreamingService {
         try {
           const tl = this.traceQueries.getTimeline(run.traceId, { depth: 1, maxSpans: 60, includePayloads: false });
           if (tl) {
-            let earliestApprovalCreatedMs: number | null = null;
-            let latestApprovalResolvedMs: number | null = null;
-            for (const sp of tl.spans) {
-              if (sp.kind === "acp_execute" || sp.kind === "acp_tool") {
-                hasAcpSpan = true;
-                if (typeof sp.summary.approvalWaitMs === "number" && sp.summary.approvalWaitMs > 0) {
-                  approvalWaitMs += sp.summary.approvalWaitMs;
-                  hasApprovalActivity = true;
-                }
-                if (typeof sp.summary.permissionRequestCount === "number" && sp.summary.permissionRequestCount > 0) {
-                  hasApprovalActivity = true;
-                }
-              }
-              if (sp.kind === "approval_created") {
-                hasApprovalActivity = true;
-                const ms = Date.parse(sp.startedAt);
-                if (Number.isFinite(ms)) earliestApprovalCreatedMs = earliestApprovalCreatedMs === null ? ms : Math.min(earliestApprovalCreatedMs, ms);
-              }
-              if (sp.kind === "approval_resolved" || sp.kind === "approval") {
-                hasApprovalActivity = true;
-                const w = Number(sp.summary.approvalWaitMs ?? sp.summary.waitMs ?? 0);
-                if (Number.isFinite(w) && w > 0) approvalWaitMs += w;
-                const ms = Date.parse(sp.startedAt);
-                if (Number.isFinite(ms)) latestApprovalResolvedMs = latestApprovalResolvedMs === null ? ms : Math.max(latestApprovalResolvedMs, ms);
-              }
-            }
-            // Check outgoing approval_resolution links for human wait durations.
-            for (const lt of tl.linkedTraces) {
-              if (lt.relation === "approval_resolution") {
-                hasApprovalActivity = true;
-                const resTl = this.traceQueries.getTimeline(lt.run.traceId, { depth: 0, maxSpans: 10, includePayloads: false });
-                if (resTl) {
-                  for (const rsp of resTl.spans) {
-                    const w = Number(rsp.summary.approvalWaitMs ?? rsp.summary.waitMs ?? 0);
-                    if (Number.isFinite(w) && w > 0) approvalWaitMs += w;
-                  }
-                }
-                const ms = Date.parse(lt.run.rootAt);
-                if (Number.isFinite(ms)) latestApprovalResolvedMs = latestApprovalResolvedMs === null ? ms : Math.max(latestApprovalResolvedMs, ms);
-              }
-            }
-            if (approvalWaitMs === 0 && earliestApprovalCreatedMs !== null && latestApprovalResolvedMs !== null && latestApprovalResolvedMs > earliestApprovalCreatedMs) {
-              approvalWaitMs = latestApprovalResolvedMs - earliestApprovalCreatedMs;
-            }
-            if (approvalWaitMs === 0 && hasApprovalActivity && earliestApprovalCreatedMs !== null && Number.isFinite(endMs) && endMs > earliestApprovalCreatedMs) {
-              approvalWaitMs = endMs - earliestApprovalCreatedMs;
-            }
+            const waitStats = this.computeTimelineApprovalWait(tl, endMs);
+            approvalWaitMs = waitStats.approvalWaitMs;
+            hasAcpSpan = waitStats.hasAcpSpan;
+            hasApprovalActivity = waitStats.hasApprovalActivity;
           }
         } catch (err) {
           void err;
@@ -1643,6 +2601,7 @@ export class DreamingService {
   }
 
   private computeSnapshotFingerprint(snapshot: DreamFrozenSnapshot): string {
+    const uxFrictionEpisodes = snapshot.uxFrictionEpisodes ?? [];
     return sha256Json({
       windowHours: snapshot.windowHours,
       slowOrFailedTraceCount: snapshot.slowOrFailedTraceCount,
@@ -1687,6 +2646,20 @@ export class DreamingService {
         failedRuns: a.failedRuns,
         reworkCount: a.reworkCount,
       })),
+      ...(uxFrictionEpisodes.length > 0
+        ? {
+            uxFrictionEpisodes: uxFrictionEpisodes.map((ep) => ({
+              id: ep.id,
+              signals: ep.signals,
+              sessionId: ep.sessionId,
+              traceId: ep.traceId,
+              messageId: ep.messageId,
+              toolCallCount: ep.toolCallCount,
+              toolsUsed: ep.toolsUsed,
+              summary: ep.summary,
+            })),
+          }
+        : {}),
       gitHeadSha: snapshot.gitSummary.headSha,
       // When headSha is present it already uniquely identifies git commit state;
       // only hash diffStat when no git HEAD is available.
@@ -1701,8 +2674,14 @@ export class DreamingService {
     for (const tp of snapshot.tracePainPoints) {
       if (emittedTraceProposals >= 5) break;
       const cls = tp.classification ?? "runtime_bug";
-      // NEVER route user config/credential errors, normal approval waits, or transient provider flakes to `agent_code_fix`!
-      if (cls === "config_or_credential_error" || cls === "expected_human_wait" || cls === "provider_transient_error") {
+      // NEVER route user config/credential errors, normal approval waits, transient provider flakes,
+      // or client connectivity / HTTP 404 noise to `agent_code_fix`!
+      if (
+        cls === "config_or_credential_error"
+        || cls === "expected_human_wait"
+        || cls === "provider_transient_error"
+        || cls === "client_connectivity"
+      ) {
         continue;
       }
       const evidenceRefs = tp.traceIds.slice(0, 5).map((id) => `trace:${id}`);
@@ -1872,6 +2851,7 @@ export class DreamingService {
     acpResearchNeeded: DreamAcpResearchItem[];
     acpLowPassAgents: DreamAcpLowPassItem[];
     evolutionProposals: DreamEvolutionProposalDraft[];
+    uxFrictionEpisodes?: DreamUxFrictionEpisode[];
   }): string | null {
     const parts: string[] = [];
     if (params.promotedPreferences.length > 0) {
@@ -1882,13 +2862,21 @@ export class DreamingService {
     }
     const configIssues = params.tracePainPoints.filter((tp) => tp.classification === "config_or_credential_error");
     const actionableRuntimePains = params.tracePainPoints.filter(
-      (tp) => tp.classification !== "config_or_credential_error" && tp.classification !== "expected_human_wait",
+      (tp) =>
+        tp.classification !== "config_or_credential_error"
+        && tp.classification !== "expected_human_wait"
+        && tp.classification !== "client_connectivity"
+        && tp.classification !== "provider_transient_error",
     );
     if (configIssues.length > 0) {
       parts.push(`检测到 ${configIssues.length} 项配置/凭证异常待检查`);
     }
     if (actionableRuntimePains.length > 0) {
       parts.push(`发现 ${actionableRuntimePains.length} 类运行痛点`);
+    }
+    const uxCount = params.uxFrictionEpisodes?.length ?? 0;
+    if (uxCount > 0) {
+      parts.push(`识别 ${uxCount} 条对话体验摩擦片段`);
     }
     if (params.acpResearchNeeded.length > 0) {
       const ids = params.acpResearchNeeded.slice(0, 2).map((a) => a.agentId).join("/");
@@ -1901,6 +2889,154 @@ export class DreamingService {
     }
     if (parts.length === 0) return null;
     return sanitizeSingleLine(`后台整理完成：${parts.join("；")}。`, MAX_NOTICE_CHARS);
+  }
+
+  public async runOptionalUxReflection(
+    episodes: readonly DreamUxFrictionEpisode[],
+    windowHours = DEFAULT_WINDOW_HOURS,
+  ): Promise<DreamUxReflectionResult> {
+    const empty: DreamUxReflectionResult = { summary: null, findings: [] };
+    if (!this.gateway || episodes.length === 0) return empty;
+    try {
+      const slot = this.gateway.getSlotInfo("companion");
+      if (slot.isMock || slot.channelDataScope === "public_only") return empty;
+      const budget = this.gateway.getBudgetSummary();
+      if (budget.remainingUsd <= 0 || budget.researchPool.remainingUsd <= 0) return empty;
+
+      const topEpisodes = episodes.slice(0, MAX_UX_REFLECTION_EPISODES);
+      const header = `请基于过去 ${windowHours}h 内以下已脱敏的高摩擦对话片段（绝不含受限数据），总结具体的系统提示词/工具契约/能力自知/交互盲区与最小可落地改进（严禁编造未出现的事实）：\n`;
+      const payloadItems: Array<Record<string, unknown>> = [];
+
+      for (const ep of topEpisodes) {
+        const item: Record<string, unknown> = {
+          id: ep.id,
+          signals: ep.signals,
+          ...(ep.sessionId ? { sessionId: ep.sessionId } : {}),
+          ...(ep.traceId ? { traceId: ep.traceId } : {}),
+          ...(ep.durationMs !== null ? { durationMs: ep.durationMs } : {}),
+          ...(ep.toolCallCount > 0 ? { toolCallCount: ep.toolCallCount } : {}),
+          ...(ep.maxToolDurationMs !== null ? { maxToolDurationMs: ep.maxToolDurationMs } : {}),
+          ...(ep.toolsUsed.length > 0 ? { toolsUsed: ep.toolsUsed.slice(0, 8) } : {}),
+          ...(ep.userSnippet ? { user: sanitizeSingleLine(ep.userSnippet, 140) } : {}),
+          ...(ep.assistantSnippet ? { assistant: sanitizeSingleLine(ep.assistantSnippet, 140) } : {}),
+          ...(ep.followUpUserSnippet ? { followUpUser: sanitizeSingleLine(ep.followUpUserSnippet, 140) } : {}),
+          summary: sanitizeSingleLine(ep.summary, 200),
+        };
+        const candidate = `${header}${JSON.stringify([...payloadItems, item])}`;
+        if (candidate.length <= MAX_UX_REFLECTION_INPUT_CHARS) {
+          payloadItems.push(item);
+        } else if (payloadItems.length === 0) {
+          const minimal = {
+            id: ep.id,
+            signals: ep.signals,
+            summary: sanitizeSingleLine(ep.summary, 200),
+          };
+          if (`${header}${JSON.stringify([minimal])}`.length <= MAX_UX_REFLECTION_INPUT_CHARS) {
+            payloadItems.push(minimal);
+          }
+          break;
+        } else {
+          break;
+        }
+      }
+
+      if (payloadItems.length === 0) return empty;
+      const prompt = sanitizeText(`${header}${JSON.stringify(payloadItems)}`, MAX_UX_REFLECTION_INPUT_CHARS);
+      if (!prompt || prompt.length > MAX_UX_REFLECTION_INPUT_CHARS) return empty;
+      if (detectInlineSecretPattern([prompt]) || classifyLocalSensitivity(prompt).level === "secret") return empty;
+
+      const primary = this.db.getOrCreatePrimaryBotSession();
+      const activeTrace = getCurrentTraceContext();
+      let rawText = "";
+      for await (const chunk of this.gateway.streamModel({
+        sessionId: primary.id,
+        roleSlot: "companion",
+        taskKind: "other",
+        pool: "background_research",
+        traceId: activeTrace?.traceId,
+        spanId: activeTrace?.spanId,
+        instructions: [
+          "你是 Alcor 的后台对话体验（UX）复盘助手，专注发现零报错但体验低效的交互/提示词/工具契约盲区。",
+          "严格基于输入片段分析，禁止编造文件名、工具名或 traceId。",
+          "请输出 JSON：{\"summary\":\"一句话概括主要 UX 盲区\",\"findings\":[{\"title\":\"简短标题\",\"blindSpot\":\"具体盲区表现\",\"minimalImprovement\":\"最小可落地改进\",\"evidenceRefs\":[\"trace:...或msg:...或audit:...\"],\"suggestedArea\":\"prompt|tool_contract|routing|ux\"}]}，最多 4 条 findings。",
+        ].join("\n"),
+        messages: [{ role: "user", content: prompt, dataClass: "personal" }],
+        maxOutputTokens: MAX_UX_REFLECTION_OUTPUT_TOKENS,
+        allowRestrictedModelEgress: false,
+        metadata: { cacheLane: "dreaming_ux_review" },
+        queryPreview: "dreaming_ux_reflection",
+      })) {
+        if (chunk.type === "delta") rawText += chunk.text;
+        if (chunk.type === "completed") rawText = chunk.text || rawText;
+      }
+
+      const trimmed = rawText.trim();
+      if (!trimmed) return empty;
+
+      const defaultRef = topEpisodes[0]?.traceId ? `trace:${topEpisodes[0].traceId}` : (topEpisodes[0]?.id ?? "");
+      const unfenced = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      try {
+        const parsed = JSON.parse(unfenced) as {
+          summary?: unknown;
+          findings?: Array<Record<string, unknown>>;
+        };
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const summary = typeof parsed.summary === "string"
+            ? (sanitizeSingleLine(parsed.summary, 280) || null)
+            : null;
+          const findings: DreamUxReflectionFinding[] = [];
+          if (Array.isArray(parsed.findings)) {
+            for (const item of parsed.findings.slice(0, 4)) {
+              if (!item || typeof item !== "object") continue;
+              const title = sanitizeSingleLine(typeof item.title === "string" ? item.title : "", 120);
+              const blindSpot = sanitizeSingleLine(typeof item.blindSpot === "string" ? item.blindSpot : "", 260);
+              const minimalImprovement = sanitizeSingleLine(
+                typeof item.minimalImprovement === "string" ? item.minimalImprovement : "",
+                260,
+              );
+              if (!title && !blindSpot && !minimalImprovement) continue;
+              const rawRefs = Array.isArray(item.evidenceRefs) ? item.evidenceRefs : [];
+              const evidenceRefs = Array.from(
+                new Set(
+                  rawRefs
+                    .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+                    .map((r) => sanitizeSingleLine(r, 120))
+                    .filter(Boolean),
+                ),
+              ).slice(0, 6);
+              if (evidenceRefs.length === 0 && defaultRef) {
+                evidenceRefs.push(defaultRef);
+              }
+              const suggestedArea = typeof item.suggestedArea === "string"
+                ? (sanitizeSingleLine(item.suggestedArea, 40) || undefined)
+                : undefined;
+              findings.push({
+                title: title || "对话体验改进建议",
+                blindSpot: blindSpot || title || "存在高摩擦交互路径",
+                minimalImprovement: minimalImprovement || "优化提示词或工具契约引导",
+                evidenceRefs,
+                ...(suggestedArea ? { suggestedArea } : {}),
+              });
+            }
+          }
+          if (summary || findings.length > 0) {
+            return { summary, findings };
+          }
+        }
+      } catch {
+        // Non-JSON response falls through to concise sanitized text summary.
+      }
+
+      const fallbackSummary = sanitizeSingleLine(trimmed, 320);
+      if (!fallbackSummary) return empty;
+      return {
+        summary: fallbackSummary,
+        findings: [],
+      };
+    } catch {
+      // Optional LLM UX reflection is strictly fail-open (including BudgetExceededError / network errors).
+      return empty;
+    }
   }
 
   private async runOptionalGatewayNote(snapshot: DreamFrozenSnapshot): Promise<string | null> {
@@ -1985,6 +3121,7 @@ export class DreamingService {
     const excludedCache = new Map<string, boolean>();
     const windowStartIso = new Date(nowMs - windowHours * 3_600_000).toISOString();
     const { painPoints, slowOrFailedTraceCount, observedTaskIds } = this.collectTracePainPoints(windowStartIso, excludedCache, nowMs, windowHours);
+    const uxFrictionEpisodes = this.collectConversationUxEpisodes(windowStartIso, excludedCache);
     const recentFeedback = this.collectRecentFeedback(windowStartIso, observedTaskIds, excludedCache);
     const activeCandidates = this.readActiveCandidateSnapshot();
     const { acpResearchNeeded, acpLowPassAgents } = await this.collectAcpSignals();
@@ -2001,6 +3138,7 @@ export class DreamingService {
       acpResearchNeeded,
       acpLowPassAgents,
       gitSummary,
+      uxFrictionEpisodes,
     };
 
     const inputFingerprint = this.computeSnapshotFingerprint(snapshot);
@@ -2035,7 +3173,9 @@ export class DreamingService {
           painPointCount: painPoints.length,
           configErrorCount: painPoints.filter((p) => p.classification === "config_or_credential_error").length,
           expectedHumanWaitCount: painPoints.filter((p) => p.classification === "expected_human_wait").length,
+          clientConnectivityCount: painPoints.filter((p) => p.classification === "client_connectivity").length,
           runtimeBugCount: painPoints.filter((p) => (p.classification ?? "runtime_bug") === "runtime_bug").length,
+          uxFrictionCount: uxFrictionEpisodes.length,
           feedbackCount: recentFeedback.length,
           candidateCount: activeCandidates.length,
           acpResearchCount: acpResearchNeeded.length,
@@ -2060,12 +3200,30 @@ export class DreamingService {
 
       let evolutionProposals = this.buildDeterministicProposals(snapshot);
       let customNotice: string | null | undefined;
+      let uxReflectionSummary: string | null = null;
+      let uxReflectionFindings: DreamUxReflectionFinding[] = [];
       const notes: string[] = [];
 
       for (const cfg of painPoints.filter((p) => p.classification === "config_or_credential_error")) {
         notes.push(
           sanitizeSingleLine(
             `配置/凭证异常（非代码缺陷，不生成代码修复提案）：[${cfg.errorCode}] x${cfg.count}${cfg.sampleMessage ? ` — ${cfg.sampleMessage}` : ""}`,
+            240,
+          ),
+        );
+      }
+      for (const conn of painPoints.filter((p) => p.classification === "client_connectivity")) {
+        notes.push(
+          sanitizeSingleLine(
+            `客户端连接/404 噪声（client_connectivity，非代码缺陷，不生成代码修复提案）：[${conn.errorCode}] (${conn.spanKind}/${conn.spanName}) x${conn.count}${conn.sampleMessage ? ` — ${conn.sampleMessage}` : ""}`,
+            240,
+          ),
+        );
+      }
+      for (const wait of painPoints.filter((p) => p.classification === "expected_human_wait" && p.errorCode !== "expected_human_wait")) {
+        notes.push(
+          sanitizeSingleLine(
+            `人工审批等待/过期（expected_human_wait，非代码缺陷，不生成代码修复提案）：[${wait.errorCode}] (${wait.spanKind}/${wait.spanName}) x${wait.count}${wait.sampleMessage ? ` — ${wait.sampleMessage}` : ""}`,
             240,
           ),
         );
@@ -2116,13 +3274,20 @@ export class DreamingService {
           } catch (err) {
             notes.push(`Synthesizer hook failed open: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), 160)}`);
           }
-        } else if (
-          painPoints.length > 0
-          || acpResearchNeeded.length > 0
-          || promotedPreferences.length > 0
-        ) {
-          const gatewayNote = await this.runOptionalGatewayNote(snapshot);
-          if (gatewayNote) notes.push(gatewayNote);
+        } else {
+          if (
+            painPoints.length > 0
+            || acpResearchNeeded.length > 0
+            || promotedPreferences.length > 0
+          ) {
+            const gatewayNote = await this.runOptionalGatewayNote(snapshot);
+            if (gatewayNote) notes.push(gatewayNote);
+          }
+          if (uxFrictionEpisodes.length > 0) {
+            const uxReflection = await this.runOptionalUxReflection(uxFrictionEpisodes, windowHours);
+            uxReflectionSummary = uxReflection.summary;
+            uxReflectionFindings = uxReflection.findings;
+          }
         }
       };
 
@@ -2133,7 +3298,17 @@ export class DreamingService {
           await runSynthesis();
         }
         if (this.traceStore && dreamTraceId && synthSpanId) {
-          this.traceStore.finishSpan({ spanId: synthSpanId, traceId: dreamTraceId, status: "ok", endedAt: clockStamp(), summaryPatch: { noteCount: notes.length } });
+          this.traceStore.finishSpan({
+            spanId: synthSpanId,
+            traceId: dreamTraceId,
+            status: "ok",
+            endedAt: clockStamp(),
+            summaryPatch: {
+              noteCount: notes.length,
+              uxFrictionCount: uxFrictionEpisodes.length,
+              uxFindingCount: uxReflectionFindings.length,
+            },
+          });
         }
       } catch (synthErr) {
         if (this.traceStore && dreamTraceId && synthSpanId) {
@@ -2157,6 +3332,7 @@ export class DreamingService {
         acpResearchNeeded,
         acpLowPassAgents,
         evolutionProposals,
+        uxFrictionEpisodes,
       });
       const oneLineNotice = customNotice !== undefined ? customNotice : defaultNotice;
 
@@ -2182,6 +3358,9 @@ export class DreamingService {
         acpResearchNeeded,
         acpLowPassAgents,
         evolutionProposals,
+        uxFrictionEpisodes,
+        uxReflectionSummary,
+        uxReflectionFindings,
         oneLineNotice,
         notes,
         reportJsonPath,
@@ -2268,6 +3447,8 @@ export class DreamingService {
           acpResearchCount: acpResearchNeeded.length,
           acpLowPassCount: acpLowPassAgents.length,
           proposalCount: evolutionProposals.length,
+          uxFrictionCount: uxFrictionEpisodes.length,
+          uxFindingCount: uxReflectionFindings.length,
           hasNotice: Boolean(oneLineNotice),
         },
       });
