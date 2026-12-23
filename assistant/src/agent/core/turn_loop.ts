@@ -31,7 +31,7 @@ import {
 } from "./rolling_context.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
 import type { TrustProfile } from "./permission_policy.ts";
-import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
+import { buildToolFactCard, executeToolBatch, formatBrowserHandOffNotice, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
@@ -1511,9 +1511,19 @@ export class AssistantRuntime {
         accumulated += `${accumulated ? "\n\n" : ""}${limitNotice}`;
         if (factCard?.status === "completed") factCard.status = "paused";
       }
+      const handOffNotice = handedOff ? formatBrowserHandOffNotice(executedTools, accumulated) : "";
+      if (handedOff && handOffNotice) {
+        if (accumulated.trim().length > 0) {
+          const appended = `\n\n${handOffNotice}`;
+          accumulated += appended;
+          this.emit({ type: "message.delta", sessionId: session.id, messageId: assistantMessage.id, delta: appended });
+        } else {
+          accumulated = "";
+        }
+      }
       const toolSummary = turnApprovals.some(a => a.details.reminderDraft) ? "请确认提醒时间。" : !factCard ? ""
         : factCard.unknownCount > 0 ? "外部操作结果未知，请先核实，不要重复执行。"
-        : handedOff ? "已将浏览器交给你，请在浏览器中完成人工操作后告诉我。"
+        : handedOff ? handOffNotice
         : factCard.pendingCount > 0 ? "请核对审批卡。选择「批准并继续」后，我会根据执行结果接着处理。"
         : factCard.failedCount > 0 ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。`
         : "这几步操作已经跑完了。";

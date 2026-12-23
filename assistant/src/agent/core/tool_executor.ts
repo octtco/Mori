@@ -1,10 +1,11 @@
 import { proposeReminder } from "./chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, detectInlineSecretPattern, EgressBlockedError, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
-import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import { isPrivateOrLocalIp, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type {
   ApprovalRequestRecord, BudgetSummary, ChannelDataScope, ModelConversationItem, ModelToolCall, ModelUsage,
   PersistedToolTraceEntry, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, ToolDescriptor, ToolExecutionRecord,
@@ -84,9 +85,11 @@ export function summarizeToolStart(toolName: string, args: Record<string, unknow
   const f = (k: string) => (typeof args[k] === "string" ? args[k] : "");
   switch (toolName) {
     case "browser_read": {
+      const reason = f("reason").trim();
+      const safeReason = reason && !detectInlineSecretPattern([reason]) ? reason.slice(0, 60) : "";
       const actions: Record<string, string> = {
         navigate: `浏览网页：${URL.parse(f("url"))?.hostname ?? ""}`, extract: "提取网页正文", snapshot: "读取页面快照", screenshot: "截取网页截图",
-        tabs: "查看浏览器标签页", hand_off: "交由用户操作浏览器", close: "关闭浏览器任务空间",
+        tabs: "查看浏览器标签页", hand_off: safeReason ? `交由用户操作浏览器：${safeReason}` : "交由用户操作浏览器", close: "关闭浏览器任务空间",
       };
       return actions[f("action")] ?? "读取浏览器";
     }
@@ -170,13 +173,84 @@ export function buildToolFactCard(executions: readonly ToolExecutionRecord[]): S
     else if (ex.status === "unknown") unknownCount += 1;
     else failedCount += 1;
     const browser = ex.toolName === "browser_read" || ex.toolName === "browser_act";
-    const screenshot = (ex.result as { screenshotWorkspacePath?: string } | null)?.screenshotWorkspacePath;
-    const detail = ex.errorText ?? (browser ? screenshot ?? summarizeToolStart(ex.toolName, ex.args) : undefined);
+    const resultObj = ex.result && typeof ex.result === "object" ? (ex.result as Record<string, unknown>) : null;
+    const screenshot = typeof resultObj?.screenshotWorkspacePath === "string" ? resultObj.screenshotWorkspacePath : undefined;
+    const handOffReason = ex.toolName === "browser_read" && ex.args.action === "hand_off" && typeof resultObj?.reason === "string" && resultObj.reason.trim()
+      ? `交由用户接管：${resultObj.reason.trim().slice(0, 140)}`
+      : undefined;
+    const detail = ex.errorText ?? (browser ? screenshot ?? handOffReason ?? summarizeToolStart(ex.toolName, ex.args) : undefined);
     return { label: ex.toolName, status: ex.status, detail, sideEffect: ex.sideEffect };
   });
   const status: StructuredFactCard["status"] = unknownCount > 0 ? "unknown"
     : pendingCount > 0 ? "awaiting_approval" : failedCount > 0 && succeededCount > 0 ? "partial" : failedCount > 0 ? "failed" : "completed";
   return { kind: "tool_batch", title: `工具执行事实摘要（共 ${executions.length} 项）`, status, succeededCount, failedCount, pendingCount, unknownCount, items };
+}
+
+function formatSafeDisplayUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === "about:blank" || trimmed === "[local_or_internal_url]") return null;
+  const parsed = URL.parse(trimmed);
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) return null;
+  const host = parsed.hostname.replace(/^\[|\]$|\.$/g, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || (isIP(host) !== 0 && isPrivateOrLocalIp(host))) return null;
+  // Strip query string and fragment so share/session/OAuth tokens are never echoed into user chat history.
+  return `${parsed.origin}${parsed.pathname}`;
+}
+
+export function formatBrowserHandOffNotice(
+  executions: readonly ToolExecutionRecord[],
+  existingText?: string,
+): string {
+  const handOffExec = [...executions].reverse().find(
+    (e) => e.toolName === "browser_read" && e.status === "completed" && e.args.action === "hand_off",
+  );
+  const handOffResult = handOffExec?.result && typeof handOffExec.result === "object"
+    ? (handOffExec.result as Record<string, unknown>)
+    : null;
+  const rawResultReason = typeof handOffResult?.reason === "string" ? handOffResult.reason.trim() : "";
+  const rawArgReason = typeof handOffExec?.args.reason === "string" ? handOffExec.args.reason.trim() : "";
+  const safeArgReason = rawArgReason && !detectInlineSecretPattern([rawArgReason]) ? rawArgReason.slice(0, 300) : "";
+  const reason = rawResultReason || safeArgReason || "当前页面需要你手动完成登录、验证码、二次验证或支付等操作。";
+
+  const adapter = typeof handOffResult?.adapter === "string" ? handOffResult.adapter : "";
+  const browserLabel = adapter === "ego_lite" ? " Mac 上的 ego lite 浏览器" : "浏览器";
+
+  let rawTitle = typeof handOffResult?.title === "string" ? handOffResult.title.trim() : "";
+  let displayUrl = formatSafeDisplayUrl(handOffResult?.url);
+  if (!rawTitle || !displayUrl) {
+    for (let i = executions.length - 1; i >= 0; i -= 1) {
+      const ex = executions[i]!;
+      if (ex.status !== "completed" || (ex.toolName !== "browser_read" && ex.toolName !== "browser_act")) continue;
+      const res = ex.result && typeof ex.result === "object" ? (ex.result as Record<string, unknown>) : null;
+      if (!res) continue;
+      if (!rawTitle && typeof res.title === "string" && res.title.trim()) rawTitle = res.title.trim();
+      if (!displayUrl) displayUrl = formatSafeDisplayUrl(res.url);
+      if (rawTitle && displayUrl) break;
+    }
+  }
+  const safeTitle = rawTitle && rawTitle !== "[local_or_internal_tab]" && !detectInlineSecretPattern([rawTitle])
+    ? rawTitle.slice(0, 140)
+    : "";
+  const pageSummary = safeTitle && displayUrl
+    ? `${safeTitle}（${displayUrl}）`
+    : safeTitle || displayUrl || "";
+
+  const normalizedExisting = existingText?.trim() ?? "";
+  if (normalizedExisting && normalizedExisting.includes(reason)) {
+    const pagePart = pageSummary ? `（当前页面：${pageSummary}）` : "";
+    return `已暂停自动操作，并将${browserLabel}交给你接管${pagePart}。完成后直接在这里告诉我「好了 / 继续」，我会接手继续处理。`;
+  }
+
+  const lines = [
+    `已暂停自动操作，并将${browserLabel}交给你接管：`,
+    "",
+    `- **原因**：${reason}`,
+    ...(pageSummary ? [`- **当前页面**：${pageSummary}`] : []),
+    "",
+    "完成后直接在这里告诉我「好了 / 继续」，我会接手继续帮你查看和处理。",
+  ];
+  return lines.join("\n");
 }
 
 // --- Batch Tool Dispatch ---

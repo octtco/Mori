@@ -118,8 +118,24 @@ async function run() {
     return { spaceId, pageLabel: tabs.find(t => t.active)?.label ?? null, tabs };
   }
   if (action === 'hand_off') {
+    let tabInfo = {};
+    try {
+      const tabs = await task.tabs();
+      const targetLabel = INPUT.pageLabel ?? INPUT.savedPageLabel ?? null;
+      const target = (targetLabel ? tabs.find(t => t.label === targetLabel) : null)
+        ?? tabs.find(t => t.active)
+        ?? tabs[0];
+      if (target) {
+        const isWebUrl = typeof target.url === 'string' && /^https?:\/\//i.test(target.url);
+        tabInfo = {
+          pageLabel: target.label ?? targetLabel ?? null,
+          ...(isWebUrl ? { url: target.url } : {}),
+          ...(isWebUrl && target.title ? { title: target.title } : {}),
+        };
+      }
+    } catch { /* Best-effort tab metadata lookup must never block handOff(). */ }
     await task.handOff();
-    return { spaceId, pageLabel: INPUT.pageLabel ?? INPUT.savedPageLabel ?? null, handedOff: true, reason: INPUT.reason };
+    return { spaceId, pageLabel: INPUT.pageLabel ?? INPUT.savedPageLabel ?? null, ...tabInfo, handedOff: true, reason: INPUT.reason };
   }
   const pages = await task.pages();
   let page;

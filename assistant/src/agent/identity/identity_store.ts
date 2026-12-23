@@ -16,7 +16,7 @@ export const INVARIABLE_EXECUTION_PROTOCOL = [
   "4. Admit mistakes directly without defensive role-play.",
 ].join("\n");
 
-const BROWSER_HANDOFF = 'For browser_read/browser_act, always call browser_read(action="hand_off") for login, CAPTCHA, 2FA or payment, resume only after user confirmation, and never guess credentials or bypass verification.';
+const BROWSER_HANDOFF = 'For browser_read/browser_act, always call browser_read(action="hand_off", reason=...) for login, CAPTCHA, 2FA or payment with a clear user-facing reason explaining what blocked you and what you will continue doing once finished; resume only after user confirmation, and never guess credentials or bypass verification.';
 
 export const COMPANION_GROUNDING_PROTOCOL = [
   "[COMPANION FACTUALITY GUARDRAIL]",

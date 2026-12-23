@@ -23,6 +23,7 @@ export interface EgoLiteBrowserOptions {
   executablePath?: string; env?: Record<string, string | undefined>;
   runScript?: (script: string, timeoutMs: number, bin: string) => Promise<ProcessResult>;
   runVersion?: (bin: string) => Promise<ProcessResult>;
+  focusApp?: () => void;
 }
 
 const SENTINEL = "__PA_BROWSER_JSON__:";
@@ -92,7 +93,26 @@ export class EgoLiteBrowserAdapter implements BrowserAdapter {
 
   read(request: BrowserReadRequest): Promise<BrowserReadResult> { return this.invoke(request); }
   act(request: BrowserActRequest): Promise<BrowserActResult> { return this.invoke(request); }
-  handOff(request: BrowserHandOffRequest): Promise<BrowserHandOffResult> { return this.invoke({ ...request, action: "hand_off" }); }
+  async handOff(request: BrowserHandOffRequest): Promise<BrowserHandOffResult> {
+    const result = await this.invoke<BrowserHandOffResult>({ ...request, action: "hand_off" });
+    if (result.handedOff) this.focusBrowserApp();
+    return result;
+  }
+
+  private focusBrowserApp(): void {
+    try {
+      if (this.options.focusApp) {
+        this.options.focusApp();
+        return;
+      }
+      if (process.platform !== "darwin" || this.options.runScript) return;
+      // Best-effort bring ego lite to foreground on macOS without triggering AppleEvents TCC prompts or blocking.
+      const proc = Bun.spawn(["open", "-b", "com.citrolabs.ego.lite"], {
+        stdin: "ignore", stdout: "ignore", stderr: "ignore",
+      });
+      proc.unref();
+    } catch { /* Never block or fail hand_off if focusing the browser app fails. */ }
+  }
 
   private async invoke<T>(request: BrowserReadRequest | BrowserActRequest | (BrowserHandOffRequest & { action: "hand_off" })): Promise<T> {
     const { sessionKey, action, ...params } = request;
@@ -304,7 +324,8 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
           selector: { type: "string", maxLength: 300, description: "仅用于 extract 的可选 CSS 选择器（默认自动提取主正文/帖子并过滤侧边栏）" },
           offset: { type: "integer", minimum: 0, maximum: 120000, description: "extract 或 snapshot 翻页时传上次 nextOffset，保留 selector/scope" },
           maxChars: { type: "integer", minimum: 200, maximum: 7500, description: "extract 或 snapshot 单次返回上限，实际以 nextOffset 为准" },
-          spaceName: { type: "string" }, keepPages: { type: "array", items: { type: "string" } }, reason: { type: "string" },
+          spaceName: { type: "string" }, keepPages: { type: "array", items: { type: "string" } },
+          reason: { type: "string", description: "hand_off 时必填，直接展示给用户的中文说明：写明为什么暂停（如登录弹窗/验证码/2FA/支付）、页面卡在什么位置，以及完成后你会继续做什么" },
         } },
       },
       async execute(args, ctx) {

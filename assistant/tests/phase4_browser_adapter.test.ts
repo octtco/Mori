@@ -786,9 +786,86 @@ describe("Human-control boundaries", () => {
     await api("/api/tools/browser_act/policy", { mode: "auto_allow", enabled: true });
     const turn = await runtime.sendMessage({ sessionId: session.id, content: "我来手动完成验证" }).completion;
     expect(turn.assistantMessage.content).toContain("浏览器");
+    expect(turn.assistantMessage.content).toContain("原因");
     expect(calls).toBe(1);
     expect(adapter.handoffs).toHaveLength(1);
     expect(adapter.acts).toHaveLength(0);
+  });
+
+  test("hand_off surfaces exact reason, page title, sanitized URL, browser label, and appends cleanly to preamble text", async () => {
+    let calls = 0;
+    const reason = "小红书弹出登录窗口，请先扫码登录后告诉我继续查看笔记图片。";
+    const provider: ModelProvider = { name: "handoff-reason", model: "test", isMock: true, async *stream() {
+      calls++;
+      if (calls === 1) {
+        yield {
+          type: "completed",
+          text: "",
+          usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0, estimatedCostUsd: 0 },
+          toolCalls: [{ name: "browser_read", callId: "nav1", argumentsJson: '{"action":"navigate","url":"https://93.184.216.34/explore/abc123?xsec_token=SECRET_TOKEN"}' }],
+        };
+        return;
+      }
+      yield {
+        type: "completed",
+        text: "",
+        usage: { inputTokens: 12, outputTokens: 6, cachedTokens: 0, estimatedCostUsd: 0 },
+        toolCalls: [{ name: "browser_read", callId: "ho1", argumentsJson: JSON.stringify({ action: "hand_off", pageLabel: "p1", reason }) }],
+      };
+    } };
+    const adapter = new MockBrowser();
+    (adapter as { name: string }).name = "ego_lite";
+    adapter.result = {
+      title: "品牌方视角分析：哪种AI账号好接广？ - 小红书",
+      url: "https://93.184.216.34/explore/abc123?xsec_token=SECRET_TOKEN",
+    };
+    const { session, runtime } = fixture(adapter, provider);
+    const turn = await runtime.sendMessage({ sessionId: session.id, content: "看看这个小红书链接" }).completion;
+    expect(calls).toBe(2);
+    expect(turn.assistantMessage.content).toContain("ego lite");
+    expect(turn.assistantMessage.content).toContain(reason);
+    expect(turn.assistantMessage.content).toContain("品牌方视角分析：哪种AI账号好接广？ - 小红书");
+    expect(turn.assistantMessage.content).toContain("https://93.184.216.34/explore/abc123");
+    expect(turn.assistantMessage.content).not.toContain("SECRET_TOKEN");
+    expect(turn.assistantMessage.content).toContain("继续");
+    expect(turn.factCard?.items.at(-1)?.detail).toContain(reason);
+
+    // Preamble text emitted before hand_off must not swallow the hand_off explanation.
+    let preambleCalls = 0;
+    const preambleProvider: ModelProvider = { name: "handoff-preamble", model: "test", isMock: true, async *stream() {
+      preambleCalls++;
+      yield { type: "delta", text: "我先帮你打开看看。" };
+      yield {
+        type: "completed",
+        text: "我先帮你打开看看。",
+        usage: { inputTokens: 8, outputTokens: 4, cachedTokens: 0, estimatedCostUsd: 0 },
+        toolCalls: [{ name: "browser_read", callId: "ho2", argumentsJson: JSON.stringify({ action: "hand_off", reason }) }],
+      };
+    } };
+    const preambleFixture = fixture(adapter, preambleProvider);
+    const preambleTurn = await preambleFixture.runtime.sendMessage({ sessionId: preambleFixture.session.id, content: "帮我看下页面" }).completion;
+    expect(preambleCalls).toBe(1);
+    expect(preambleTurn.assistantMessage.content).toContain("我先帮你打开看看。");
+    expect(preambleTurn.assistantMessage.content).toContain(reason);
+    expect(preambleTurn.assistantMessage.content).toContain("ego lite");
+  });
+
+  test("EgoLite hand_off triggers best-effort app focus without failing and preserves web tab title/url", async () => {
+    let focused = 0;
+    const egoAdapter = new EgoLiteBrowserAdapter({
+      runScript: async () => ({
+        exitCode: 0,
+        stdout: '__PA_BROWSER_JSON__:{"spaceId":7,"pageLabel":"p1","handedOff":true,"reason":"登录确认","title":"小红书","url":"https://93.184.216.34/note"}',
+        stderr: "",
+      }),
+      focusApp: () => {
+        focused += 1;
+        throw new Error("simulated headless focus error");
+      },
+    });
+    const res = await egoAdapter.handOff({ sessionKey: "s-focus", reason: "登录确认" });
+    expect(focused).toBe(1);
+    expect(res).toMatchObject({ handedOff: true, reason: "登录确认", title: "小红书", url: "https://93.184.216.34/note" });
   });
 
   test("authorized resume selects the managed user tab, returns text plus refs, and needs a new handoff before taking over again", async () => {
