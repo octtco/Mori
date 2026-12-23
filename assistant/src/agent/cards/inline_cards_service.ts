@@ -34,9 +34,9 @@ export type CardRecordsMap = Record<string, CardState>;
  */
 export const INLINE_CARDS_PROMPT_SECTION = [
   "[INLINE SEMANTIC CARDS & MERMAID DIAGRAMS]",
-  "Alcor 已内置离线 IntelligentUI（`simple-intelligent-ui`）`<card>` 与 Mermaid 渲染器；提及 intelligentui/卡片即指本内置能力，勿联网查外部项目，勿用 ` ```text `/ASCII 冒充卡片。",
-  "- **严格克制使用（默认纯 Markdown）**：普通清单、要点总结、复盘汇报、状态说明、问答整理与文字对比一律直接用纯正文 Markdown（列表/表格），**不要套 `<card>`**。",
-  "- **仅在纯文本无法替代时使用 `<card>`**：① 需要用户点选/填写/调节的交互（`<choice>`/`<input>`/`<slider>`/`<toggle>`/`<date>`/`<checklist>`/`<button submit>`）；② 真正的量化数据图表（`<bars>`/`<trend>`/`<share>`/多指标 `<stat>` 组）；③ 复杂架构或流程图用 ` ```mermaid `。",
+  "Alcor 已内置离线 IntelligentUI（`simple-intelligent-ui`）`<card>` 与 Mermaid 渲染器；提及 intelligentui/卡片即指本内置能力，勿联网查外部项目，勿用 ` ```text `/ASCII 冒充卡片或图示。",
+  "- **优先发挥图形/可视化表达优势**：当画图或可视化比纯文字更直观清楚时，**积极使用**：① 流程、架构、因果关系、时序、状态流转或概念结构，直接画 ` ```mermaid ` 图示；② 占比、趋势、对比、时间线、进度、多指标走势或图片对比，用 `<card>` 内的 `<share>`/`<trend>`/`<bars>`/`<timeline>`/`<progress>`/`<stat>`/`<carousel>`/`<collage>`；③ 需要用户直接点选、调节或提交时，用交互控件（`<choice>`/`<slider>`/`<checklist>`/`<input>`/`<toggle>`/`<date>`）。",
+  "- **避免纯文字套壳**：仅包含普通文字总结、要点清单、复盘汇报或状态说明、没有图形可视化也没有交互需求时，直接写纯正文 Markdown，**不要为了好看硬套 `<card>`**。",
   "- 完整组件或 Mermaid 语法先调用只读工具 `card_authoring_guide`（`kind: \"cards\" | \"mermaid\"`）。",
 ].join("\n");
 
