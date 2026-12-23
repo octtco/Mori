@@ -328,10 +328,10 @@ describe("Harness rolling compaction", () => {
     const { db, runtime, tools } = fixture(providerWith(async function* (request) {
       requests.push(request);
       yield completed(request.instructions === COMPACTION_SYSTEM_PROMPT ? "Goal\nPrevious findings retained." : "new answer");
-    }), { contextWindowTokens: 5_000, compactionReserveTokens: 128, compactionKeepRecentTokens: 240 });
+    }), { contextWindowTokens: 12_000, compactionReserveTokens: 128, compactionKeepRecentTokens: 240 });
     tools.registerTool({ descriptor: descriptor("workspace_read"), execute: async () => ({ output: "file" }) });
     const session = db.createSession({ kind: "bot" });
-    addMessage(db, session.id, "user", "old request " + "x".repeat(26_000));
+    addMessage(db, session.id, "user", "old request " + "x".repeat(48_000));
     const oldAssistant = addMessage(db, session.id, "assistant", "old result");
     addMessage(db, session.id, "user", "keep recent user");
     db.insertMessage({ sessionId: session.id, role: "assistant", content: "keep recent reply", status: "committed", dataClass: "personal",

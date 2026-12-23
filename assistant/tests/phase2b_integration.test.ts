@@ -506,30 +506,33 @@ describe("Phase 2B — End-to-End Turn Projection, Prompt Cache Invariance & Bud
     const segmentedContext = new SegmentedContextStore({ db });
     for (const t of createSegmentedContextTools(segmentedContext)) toolGateway.registerTool(t);
 
-    // Tight contextWindowTokens so Turn 1 stays well under 80% and Turn 2 lands between 80% and 100% (no hard compaction).
+    // Scale contextWindowTokens dynamically against the static prompt so Turn 1 stays well under 80%
+    // and Turn 2 lands cleanly between 80% and 100% (emitting [CONTEXT BUDGET HINT] without hard compaction).
+    const staticInstructions = buildStaticInstructions({ identityStore: identity, dataDir, sessionKind: "bot", scope: "full_trust" }).instructions;
+    const staticHash = sha256(staticInstructions);
+    const staticTokens = Math.ceil(staticInstructions.length / 4);
+    const dynamicWindowTokens = Math.max(3_900, Math.ceil((staticTokens + 2_900) / 0.88));
     const runtime = new AssistantRuntime({
       db,
       gateway,
       identityStore: identity,
       toolGateway,
       segmentedContext,
-      contextWindowTokens: 3_900,
+      contextWindowTokens: dynamicWindowTokens,
       compactionReserveTokens: 0,
     });
     const session = db.getOrCreatePrimaryBotSession();
-
-    const staticHash = sha256(
-      buildStaticInstructions({ identityStore: identity, dataDir, sessionKind: "bot", scope: "full_trust" }).instructions,
-    );
 
     // First turn (low occupancy): NO budget hint.
     await runtime.sendMessage({ sessionId: session.id, content: "Short hello", userAuthored: true }).completion;
     expect(requests).toHaveLength(1);
     expect(requests[0]!.messages.at(-1)!.content).not.toContain("[CONTEXT BUDGET HINT]");
 
-    // Add earlier uncompressed messages to cross >= 80% of 3,600 tokens (~2,900..3,400 tokens) without exceeding 100%.
-    db.insertMessage({ sessionId: session.id, role: "user", content: "A".repeat(4_400), dataClass: "personal" });
-    db.insertMessage({ sessionId: session.id, role: "assistant", content: "B".repeat(3_200), dataClass: "personal" });
+    // Add earlier uncompressed messages to push occupancy cleanly into [82%, 95%] without exceeding 100%.
+    const targetMsgTokens = Math.max(1_900, Math.floor(dynamicWindowTokens * 0.86) - staticTokens - 400);
+    const halfChars = Math.max(2_200, Math.floor((targetMsgTokens * 4) / 2));
+    db.insertMessage({ sessionId: session.id, role: "user", content: "A".repeat(halfChars), dataClass: "personal" });
+    db.insertMessage({ sessionId: session.id, role: "assistant", content: "B".repeat(halfChars), dataClass: "personal" });
 
     await runtime.sendMessage({ sessionId: session.id, content: "Next question", userAuthored: true }).completion;
     expect(requests).toHaveLength(2);
