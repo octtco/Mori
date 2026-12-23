@@ -437,9 +437,12 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     const patch = await readJson<ModelSettings>(req);
     const updated = deps.modelSettings.updateSettings(patch);
     const budgetRaised =
-      typeof updated.researchDailyBudgetUsd === "number"
-      && typeof prevResearchBudget === "number"
-      && updated.researchDailyBudgetUsd > prevResearchBudget;
+      patch.researchDailyBudgetUsd === null
+      || (
+        typeof updated.researchDailyBudgetUsd === "number"
+        && typeof prevResearchBudget === "number"
+        && updated.researchDailyBudgetUsd > prevResearchBudget
+      );
     const wokenLearningEvents = budgetRaised && deps.learningWorker
       ? deps.learningWorker.wakeBudgetDeferredEvents()
       : 0;

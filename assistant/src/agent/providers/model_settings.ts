@@ -28,7 +28,7 @@ export interface ModelSlotSetting {
 }
 export interface ModelSettings {
   companion?: ModelSlotSetting | null; worker?: ModelSlotSetting | null; utility?: ModelSlotSetting | null;
-  researchDailyBudgetUsd?: number; proactiveOutreachEnabled?: boolean; proactiveDailyCap?: number;
+  researchDailyBudgetUsd?: number | null; proactiveOutreachEnabled?: boolean; proactiveDailyCap?: number;
   webUtilityDistillationEnabled?: boolean;
   slotScopes?: Partial<Record<ModelRoleSlot, ChannelDataScope>>;
   slotReasoning?: Partial<Record<ModelRoleSlot, { reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean }>>;
@@ -221,7 +221,14 @@ export class ModelSettingsManager {
     if (patch.proactiveDailyCap !== undefined && (!Number.isInteger(patch.proactiveDailyCap) || patch.proactiveDailyCap < 0 || patch.proactiveDailyCap > 20)) {
       throw new Error("Invalid outreach daily cap.");
     }
-    if (patch.researchDailyBudgetUsd !== undefined) { this.budget.setResearchDailyLimit(patch.researchDailyBudgetUsd); next.researchDailyBudgetUsd = patch.researchDailyBudgetUsd; }
+    if (patch.researchDailyBudgetUsd === null) {
+      this.budget.setResearchDailyLimit(Number.POSITIVE_INFINITY);
+      delete next.researchDailyBudgetUsd;
+      this.db.deleteState("research_daily_budget_usd");
+    } else if (patch.researchDailyBudgetUsd !== undefined) {
+      this.budget.setResearchDailyLimit(patch.researchDailyBudgetUsd);
+      next.researchDailyBudgetUsd = patch.researchDailyBudgetUsd;
+    }
     if (patch.proactiveOutreachEnabled !== undefined) next.proactiveOutreachEnabled = patch.proactiveOutreachEnabled;
     if (patch.webUtilityDistillationEnabled !== undefined) next.webUtilityDistillationEnabled = patch.webUtilityDistillationEnabled;
     if (patch.proactiveDailyCap !== undefined) next.proactiveDailyCap = patch.proactiveDailyCap;
@@ -240,7 +247,9 @@ export class ModelSettingsManager {
 
   public reload(): void {
     const saved = JSON.parse(this.db.getState("model_slots_v02") || "{}") as ModelSettings;
-    if (saved.researchDailyBudgetUsd !== undefined) this.budget.setResearchDailyLimit(saved.researchDailyBudgetUsd);
+    if (typeof saved.researchDailyBudgetUsd === "number") {
+      this.budget.setResearchDailyLimit(saved.researchDailyBudgetUsd);
+    }
     for (const slot of SLOTS) if (saved.slotScopes?.[slot] || saved[slot]?.channelDataScope) this.gateway.setSlotScope(slot, saved.slotScopes?.[slot] ?? saved[slot]!.channelDataScope!);
     for (const slot of SLOTS) if (saved.slotReasoning?.[slot]) this.gateway.setSlotReasoning(slot, saved.slotReasoning[slot]!.reasoningEffort, saved.slotReasoning[slot]!.reasoningSummary);
     for (const slot of SLOTS) {

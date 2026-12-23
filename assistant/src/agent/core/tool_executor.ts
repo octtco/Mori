@@ -511,7 +511,9 @@ export async function executeToolBatch(params: {
     const { inputTokens, cachedTokens, outputTokens, estimatedCostUsd } = params.aggregateUsage;
     const cachedPct = inputTokens ? Math.round(100 * cachedTokens / inputTokens) : 0;
     const budget = params.getBudgetSummary?.();
-    const budgetPart = budget ? ` | daily left $${budget.remainingUsd.toFixed(2)}` : "";
+    const budgetPart = budget
+      ? (budget.unlimited ? ` | spent $${budget.settledUsd.toFixed(2)}` : ` | daily left $${budget.remainingUsd.toFixed(2)}`)
+      : "";
     const meter = `[meter] step ${params.stepIndex}/${params.effectiveMaxSteps} | in ${inputTokens} (cached ${cachedPct}%) out ${outputTokens} | cost $${estimatedCostUsd.toFixed(4)}${budgetPart} | ${((Date.now() - params.startedAt) / 1000).toFixed(1)}s`;
     const name = stepCalls.find(c => c.callId === last.callId)?.name;
     if ((name === "browser_read" || name === "browser_act") && last.output.startsWith("{")) {

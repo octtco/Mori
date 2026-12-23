@@ -1006,12 +1006,14 @@ export interface BudgetLedgerRecord {
 
 export interface BudgetPoolSummary {
   dailyLimitUsd: number; settledUsd: number; reservedUsd: number; remainingUsd: number;
+  unlimited?: boolean;
   pendingSettlementUsd?: number; pendingSettlementCount?: number;
   totalInputTokens: number; totalCachedTokens: number; totalOutputTokens: number; promptCacheHitRate: number;
 }
 
 export interface BudgetSummary {
   dayUtc: string; dailyLimitUsd: number; turnLimitUsd: number; settledUsd: number; reservedUsd: number; remainingUsd: number;
+  unlimited?: boolean;
   pendingSettlementUsd?: number; pendingSettlementCount?: number;
   totalInputTokens: number; totalCachedTokens: number; totalOutputTokens: number; promptCacheHitRate: number;
   researchPool: BudgetPoolSummary;

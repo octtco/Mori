@@ -2901,7 +2901,7 @@ export class DreamingService {
       const slot = this.gateway.getSlotInfo("companion");
       if (slot.isMock || slot.channelDataScope === "public_only") return empty;
       const budget = this.gateway.getBudgetSummary();
-      if (budget.remainingUsd <= 0 || budget.researchPool.remainingUsd <= 0) return empty;
+      if ((!budget.unlimited && budget.remainingUsd <= 0) || (!budget.researchPool.unlimited && budget.researchPool.remainingUsd <= 0)) return empty;
 
       const topEpisodes = episodes.slice(0, MAX_UX_REFLECTION_EPISODES);
       const header = `请基于过去 ${windowHours}h 内以下已脱敏的高摩擦对话片段（绝不含受限数据），总结具体的系统提示词/工具契约/能力自知/交互盲区与最小可落地改进（严禁编造未出现的事实）：\n`;

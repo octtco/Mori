@@ -65,7 +65,9 @@ export class BudgetLedger {
   constructor(private readonly db: KernelDatabase, private readonly limits: BudgetLimits) {}
 
   public setResearchDailyLimit(limit: number): void {
-    if (!Number.isFinite(limit) || limit < 0 || limit > 1000) throw new Error("Invalid research budget.");
+    if (limit !== Number.POSITIVE_INFINITY && (!Number.isFinite(limit) || limit < 0 || limit > 1000)) {
+      throw new Error("Invalid research budget.");
+    }
     this.limits.researchDailyLimitUsd = limit;
   }
 
@@ -92,21 +94,36 @@ export class BudgetLedger {
     const usd = (v: number) => Number(v.toFixed(6));
     const rate = (c: number, i: number) => (i > 0 ? c / i : 0);
     const rawCap = this.db.getState("research_daily_budget_usd"), parsedCap = rawCap === null ? NaN : Number(rawCap);
-    const researchLimit = Number.isFinite(parsedCap) && parsedCap >= 0 ? parsedCap : (this.limits.researchDailyLimitUsd ?? 0.20);
+    const researchLimit = Number.isFinite(parsedCap) && parsedCap >= 0
+      ? parsedCap
+      : (this.limits.researchDailyLimitUsd ?? Number.POSITIVE_INFINITY);
+    const dailyUnlimited = !Number.isFinite(this.limits.dailyLimitUsd);
+    const turnUnlimited = !Number.isFinite(this.limits.turnLimitUsd);
+    const researchUnlimited = !Number.isFinite(researchLimit);
     const settledUsd = usd(sum("settled_usd")), reservedUsd = usd(sum("reserved_usd"));
     const pendingSettlementUsd = usd(sum("pending_settlement_usd"));
     const pendingSettlementCount = Math.trunc(sum("pending_settlement_count"));
     const researchPool: BudgetPoolSummary = {
-      dailyLimitUsd: researchLimit, settledUsd: usd(res?.settled_usd ?? 0), reservedUsd: usd(res?.reserved_usd ?? 0),
-      remainingUsd: usd(Math.max(0, researchLimit - (res?.settled_usd ?? 0) - (res?.reserved_usd ?? 0) - (res?.pending_settlement_usd ?? 0))),
+      dailyLimitUsd: researchUnlimited ? 0 : researchLimit,
+      settledUsd: usd(res?.settled_usd ?? 0), reservedUsd: usd(res?.reserved_usd ?? 0),
+      remainingUsd: researchUnlimited
+        ? 0
+        : usd(Math.max(0, researchLimit - (res?.settled_usd ?? 0) - (res?.reserved_usd ?? 0) - (res?.pending_settlement_usd ?? 0))),
+      ...(researchUnlimited ? { unlimited: true } : {}),
       pendingSettlementUsd: usd(res?.pending_settlement_usd ?? 0),
       pendingSettlementCount: Math.trunc(Number(res?.pending_settlement_count ?? 0)),
       totalInputTokens: res?.input_tokens ?? 0, totalCachedTokens: res?.cached_tokens ?? 0, totalOutputTokens: res?.output_tokens ?? 0,
       promptCacheHitRate: rate(res?.cached_tokens ?? 0, res?.input_tokens ?? 0),
     };
     return {
-      dayUtc, dailyLimitUsd: this.limits.dailyLimitUsd, turnLimitUsd: this.limits.turnLimitUsd, settledUsd, reservedUsd,
-      remainingUsd: usd(Math.max(0, this.limits.dailyLimitUsd - settledUsd - reservedUsd - pendingSettlementUsd)),
+      dayUtc,
+      dailyLimitUsd: dailyUnlimited ? 0 : this.limits.dailyLimitUsd,
+      turnLimitUsd: turnUnlimited ? 0 : this.limits.turnLimitUsd,
+      settledUsd, reservedUsd,
+      remainingUsd: dailyUnlimited
+        ? 0
+        : usd(Math.max(0, this.limits.dailyLimitUsd - settledUsd - reservedUsd - pendingSettlementUsd)),
+      ...(dailyUnlimited && turnUnlimited ? { unlimited: true } : {}),
       pendingSettlementUsd, pendingSettlementCount,
       totalInputTokens: sum("input_tokens"), totalCachedTokens: sum("cached_tokens"), totalOutputTokens: sum("output_tokens"),
       promptCacheHitRate: rate(sum("cached_tokens"), sum("input_tokens")), researchPool,
@@ -125,18 +142,19 @@ export class BudgetLedger {
         `SELECT COALESCE(SUM(CASE WHEN status='settled' THEN actual_usd ELSE reserved_usd END), 0) AS total
          FROM budget_ledger WHERE id GLOB ? AND status IN ('reserved', 'settled')`
       ).get(`${prefix}*`)!.total : 0;
-      if (turnSpent + reserveUsd > this.limits.turnLimitUsd + 1e-9) {
+      if (Number.isFinite(this.limits.turnLimitUsd) && turnSpent + reserveUsd > this.limits.turnLimitUsd + 1e-9) {
         throw new BudgetExceededError(`Cumulative turn cost ($${(turnSpent + reserveUsd).toFixed(4)}) exceeds turn limit ($${this.limits.turnLimitUsd.toFixed(4)}).`, summary);
       }
       const pendingDaily = summary.pendingSettlementUsd ?? 0;
       const projected = summary.settledUsd + summary.reservedUsd + pendingDaily + reserveUsd;
-      if (projected > this.limits.dailyLimitUsd + 1e-9) {
+      if (Number.isFinite(this.limits.dailyLimitUsd) && projected > this.limits.dailyLimitUsd + 1e-9) {
         throw new BudgetExceededError(`Daily budget exceeded: projected $${projected.toFixed(4)} > limit $${this.limits.dailyLimitUsd.toFixed(4)} (including $${pendingDaily.toFixed(4)} pending settlement).`, summary);
       }
       const pool = params.pool ?? "foreground";
       const pendingResearch = summary.researchPool.pendingSettlementUsd ?? 0;
       if (
         pool === "background_research"
+        && !summary.researchPool.unlimited
         && summary.researchPool.settledUsd + summary.researchPool.reservedUsd + pendingResearch + reserveUsd > summary.researchPool.dailyLimitUsd + 1e-9
       ) {
         throw new BudgetExceededError("Background research daily budget exceeded.", summary);
