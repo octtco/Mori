@@ -34,17 +34,16 @@ export type CardRecordsMap = Record<string, CardState>;
  */
 export const INLINE_CARDS_PROMPT_SECTION = [
   "[INLINE SEMANTIC CARDS & MERMAID DIAGRAMS]",
-  "仅在结构化指标、方案对比、进度/时间线、图表、清单、交互表单或快捷选项能明显提升可读性或交互效率时使用，日常闲聊仍优先纯文本。",
-  "- 正文可按顺序直接嵌入 `<card title=\"…\" subtitle=\"…\" badge=\"…\" tone=\"info|success|warning|danger\">…</card>`（内含 Markdown 与组件：`<stat>`、`<badge>`、`<item>`、`<progress>`、`<share>`、`<trend>`、`<bars>`、`<timeline>`、`<callout>`、`<columns>`、`<details>`、`<tabs>`、`<checklist>`、`<flashcards>`；交互控件 `<input>`、`<choice options=\"A|B\">`、`<date>`、`<time>`、`<toggle>`、`<slider>`、`<rating>`、`<button primary submit action=\"…\">`，支持本地公式 `<calc>`/`{expr}`/`<when>`；仅单道 `<choice>` 且无按钮时点选即答）。",
-  "- 表达流程、状态机、时序或架构关系时可直接写 ` ```mermaid ` 代码块（也可嵌在 `<card>` 内）。",
-  "- 需要完整组件属性、公式或 Mermaid 图类语法时，先调用只读工具 `card_authoring_guide`（`kind: \"cards\" | \"mermaid\"`）。",
+  "Alcor 已内置离线 IntelligentUI（`simple-intelligent-ui`）`<card>` 与 Mermaid 渲染器；提及 intelligentui/卡片即指本内置能力，勿联网查外部项目，勿用 ` ```text `/ASCII 冒充卡片。结构化指标、架构/流程、对比、进度、清单或交互选项用 `<card>` / ` ```mermaid `，日常闲聊优先纯文本。",
+  "- `<card title=\"…\" subtitle=\"…\" badge=\"…\" tone=\"info|success|warning|danger\">` 内含 Markdown 与 `<stat>`/`<badge>`/`<item>`/`<progress>`/`<share>`/`<trend>`/`<bars>`/`<timeline>`/`<callout>`/`<columns>`/`<details>`/`<tabs>`/`<checklist>`/`<flashcards>`；交互 `<input>`/`<choice options=\"A|B\">`/`<date>`/`<time>`/`<toggle>`/`<slider>`/`<rating>`/`<button primary submit action=\"…\">`（支持 `<calc>`/`{expr}`/`<when>`；单 `<choice>` 无按钮点选即答）。",
+  "- 完整组件或 Mermaid 语法先调用只读工具 `card_authoring_guide`（`kind: \"cards\" | \"mermaid\"`）。",
 ].join("\n");
 
 export function createCardAuthoringGuideTool(): ToolHandler {
   return {
     descriptor: {
       name: "card_authoring_guide",
-      description: "获取内嵌交互卡片（`<card>`）或 Mermaid 图示的完整语法参考，按需调用，不产生外部副作用。",
+      description: "获取 Alcor 已内置的 IntelligentUI（simple-intelligent-ui）内嵌交互卡片（`<card>`）或 Mermaid 图示的完整语法参考，按需调用，不联网，不产生外部副作用。",
       parameters: {
         type: "object",
         properties: {

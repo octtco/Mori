@@ -58,8 +58,13 @@ describe("Inline Semantic Cards & Mermaid backend lifecycle", () => {
 
     expect(bot1.instructions).toBe(bot2.instructions);
     expect(bot1.instructions).toContain("[INLINE SEMANTIC CARDS & MERMAID DIAGRAMS]");
+    expect(bot1.instructions).toContain("IntelligentUI");
+    expect(bot1.instructions).toContain("simple-intelligent-ui");
     expect(bot1.instructions).toContain("card_authoring_guide");
     expect(INLINE_CARDS_PROMPT_SECTION).toContain("<card");
+    expect(INLINE_CARDS_PROMPT_SECTION).toContain("intelligentui");
+    expect(INLINE_CARDS_PROMPT_SECTION).toContain("内置");
+    expect(INLINE_CARDS_PROMPT_SECTION).toContain("ASCII");
     expect(work.instructions).not.toContain("[INLINE SEMANTIC CARDS & MERMAID DIAGRAMS]");
   });
 

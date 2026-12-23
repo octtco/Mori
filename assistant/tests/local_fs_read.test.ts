@@ -110,6 +110,210 @@ describe("local_fs_read (host read-only outside workspace) + self-evolution allo
     }
   });
 
+  test("finds depth-5 files by default, reports max_depth honestly when capped, supports omitted query & global mtime top-K, and surfaces skippedByPolicy", async () => {
+    const fx = makeTempFixture();
+    try {
+      const deepDir = path.join(fx.repoRoot, "data", "assistant", "dreaming", "reflections");
+      fs.mkdirSync(deepDir, { recursive: true });
+      fs.mkdirSync(path.join(fx.repoRoot, "node_modules", "pkg"), { recursive: true });
+      fs.writeFileSync(path.join(fx.repoRoot, "node_modules", "pkg", "2026-12-23_ignored.md"), "ignored");
+
+      // Create >10 older files at shallow depth and 3 newest files at depth 5 so mtime top-K MUST scan past maxResults!
+      const baseMs = Date.now() - 3_600_000;
+      const wsPath = path.join(fx.repoRoot, "assistant", "src", "agent", "tools", "workspace.ts");
+      fs.utimesSync(wsPath, new Date(baseMs - 10_000), new Date(baseMs - 10_000));
+      for (let i = 0; i < 12; i += 1) {
+        const p = path.join(fx.repoRoot, `old_${String(i).padStart(2, "0")}.txt`);
+        fs.writeFileSync(p, `old ${i}`);
+        const t = new Date(baseMs + i * 1_000);
+        fs.utimesSync(p, t, t);
+      }
+      const newestFiles = [
+        { name: "2026-12-23_alcor.md", offsetMs: 100_000 },
+        { name: "2026-12-23_antigravity.md", offsetMs: 200_000 },
+        { name: "2026-12-23_codex63.md", offsetMs: 300_000 },
+      ];
+      for (const nf of newestFiles) {
+        const p = path.join(deepDir, nf.name);
+        fs.writeFileSync(p, `# ${nf.name}\nmarker_depth5_token\n`);
+        const t = new Date(baseMs + 3_000_000 + nf.offsetMs);
+        fs.utimesSync(p, t, t);
+      }
+
+      const tool = createLocalFsReadTool({ homeDir: fx.homeDir, repoRoot: fx.repoRoot });
+
+      // 1. Default maxDepth (8) finds depth-5 files cleanly & reports policy-skipped dirs
+      const defaultFind = (await tool.execute({
+        action: "find",
+        path: "self_repo",
+        query: "2026-12-23",
+      }, {} as never)).output as {
+        count: number;
+        truncated: boolean;
+        stoppedReason: string;
+        skippedByPolicy?: string[];
+        matches: Array<{ name: string; path: string; updatedAt?: string }>;
+      };
+      expect(defaultFind.count).toBe(3);
+      expect(defaultFind.stoppedReason).toBe("complete");
+      expect(defaultFind.truncated).toBe(false);
+      expect(defaultFind.skippedByPolicy).toContain("node_modules");
+      expect(defaultFind.matches.every((m) => typeof m.updatedAt === "string" && m.updatedAt.length > 0)).toBe(true);
+
+      // 2. Capped maxDepth=4 MUST report stoppedReason="max_depth" & truncated=true (never falsely "complete")
+      const cappedFind = (await tool.execute({
+        action: "find",
+        path: "self_repo",
+        query: "2026-12-23",
+        maxDepth: 4,
+      }, {} as never)).output as {
+        count: number;
+        truncated: boolean;
+        depthTruncated?: boolean;
+        stoppedReason: string;
+      };
+      expect(cappedFind.count).toBe(0);
+      expect(cappedFind.stoppedReason).toBe("max_depth");
+      expect(cappedFind.truncated).toBe(true);
+      expect(cappedFind.depthTruncated).toBe(true);
+
+      // 3. Omitted query + sortBy="mtime" (default desc) returns TRUE newest top-3 across whole tree even with maxResults=3
+      const recentFind = (await tool.execute({
+        action: "find",
+        path: "self_repo",
+        sortBy: "mtime",
+        kind: "file",
+        maxResults: 3,
+      }, {} as never)).output as {
+        query: string;
+        count: number;
+        totalMatched?: number;
+        truncated: boolean;
+        matches: Array<{ name: string; path: string; updatedAt?: string }>;
+      };
+      expect(recentFind.query).toBe("*");
+      expect(recentFind.count).toBe(3);
+      expect(recentFind.truncated).toBe(true);
+      expect(recentFind.totalMatched).toBeGreaterThan(3);
+      expect(recentFind.matches.map((m) => m.name)).toEqual([
+        "2026-12-23_codex63.md",
+        "2026-12-23_antigravity.md",
+        "2026-12-23_alcor.md",
+      ]);
+
+      // 4. list with sortBy="mtime" sorts newest first
+      const recentList = (await tool.execute({
+        action: "list",
+        path: "self_repo/data/assistant/dreaming/reflections",
+        sortBy: "mtime",
+      }, {} as never)).output as {
+        sortBy: string;
+        sortOrder: string;
+        entries: Array<{ name: string }>;
+      };
+      expect(recentList.sortBy).toBe("mtime");
+      expect(recentList.sortOrder).toBe("desc");
+      expect(recentList.entries.map((e) => e.name)).toEqual([
+        "2026-12-23_codex63.md",
+        "2026-12-23_antigravity.md",
+        "2026-12-23_alcor.md",
+      ]);
+
+      // 5. grep honors depth truncation honestly too
+      const cappedGrep = (await tool.execute({
+        action: "grep",
+        path: "self_repo",
+        query: "marker_depth5_token",
+        maxDepth: 4,
+      }, {} as never)).output as {
+        count: number;
+        truncated: boolean;
+        stoppedReason: string;
+      };
+      expect(cappedGrep.count).toBe(0);
+      expect(cappedGrep.stoppedReason).toBe("max_depth");
+      expect(cappedGrep.truncated).toBe(true);
+
+      const fullGrep = (await tool.execute({
+        action: "grep",
+        path: "self_repo",
+        query: "marker_depth5_token",
+      }, {} as never)).output as { count: number; stoppedReason: string };
+      expect(fullGrep.count).toBe(3);
+      expect(fullGrep.stoppedReason).toBe("complete");
+
+      // 6. Empty or policy-only directory sitting right at maxDepth MUST NOT falsely claim max_depth/truncated
+      const boundaryRoot = path.join(fx.homeDir, "BoundaryCheck");
+      fs.mkdirSync(path.join(boundaryRoot, "empty_leaf"), { recursive: true });
+      fs.mkdirSync(path.join(boundaryRoot, "policy_only_leaf", "node_modules", "pkg"), { recursive: true });
+      fs.writeFileSync(path.join(boundaryRoot, "policy_only_leaf", "node_modules", "pkg", "x.js"), "x");
+      const emptyBoundaryFind = (await tool.execute({
+        action: "find",
+        path: "~/BoundaryCheck",
+        query: "nope",
+        maxDepth: 1,
+      }, {} as never)).output as { count: number; stoppedReason: string; truncated: boolean; depthTruncated?: boolean };
+      expect(emptyBoundaryFind.count).toBe(0);
+      expect(emptyBoundaryFind.stoppedReason).toBe("complete");
+      expect(emptyBoundaryFind.truncated).toBe(false);
+      expect(emptyBoundaryFind.depthTruncated).toBeUndefined();
+
+      // 7. query containing '/' matches relative path cleanly
+      const slashFind = (await tool.execute({
+        action: "find",
+        path: "self_repo",
+        query: "reflections/2026-12-23",
+      }, {} as never)).output as { count: number; matches: Array<{ name: string }> };
+      expect(slashFind.count).toBe(3);
+
+      // 8. sortBy="mtime" with sortOrder="asc" returns oldest files first
+      const oldestFind = (await tool.execute({
+        action: "find",
+        path: "self_repo",
+        sortBy: "mtime",
+        sortOrder: "asc",
+        kind: "file",
+        maxResults: 2,
+      }, {} as never)).output as { matches: Array<{ name: string }> };
+      expect(oldestFind.matches[0]?.name).toBe("workspace.ts");
+      expect(oldestFind.matches[1]?.name).toBe("old_00.txt");
+
+      // 9. homeDir with maxDepth=1 reports max_depth honestly (Documents/Desktop have children)
+      const homeDepth1 = (await tool.execute({
+        action: "find",
+        path: "~",
+        query: "game",
+        maxDepth: 1,
+      }, {} as never)).output as { count: number; stoppedReason: string; truncated: boolean; depthTruncated?: boolean };
+      expect(homeDepth1.count).toBe(0);
+      expect(homeDepth1.stoppedReason).toBe("max_depth");
+      expect(homeDepth1.truncated).toBe(true);
+      expect(homeDepth1.depthTruncated).toBe(true);
+
+      // 10. list(sortBy="mtime") with maxResults cap returns stoppedReason="max_results" & truncated=true
+      const cappedList = (await tool.execute({
+        action: "list",
+        path: "self_repo/data/assistant/dreaming/reflections",
+        sortBy: "mtime",
+        maxResults: 2,
+      }, {} as never)).output as {
+        count: number;
+        truncated: boolean;
+        stoppedReason: string;
+        entries: Array<{ name: string }>;
+      };
+      expect(cappedList.count).toBe(2);
+      expect(cappedList.truncated).toBe(true);
+      expect(cappedList.stoppedReason).toBe("max_results");
+      expect(cappedList.entries.map((e) => e.name)).toEqual([
+        "2026-12-23_codex63.md",
+        "2026-12-23_antigravity.md",
+      ]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test("hard-blocks sensitive paths, outside-root escapes, and symlink escapes", async () => {
     const fx = makeTempFixture();
     try {
