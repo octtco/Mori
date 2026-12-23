@@ -7,6 +7,7 @@ import {
 import { classifyLocalSensitivity, type SideEffectLedger } from "../../../kernel/tool_gateway.ts";
 import type { BudgetCapMode, ExecutionState, ExecutorCapabilities, ToolExecutionRecord, ToolExecutionStatus, TraceRootKind } from "../../../types.ts";
 import type { ExternalExecutorUsage, TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
+import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import {
   AcpPromptStallError, AcpPromptTimeoutError, AcpRpcError, AcpStdioClient,
   type AcpMcpServerConfig, type AcpPermissionOption, type AcpPermissionRequest,
@@ -2735,7 +2736,7 @@ export class AcpExecutor implements TaskExecutor {
     agentConfig: ResolvedAcpAgentConfig,
     starting: StartingAcpAttempt,
     onFrame?: (event: AcpRawFrameEvent) => void,
-  ): Promise<{ pooled: PooledAcpSession; effectiveMode: AcpExecutionMode } | { aborted: true }> {
+  ): Promise<{ pooled: PooledAcpSession; effectiveMode: AcpExecutionMode; isNewSession: boolean } | { aborted: true }> {
     const workSessionId = request.workSession.id;
     const agentId = agentConfig.agentId;
     const existing = this.pool.get(workSessionId);
@@ -2744,7 +2745,7 @@ export class AcpExecutor implements TaskExecutor {
       if (!this.isAttemptStillAuthorized(starting, request)) return { aborted: true };
       if (onFrame) existing.client.setHandlers({ onFrame });
       const effectiveMode = this.computeEffectiveMode(Boolean(existing.worktree?.isolated), existing.agentConfig);
-      return { pooled: existing, effectiveMode };
+      return { pooled: existing, effectiveMode, isNewSession: false };
     }
     if (existing) {
       await this.evictSession(workSessionId, true);
@@ -2819,6 +2820,7 @@ export class AcpExecutor implements TaskExecutor {
 
       const mcpServers = this.config.mcpServers ?? [];
       let acpSessionId: string | null = null;
+      let isNewSession = false;
 
       if (request.externalConversationId && init.agentCapabilities?.loadSession !== false) {
         try {
@@ -2851,6 +2853,7 @@ export class AcpExecutor implements TaskExecutor {
       if (!acpSessionId) {
         const created = await client.newSession({ cwd: execCwd, mcpServers });
         acpSessionId = created.sessionId;
+        isNewSession = true;
         if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
       }
 
@@ -2907,7 +2910,7 @@ export class AcpExecutor implements TaskExecutor {
         ...(configWarnings.length > 0 ? { configWarnings } : {}),
       };
       this.pool.set(workSessionId, pooled);
-      return { pooled, effectiveMode };
+      return { pooled, effectiveMode, isNewSession };
     } catch (err) {
       if (!this.isAttemptStillAuthorized(starting, request)) {
         return await abortStartup();
@@ -2999,6 +3002,8 @@ export class AcpExecutor implements TaskExecutor {
         })
       : null;
     const onFrame = frameRecorder ? (ev: AcpRawFrameEvent) => frameRecorder.record(ev) : undefined;
+    let acpAgentsContractInjected = false;
+    let acpAgentsContractHash: string | null = null;
     const finalizeAcpTrace = (info: {
       status: "ok" | "error" | "aborted" | "paused";
       stopReason?: string | null;
@@ -3066,6 +3071,8 @@ export class AcpExecutor implements TaskExecutor {
             stopReason: info.stopReason ?? null,
             error: info.error ? info.error.slice(0, 300) : null,
             ...(info.pooled?.configWarnings?.length ? { configWarnings: info.pooled.configWarnings } : {}),
+            agentsContractInjected: acpAgentsContractInjected,
+            ...(acpAgentsContractHash ? { agentsContractHash: acpAgentsContractHash } : {}),
             worktree: wtInfo,
             ...(recSummary
               ? {
@@ -3097,6 +3104,7 @@ export class AcpExecutor implements TaskExecutor {
 
     let pooled: PooledAcpSession;
     let effectiveMode: AcpExecutionMode;
+    let isNewSession = false;
     try {
       const acquired = await this.acquireOrCreateSession(request, agentConfig, starting, onFrame);
       if ("aborted" in acquired) {
@@ -3105,6 +3113,7 @@ export class AcpExecutor implements TaskExecutor {
       }
       pooled = acquired.pooled;
       effectiveMode = acquired.effectiveMode;
+      isNewSession = acquired.isNewSession;
     } catch (err) {
       if (starting.cancelled || (request.isAuthorized && !request.isAuthorized())) {
         finalizeAcpTrace({ status: "aborted", stopReason: "cancelled_during_startup" });
@@ -3389,10 +3398,24 @@ export class AcpExecutor implements TaskExecutor {
     let stopReason = "unknown";
     let usage: ExternalExecutorUsage | undefined;
 
+    const acpPrompt = isNewSession
+      ? prependAcpAgentsContract(request.prompt, request.agentsContract)
+      : { prompt: request.prompt, injected: false, contractHash: null };
+    acpAgentsContractInjected = acpPrompt.injected;
+    acpAgentsContractHash = acpPrompt.contractHash;
+    if (acpPrompt.injected) {
+      onFrame?.({
+        direction: "meta",
+        eventKind: "agents_contract_injected",
+        method: "session/prompt",
+        payload: { contractHash: acpPrompt.contractHash },
+      });
+    }
+
     try {
       const promptRes = await pooled.client.prompt(
         pooled.acpSessionId,
-        [{ type: "text", text: request.prompt }],
+        [{ type: "text", text: acpPrompt.prompt }],
         {
           timeoutMs,
           softStallMs,

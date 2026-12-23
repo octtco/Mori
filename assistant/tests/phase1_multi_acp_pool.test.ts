@@ -10,7 +10,7 @@ import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "..
 import { AcpCapabilityStore } from "../src/agent/orchestration/acp_capability_store.ts";
 import { AcpExecutor, type AcpTaskExecutionResult } from "../src/agent/orchestration/executors/acp_executor.ts";
 import {
-  ALL_ACP_AGENT_IDS, buildAcpLaunchSpec, listAcpAgentPresets, probeAcpAgentStatus, resolveAcpBinary,
+  ALL_ACP_AGENT_IDS, buildAcpLaunchSpec, createDefaultAcpAgentProfile, listAcpAgentPresets, probeAcpAgentStatus, resolveAcpBinary,
 } from "../src/agent/orchestration/executors/acp_registry.ts";
 import { WorkExecutorRouter } from "../src/agent/orchestration/executors/executor_router.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
@@ -1151,6 +1151,79 @@ describe("Phase 1 — Multi-ACP Orchestration Pool & Capability Registry", () =>
       expect(rosterPrompt).toContain("node=mac-mini");
       expect(rosterPrompt).not.toContain("node=local");
     } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("AcpExecutor injects Alcor AGENTS.md contract on fresh session/new and skips duplication on reused pooled session", async () => {
+    const root = makeTempDir("pa-acp-agents-contract-");
+    const dataDir = path.join(root, "data");
+    const fakeHome = path.join(root, "home");
+    const logFile = path.join(root, "acp.jsonl");
+    const verFile = path.join(root, "codex.ver");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.writeFileSync(verFile, "codex-acp 3.1.0\n");
+
+    const mockCodex = createConfigurableMockAcpBinary({
+      dir: path.join(root, "bins"),
+      filename: "codex-acp",
+      agentLabel: "codex",
+      versionFile: verFile,
+      logFile,
+    });
+    const isolatedEnv: NodeJS.ProcessEnv = { HOME: fakeHome, PATH: "/usr/bin:/bin" };
+    const db = new KernelDatabase({ dataDir, migrationsDir });
+    const acpExecutor = new AcpExecutor({
+      env: isolatedEnv,
+      defaultCwd: root,
+      profiles: {
+        codex: {
+          ...createDefaultAcpAgentProfile("codex"),
+          binaryPath: mockCodex,
+          worktreeIsolation: false,
+          mode: "auto",
+        },
+      },
+    });
+    const workSession = db.createSession({ kind: "work", title: "ACP 契约注入测试" });
+    const agentsContract = "# Alcor ACP 覆盖契约\n- 先查证再改代码\n- 必须跑完单测再交付";
+
+    try {
+      const turn1 = await acpExecutor.execute({
+        workSession,
+        prompt: "任务目标：第一轮分析",
+        agentsContract,
+        dataClass: "public",
+        agentId: "codex",
+        cwd: root,
+      }) as AcpTaskExecutionResult;
+      expect(turn1.error).toBeUndefined();
+      expect(turn1.externalConversationId).toBeTruthy();
+
+      const turn2 = await acpExecutor.execute({
+        workSession,
+        prompt: "任务目标：第二轮跟进",
+        agentsContract,
+        dataClass: "public",
+        agentId: "codex",
+        cwd: root,
+        externalConversationId: turn1.externalConversationId,
+      }) as AcpTaskExecutionResult;
+      expect(turn2.error).toBeUndefined();
+      expect(turn2.externalConversationId).toBe(turn1.externalConversationId);
+
+      const prompts = readJsonl(logFile).filter((e) => e.event === "prompt_start");
+      expect(prompts).toHaveLength(2);
+      const p1 = String(prompts[0]!.promptText ?? "");
+      const p2 = String(prompts[1]!.promptText ?? "");
+      expect(p1).toContain("[ALCOR HOST EXECUTION CONTRACT — AGENTS.md]");
+      expect(p1).toContain("先查证再改代码");
+      expect(p1).toContain("任务目标：第一轮分析");
+      expect(p2).not.toContain("[ALCOR HOST EXECUTION CONTRACT — AGENTS.md]");
+      expect(p2).toBe("任务目标：第二轮跟进");
+    } finally {
+      await acpExecutor.dispose();
       db.close();
       fs.rmSync(root, { recursive: true, force: true });
     }

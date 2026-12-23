@@ -70,6 +70,8 @@ export interface TaskExecutionRequest {
   worktreePath?: string | null;
   attemptId?: string;
   requireHardBudgetCap?: boolean;
+  /** Host-owned AGENTS.md contract injected on fresh external ACP sessions to override repo defaults when conflicting. */
+  agentsContract?: string;
   /** Synchronous authorization check (taskRevision + attemptId + active status) invoked before dispatching external prompts. */
   isAuthorized?: () => boolean;
   onProgress?: (event: { textDelta?: string; thoughtDelta?: string; toolName?: string; stepState?: string; conversationId?: string }) => void;

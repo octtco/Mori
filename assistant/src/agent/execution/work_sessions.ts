@@ -2116,6 +2116,15 @@ export class WorkSessionManager {
         progressEmitTimer.unref?.();
       }
     };
+    let agentsContract: string | undefined;
+    if (target.isExternal && this.identity) {
+      try {
+        const rawAgentsMd = this.identity.read("AGENTS.md").trim();
+        if (rawAgentsMd) agentsContract = rawAgentsMd;
+      } catch {
+        // Non-fatal: continue external ACP dispatch even if AGENTS.md cannot be read.
+      }
+    }
     const attemptStartedAtMs = Date.now();
     let result: ExtendedTaskExecutionResult;
     try {
@@ -2124,6 +2133,7 @@ export class WorkSessionManager {
         () => this.executor.execute({
           workSession: this.db.getSession(workSessionId)!,
           prompt,
+          ...(agentsContract ? { agentsContract } : {}),
           dataClass,
           allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
           targetDeviceId: nodeId !== "local" ? nodeId : undefined,

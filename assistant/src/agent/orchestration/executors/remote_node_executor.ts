@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { BudgetCapMode, ExecutorCapabilities, NodeExecutionPolicy, WorkHandoffContext } from "../../../types.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
+import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import { getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
 import type { TraceStore } from "../../observability/trace_store.ts";
 import type { DeviceNodeHub } from "../device_node_hub.ts";
@@ -244,6 +245,10 @@ export class RemoteNodeExecutor implements TaskExecutor {
     };
 
     try {
+      const existingExtConvId = request.externalConversationId ?? spec.externalConversationId ?? null;
+      const remotePrompt = !existingExtConvId
+        ? prependAcpAgentsContract(request.prompt, request.agentsContract)
+        : { prompt: request.prompt, injected: false, contractHash: null };
       const outcome = await this.hub.dispatchTask(
         route.targetNodeId,
         {
@@ -251,12 +256,12 @@ export class RemoteNodeExecutor implements TaskExecutor {
           workSessionId,
           ...(request.attemptId ? { attemptId: request.attemptId } : {}),
           title: request.workSession.title,
-          prompt: request.prompt,
+          prompt: remotePrompt.prompt,
           dataClass: request.dataClass,
           allowRestrictedModelEgress: allowRestrictedRemote,
           ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
           ...(request.cwd ?? spec.cwd ? { cwd: request.cwd ?? spec.cwd } : {}),
-          externalConversationId: request.externalConversationId ?? spec.externalConversationId ?? null,
+          externalConversationId: existingExtConvId,
           worktreePath: request.worktreePath ?? spec.worktreePath ?? null,
           handoffContext: request.handoffContext ?? spec.handoffContext ?? null,
         },
