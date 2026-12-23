@@ -109,6 +109,36 @@ export class SideChatManager {
     return side;
   }
 
+  public deleteSideChat(id: string): { deleted: true; sessionId: string; parentSessionId: string } {
+    const trimmed = id.trim();
+    const side = this.getSideChat(trimmed);
+    if (!side) throw new Error("Side chat not found.");
+    const primary = this.db.getOrCreatePrimaryBotSession();
+    if (side.sessionId === primary.id || side.sessionId === side.parentSessionId) {
+      throw new Error("Cannot delete primary conversation.");
+    }
+
+    this.runtime.abortSession(side.sessionId);
+    this.pendingLlmTitles.delete(side.sessionId);
+    this.inFlightTitleTasks.delete(side.sessionId);
+    this.inFlightDistills.delete(side.sessionId);
+
+    const objectId = `side:${side.sessionId}`;
+    this.db.raw.transaction(() => {
+      this.db.raw.query("DELETE FROM learning_outbox WHERE session_id = ?").run(side.sessionId);
+      this.db.raw.query("DELETE FROM object_registry WHERE object_id = ?").run(objectId);
+      this.db.raw.query("DELETE FROM side_chats WHERE session_id = ?").run(side.sessionId);
+      this.db.raw.query("DELETE FROM sessions WHERE id = ?").run(side.sessionId);
+    })();
+
+    this.runtime.emit({
+      type: "side_chat.deleted",
+      sessionId: side.sessionId,
+      parentSessionId: side.parentSessionId,
+    });
+    return { deleted: true, sessionId: side.sessionId, parentSessionId: side.parentSessionId };
+  }
+
   public autoTitleFromFirstMessage(sessionId: string, userContent: string, dataClass: StoredDataClass, isSystemContinuation = false): SideChatRecord | null {
     const trimmed = userContent.trim();
     if (!trimmed || isSystemContinuation) return null;

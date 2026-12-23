@@ -1138,6 +1138,7 @@ export type RuntimeEvent = (
   | { type: "tool.completed"; sessionId: string; messageId: string; callId: string; toolName: string; status: string; detail?: string; approval?: ApprovalRequestRecord }
   | { type: "identity.updated"; botId?: string; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
+  | { type: "side_chat.deleted"; sessionId: string; parentSessionId: string }
   | { type: "inbox.updated"; botId?: string; approvalId: string }
   | { type: "work.updated"; sessionId: string; status: SessionStatus; factCard?: StructuredFactCard }
   | { type: "device.updated"; nodeId: string; online: boolean; label?: string; platform?: DevicePlatform; reason?: string }

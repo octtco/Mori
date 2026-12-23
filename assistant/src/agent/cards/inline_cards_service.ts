@@ -34,8 +34,9 @@ export type CardRecordsMap = Record<string, CardState>;
  */
 export const INLINE_CARDS_PROMPT_SECTION = [
   "[INLINE SEMANTIC CARDS & MERMAID DIAGRAMS]",
-  "Alcor 已内置离线 IntelligentUI（`simple-intelligent-ui`）`<card>` 与 Mermaid 渲染器；提及 intelligentui/卡片即指本内置能力，勿联网查外部项目，勿用 ` ```text `/ASCII 冒充卡片。结构化指标、架构/流程、对比、进度、清单或交互选项用 `<card>` / ` ```mermaid `，日常闲聊优先纯文本。",
-  "- `<card title=\"…\" subtitle=\"…\" badge=\"…\" tone=\"info|success|warning|danger\">` 内含 Markdown 与 `<stat>`/`<badge>`/`<item>`/`<progress>`/`<share>`/`<trend>`/`<bars>`/`<timeline>`/`<callout>`/`<columns>`/`<details>`/`<tabs>`/`<checklist>`/`<flashcards>`；交互 `<input>`/`<choice options=\"A|B\">`/`<date>`/`<time>`/`<toggle>`/`<slider>`/`<rating>`/`<button primary submit action=\"…\">`（支持 `<calc>`/`{expr}`/`<when>`；单 `<choice>` 无按钮点选即答）。",
+  "Alcor 已内置离线 IntelligentUI（`simple-intelligent-ui`）`<card>` 与 Mermaid 渲染器；提及 intelligentui/卡片即指本内置能力，勿联网查外部项目，勿用 ` ```text `/ASCII 冒充卡片。",
+  "- **严格克制使用（默认纯 Markdown）**：普通清单、要点总结、复盘汇报、状态说明、问答整理与文字对比一律直接用纯正文 Markdown（列表/表格），**不要套 `<card>`**。",
+  "- **仅在纯文本无法替代时使用 `<card>`**：① 需要用户点选/填写/调节的交互（`<choice>`/`<input>`/`<slider>`/`<toggle>`/`<date>`/`<checklist>`/`<button submit>`）；② 真正的量化数据图表（`<bars>`/`<trend>`/`<share>`/多指标 `<stat>` 组）；③ 复杂架构或流程图用 ` ```mermaid `。",
   "- 完整组件或 Mermaid 语法先调用只读工具 `card_authoring_guide`（`kind: \"cards\" | \"mermaid\"`）。",
 ].join("\n");
 

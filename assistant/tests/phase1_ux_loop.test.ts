@@ -277,4 +277,34 @@ describe("side-chat instant creation and anti-duplicate distill", () => {
     expect(requests).toHaveLength(2);
     expect(db.listMessages(sessionId).filter((m) => m.metadata.sideChatDistillation)).toHaveLength(2);
   });
+
+  test("deleting a side chat removes only that side chat and its messages while preserving main and sibling chats", () => {
+    const { sideChats, db, sessionId, events } = fixture();
+    db.insertMessage({ sessionId, role: "user", content: "主对话保留内容" });
+    const target = sideChats.createSideChat({ parentSessionId: sessionId, topic: "要删的旁聊" });
+    const sibling = sideChats.createSideChat({ parentSessionId: sessionId, topic: "保留的旁聊" });
+    db.insertMessage({ sessionId: target.sessionId, role: "user", content: "待删消息" });
+    db.insertMessage({ sessionId: sibling.sessionId, role: "user", content: "兄弟旁聊消息" });
+
+    const res = sideChats.deleteSideChat(target.sessionId);
+    expect(res).toEqual({ deleted: true, sessionId: target.sessionId, parentSessionId: sessionId });
+    expect(sideChats.getSideChat(target.sessionId)).toBeNull();
+    expect(db.getSession(target.sessionId)).toBeNull();
+    expect(db.listMessages(target.sessionId)).toHaveLength(0);
+
+    // Main chat and sibling side chat remain completely intact.
+    expect(db.listMessages(sessionId).some((m) => m.content === "主对话保留内容")).toBe(true);
+    expect(sideChats.getSideChat(sibling.sessionId)?.topic).toBe("保留的旁聊");
+    expect(db.listMessages(sibling.sessionId)).toHaveLength(1);
+
+    expect(events.filter((e) => e.type === "side_chat.deleted").at(-1)).toMatchObject({
+      type: "side_chat.deleted",
+      sessionId: target.sessionId,
+      parentSessionId: sessionId,
+    });
+
+    // Primary chat or non-existent IDs cannot be deleted.
+    expect(() => sideChats.deleteSideChat(sessionId)).toThrow();
+    expect(() => sideChats.deleteSideChat("sess_nonexistent")).toThrow();
+  });
 });

@@ -781,6 +781,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       cognitiveIndex.invalidateSupersededSources(event.messageIds.map((id) => `message:${id}`));
       segmentedContext.invalidateBlocksForMessages(event.sessionId, event.messageIds, "messages_superseded");
       segmentedContext.invalidateWorkingStateForMessages(event.sessionId, event.messageIds, "messages_superseded");
+    } else if (event.type === "side_chat.deleted") {
+      cognitiveIndex.removeSessionMessageIndexes(event.sessionId);
     }
   });
 

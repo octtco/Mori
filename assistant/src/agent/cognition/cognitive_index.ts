@@ -560,6 +560,11 @@ export class CognitiveIndex {
     this.verifiedCompleteRowId = 0;
   }
 
+  public removeSessionMessageIndexes(sessionId: string): void {
+    this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'message' AND session_id = ?").run(sessionId);
+    this.verifiedCompleteRowId = 0;
+  }
+
   /**
    * Resumable incremental message lexical backfill (`state.json` cursor + completion marker).
    * Ensures upgraded databases index all historical committed messages without losing pre-upgrade records.

@@ -477,6 +477,12 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   }
   if (p === "/api/side-chats" && m === "GET") return json({ sideChats: deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined) });
   if (p === "/api/side-chats" && m === "POST") return json({ sideChat: deps.sideChats.createSideChat(await readJson(req)) }, 201);
+  const singleSide = /^\/api\/side-chats\/([^/]+)$/.exec(p);
+  if (singleSide && m === "DELETE") {
+    const id = decodeURIComponent(singleSide[1]!);
+    if (!deps.sideChats.getSideChat(id)) return err("Side chat not found", 404);
+    return json(deps.sideChats.deleteSideChat(id));
+  }
   const takeaway = /^\/api\/side-chats\/([^/]+)\/(preview|bring-back)$/.exec(p);
   if (takeaway && m === "POST") {
     const id = decodeURIComponent(takeaway[1]!);
