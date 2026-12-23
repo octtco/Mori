@@ -1094,14 +1094,24 @@ describe("DreamingService — Zero-Write Fingerprint Discipline with UX Episodes
 
       const filesAfterR3 = fs.readdirSync(reportsDir).length;
       const stateAfterR3 = h.db.getState("dreaming_state_v1");
+      const auditCountBeforeR4 = h.db.listAuditEvents(500).length;
+      const traceRunsBeforeR4 = h.traceQueries.findTraces({ limit: 500 }).length;
+      const mainWalPath = `${path.join(h.dataDir, "assistant.sqlite")}-wal`;
+      const traceWalPath = `${h.traceStore.getHealth().sidecarPath}-wal`;
+      const mainWalSizeBeforeR4 = fs.existsSync(mainWalPath) ? fs.statSync(mainWalPath).size : 0;
+      const traceWalSizeBeforeR4 = fs.existsSync(traceWalPath) ? fs.statSync(traceWalPath).size : 0;
 
       // 4) Follow-up run 5h later with NO new activity -> MUST skip via unchanged_fingerprint
-      // (confirming dreaming_ux_reflection turn_trace & dreaming.completed audit cause ZERO self-loop!).
+      // (confirming dreaming_ux_reflection turn_trace & dreaming.completed audit cause ZERO self-loop & 0 SQLite/trace/audit writes!).
       const r4 = await h.dreaming.runDream({ now: new Date(t3.getTime() + 5 * 3_600_000) });
       expect(r4.ran).toBe(false);
       expect(r4.skippedReason).toBe("unchanged_fingerprint");
       expect(fs.readdirSync(reportsDir).length).toBe(filesAfterR3);
       expect(h.db.getState("dreaming_state_v1")).toBe(stateAfterR3);
+      expect(h.db.listAuditEvents(500).length).toBe(auditCountBeforeR4);
+      expect(h.traceQueries.findTraces({ limit: 500 }).length).toBe(traceRunsBeforeR4);
+      expect(fs.existsSync(mainWalPath) ? fs.statSync(mainWalPath).size : 0).toBe(mainWalSizeBeforeR4);
+      expect(fs.existsSync(traceWalPath) ? fs.statSync(traceWalPath).size : 0).toBe(traceWalSizeBeforeR4);
       expect(providerCalls).toBe(1);
     } finally {
       h.cleanup();

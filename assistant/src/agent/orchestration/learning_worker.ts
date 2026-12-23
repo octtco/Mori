@@ -369,33 +369,45 @@ export class LearningWorker {
   public wakeBudgetDeferredEvents(nowDate: Date = new Date()): number {
     const nowIso = nowDate.toISOString();
     const cutoff24hIso = new Date(nowDate.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+    // Read-only pre-check first so zero-match calls incur 0 SQLite WAL writes/transactions.
     const candidates = this.db.raw
       .query<
         { event_id: string; status: string; next_run_at: string; last_error: string | null; updated_at: string },
-        [string, string]
+        [string, string, string]
       >(
         `SELECT event_id, status, next_run_at, last_error, updated_at
          FROM learning_outbox
-         WHERE (status IN ('pending', 'failed') AND next_run_at > ?)
+         WHERE (status IN ('pending', 'failed') AND next_run_at > ? AND (lease_until IS NULL OR lease_until <= ?))
             OR (status = 'dead_letter' AND updated_at >= ?)`,
       )
-      .all(nowIso, cutoff24hIso);
+      .all(nowIso, nowIso, cutoff24hIso);
 
     const toWake = candidates.filter((row) => row.last_error != null && isBudgetExceededError(row.last_error));
     if (toWake.length === 0) return 0;
 
     let woken = 0;
     this.db.raw.transaction(() => {
+      // Atomic CAS WHERE guards ensure we never clobber an event that completed or was leased concurrently.
       const wakeDeferredStmt = this.db.raw.query(
-        "UPDATE learning_outbox SET status = 'pending', next_run_at = ?, lease_until = NULL, updated_at = ? WHERE event_id = ?",
+        `UPDATE learning_outbox
+         SET status = 'pending', next_run_at = ?, lease_until = NULL, updated_at = ?
+         WHERE event_id = ?
+           AND status IN ('pending', 'failed')
+           AND next_run_at > ?
+           AND (lease_until IS NULL OR lease_until <= ?)`,
       );
       const reviveDeadLetterStmt = this.db.raw.query(
-        "UPDATE learning_outbox SET status = 'pending', retry_count = 0, next_run_at = ?, lease_until = NULL, updated_at = ? WHERE event_id = ?",
+        `UPDATE learning_outbox
+         SET status = 'pending', retry_count = 0, next_run_at = ?, lease_until = NULL, updated_at = ?
+         WHERE event_id = ?
+           AND status = 'dead_letter'
+           AND updated_at >= ?`,
       );
       for (const row of toWake) {
         const res = row.status === "dead_letter"
-          ? reviveDeadLetterStmt.run(nowIso, nowIso, row.event_id)
-          : wakeDeferredStmt.run(nowIso, nowIso, row.event_id);
+          ? reviveDeadLetterStmt.run(nowIso, nowIso, row.event_id, cutoff24hIso)
+          : wakeDeferredStmt.run(nowIso, nowIso, row.event_id, nowIso, nowIso);
         woken += res.changes;
       }
     })();

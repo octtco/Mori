@@ -672,5 +672,95 @@ describe("Daily Reflection P1 Fix #4 — 15m / 4k cold-clear window + Recent Act
     await app.runtime.sendMessage({ sessionId: sc1.sessionId, content: "继续看旁聊细节", userAuthored: true }).completion;
     expect(requests).toHaveLength(2);
     expect(requests[1]!.messages.at(-1)!.content).not.toContain("[RECENT SIDE CHATS]");
+
+    // P0-1: non-sk-* credentials (GitHub PAT, AWS key, Bearer token) must NEVER leak via side-chat hint
+    const scGhp = app.sideChats.createSideChat({ parentSessionId: main.id, topic: "GHTokenCheck" });
+    app.db.insertMessage({ sessionId: scGhp.sessionId, role: "user", content: "token ghp_1234567890abcdef1234567890abcdef1234", dataClass: "personal" });
+    const scAws = app.sideChats.createSideChat({ parentSessionId: main.id, topic: "AKIAIOSFODNN7EXAMPLE" });
+    app.db.insertMessage({ sessionId: scAws.sessionId, role: "user", content: "aws check", dataClass: "personal" });
+    const scBearer = app.sideChats.createSideChat({ parentSessionId: main.id, topic: "AuthCheck" });
+    app.db.insertMessage({ sessionId: scBearer.sessionId, role: "user", content: "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def", dataClass: "personal" });
+    const hintAfterCreds = buildRecentActiveSideChatHint(app.db, main);
+    expect(hintAfterCreds?.text ?? "").not.toContain("ghp_");
+    expect(hintAfterCreds?.text ?? "").not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(hintAfterCreds?.text ?? "").not.toContain("Bearer");
+
+    // P1-1: non-primary bot session must NOT receive [RECENT SIDE CHATS]
+    const nonPrimaryBot = app.db.createSession({ kind: "bot", title: "Secondary Bot", channel: "web" });
+    const childOfSecondary = app.sideChats.createSideChat({ parentSessionId: nonPrimaryBot.id, topic: "非主聊旁聊" });
+    app.db.insertMessage({ sessionId: childOfSecondary.sessionId, role: "user", content: "二级测试", dataClass: "personal" });
+    expect(buildRecentActiveSideChatHint(app.db, nonPrimaryBot)).toBeNull();
+
+    // P0-2: cross-turn snapshot replay MUST drop persisted [RECENT SIDE CHATS] if that side chat later gets a restricted message or is archived/distilled
+    app.db.insertMessage({ sessionId: sc1.sessionId, role: "user", content: "POST_PROMOTION_RESTRICTED_DATA", dataClass: "restricted" });
+    await app.runtime.sendMessage({ sessionId: main.id, content: "下一轮再问一个问题", userAuthored: true }).completion;
+    expect(requests).toHaveLength(3);
+    const turn3ItemsText = JSON.stringify(requests[2]!.items ?? requests[2]!.messages);
+    expect(turn3ItemsText).not.toContain("日历时区排查");
+    expect(turn3ItemsText).not.toContain("POST_PROMOTION_RESTRICTED_DATA");
+  });
+
+  test("P1-2 & P1-3: calendar_create_event propagates isAllDay & wakeBudgetDeferredEvents respects active lease CAS guard", async () => {
+    // Verify Swift helper & JXA creation paths propagate isAllDay
+    const swiftSrc = fs.readFileSync(
+      path.join(import.meta.dir, "..", "src", "agent", "tools", "macos_pim_helper.swift"),
+      "utf8",
+    );
+    expect(swiftSrc).toContain("let isAllDay: Bool?");
+    expect(swiftSrc).toContain("ev.isAllDay = input.isAllDay ?? false");
+
+    const backend = new InMemoryPimBackend();
+    const tools = createPimTools(backend);
+    const createTool = tools.find((t) => t.descriptor.name === "calendar_create_event")!;
+    const created = (await createTool.execute(
+      {
+        title: "年假全天",
+        startIso: "2026-12-24T00:00:00+08:00",
+        endIso: "2026-12-24T23:59:59+08:00",
+        isAllDay: true,
+      },
+      {
+        sessionId: "sess_test",
+        messageId: "msg_test",
+        contextDataClass: "personal",
+        channelDataScope: "full_trust",
+        idempotencyKey: "k_allday_1",
+      },
+    )).output as { isAllDay?: boolean; title: string };
+    expect(created.title).toBe("年假全天");
+    expect(created.isAllDay).toBe(true);
+
+    // P1-3: wakeBudgetDeferredEvents must NOT clobber an actively leased event
+    const dataDir = makeTempDir("alcor-wake-cas-");
+    const app = bootstrapAssistant(
+      loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}),
+      { disableHttpServer: true, secretStore: new LocalFileSecretStore(path.join(dataDir, "s.json")), env: { ASSISTANT_PIM_BACKEND: "memory" } },
+    );
+    try {
+      const now = new Date();
+      const futureIso = new Date(now.getTime() + 3_600_000).toISOString();
+      const leaseFutureIso = new Date(now.getTime() + 600_000).toISOString();
+      const primary = app.db.getOrCreatePrimaryBotSession();
+      const leasedEv = app.db.enqueueLearningEvent({
+        eventType: "turn_learning_extract",
+        idempotencyKey: "wake_cas_leased_1",
+        sessionId: primary.id,
+        sourceRefs: [],
+        payload: {},
+      }).event;
+      app.db.raw.query(
+        "UPDATE learning_outbox SET status = 'failed', retry_count = 1, next_run_at = ?, lease_until = ?, last_error = 'BUDGET_EXCEEDED: research pool' WHERE event_id = ?",
+      ).run(futureIso, leaseFutureIso, leasedEv.eventId);
+
+      const woken = app.learningWorker.wakeBudgetDeferredEvents(now);
+      expect(woken).toBe(0);
+      const row = app.db.raw.query<{ status: string; lease_until: string | null }, [string]>(
+        "SELECT status, lease_until FROM learning_outbox WHERE event_id = ?",
+      ).get(leasedEv.eventId);
+      expect(row?.status).toBe("failed");
+      expect(row?.lease_until).toBe(leaseFutureIso);
+    } finally {
+      await app.shutdown();
+    }
   });
 });

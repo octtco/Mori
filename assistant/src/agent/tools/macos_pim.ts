@@ -443,7 +443,7 @@ export class MacOSPimBackend implements PimBackend {
     return this.withEventKitOrJxaFallback(
       () => this.runEventKit<CalendarEventItem>("create_event", { inputJson: normalized, sideEffect: true }),
       () => {
-        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),req=(p.calendarName||"").trim(),useDef=!req||req.toLowerCase()==="default"||req==="默认";let c=null;if(useDef){c=app.calendars()[0];}else{const cs=app.calendars.whose({name:req})();c=cs.length?cs[0]:null;if(!c){const avail=app.calendars().map(x=>x.name()).join(", ");throw new Error("Calendar '"+req+"' not found. Available calendars: "+avail);}}if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,isAllDay:typeof ev.alldayEvent==="function"?Boolean(ev.alldayEvent()):false,notes:p.notes||""});}`;
+        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),req=(p.calendarName||"").trim(),useDef=!req||req.toLowerCase()==="default"||req==="默认";let c=null;if(useDef){c=app.calendars()[0];}else{const cs=app.calendars.whose({name:req})();c=cs.length?cs[0]:null;if(!c){const avail=app.calendars().map(x=>x.name()).join(", ");throw new Error("Calendar '"+req+"' not found. Available calendars: "+avail);}}if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),alldayEvent:Boolean(p.isAllDay),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,isAllDay:typeof ev.alldayEvent==="function"?Boolean(ev.alldayEvent()):Boolean(p.isAllDay),notes:p.notes||""});}`;
         return this.runJxa<CalendarEventItem>(script, [JSON.stringify(normalized)], { sideEffect: true });
       },
     );
@@ -584,7 +584,7 @@ export function createPimTools(
     {
       descriptor: {
         name: "calendar_create_event", description: "在用户本机日历中创建新日程（默认免审批直接执行，可在隐私与权限中调整）。",
-        parameters: { type: "object", properties: { calendarName: { type: "string", minLength: 1, maxLength: 80, description: "可选目标日历名；省略或填\"默认\"/\"default\"则写入系统默认日历；显式指定不存在的日历名会报错并返回可用列表。" }, title: { type: "string", minLength: 1, maxLength: 160 }, startIso: { type: "string", minLength: 10, description: "ISO-8601 开始时间（推荐带时区偏移如 2026-12-20T18:00:00+08:00，无时区按本机时区解析）。" }, endIso: { type: "string", minLength: 10, description: "ISO-8601 结束时间（推荐带时区偏移如 2026-12-20T19:00:00+08:00，无时区按本机时区解析）。" }, notes: { type: "string", maxLength: 600 } }, required: ["title", "startIso", "endIso"], additionalProperties: false },
+        parameters: { type: "object", properties: { calendarName: { type: "string", minLength: 1, maxLength: 80, description: "可选目标日历名；省略或填\"默认\"/\"default\"则写入系统默认日历；显式指定不存在的日历名会报错并返回可用列表。" }, title: { type: "string", minLength: 1, maxLength: 160 }, startIso: { type: "string", minLength: 10, description: "ISO-8601 开始时间（推荐带时区偏移如 2026-12-20T18:00:00+08:00，无时区按本机时区解析）。" }, endIso: { type: "string", minLength: 10, description: "ISO-8601 结束时间（推荐带时区偏移如 2026-12-20T19:00:00+08:00，无时区按本机时区解析）。" }, isAllDay: { type: "boolean", description: "可选：是否为全天事件（默认 false）。" }, notes: { type: "string", maxLength: 600 } }, required: ["title", "startIso", "endIso"], additionalProperties: false },
         defaultPermission: "scoped", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
       },
       checkScope() {
@@ -598,8 +598,9 @@ export function createPimTools(
         const calendarName = typeof args.calendarName === "string" ? args.calendarName : undefined;
         const title = String(args.title);
         const notes = typeof args.notes === "string" ? args.notes : undefined;
+        const isAllDay = typeof args.isAllDay === "boolean" ? args.isAllDay : undefined;
         assertRemotePimAllowed(backend, ctx, [title, notes, calendarName]);
-        return { output: await backend.createCalendarEvent({ calendarName, title, startIso: normalizeLocalIsoTimestamp(String(args.startIso)), endIso: normalizeLocalIsoTimestamp(String(args.endIso)), notes }), dataClass: "personal" };
+        return { output: await backend.createCalendarEvent({ calendarName, title, startIso: normalizeLocalIsoTimestamp(String(args.startIso)), endIso: normalizeLocalIsoTimestamp(String(args.endIso)), ...(isAllDay !== undefined ? { isAllDay } : {}), notes }), dataClass: "personal" };
       },
     },
   ];

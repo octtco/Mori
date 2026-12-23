@@ -54,6 +54,7 @@ struct CreateEventInput: Decodable {
     let title: String
     let startIso: String
     let endIso: String
+    let isAllDay: Bool?
     let notes: String?
 }
 
@@ -347,6 +348,7 @@ case "create_event":
     ev.title = input.title
     ev.startDate = startDate
     ev.endDate = endDate
+    ev.isAllDay = input.isAllDay ?? false
     ev.notes = input.notes ?? ""
     do {
         try store.save(ev, span: .thisEvent, commit: true)

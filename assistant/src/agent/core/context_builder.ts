@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
-import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type {
   ChannelDataScope, ContextManifest, ContextManifestDynamicBlock, ContextManifestMemoryCandidate,
   ContextManifestRuleCandidate, MessageImageAttachment, MessageRecord, ModelConversationItem, ModelInputMessage,
@@ -304,13 +304,37 @@ export function parsePersistedTurnContextSnapshot(raw: unknown): PersistedTurnCo
   };
 }
 
+function isSideChatStillEligibleForMainReplay(db: KernelDatabase, sessionId: string): boolean {
+  try {
+    const row = db.raw
+      .query<{ status: string; data_class: string }, [string]>(
+        `SELECT sc.status, s.data_class
+         FROM side_chats sc
+         JOIN sessions s ON s.id = sc.session_id
+         WHERE sc.session_id = ?
+         LIMIT 1`,
+      )
+      .get(sessionId);
+    if (!row) return true; // Not a side-chat session.
+    if (row.status !== "active" || row.data_class === "restricted") return false;
+    const hasRestrictedMsg = db.raw
+      .query<{ found: number }, [string]>(
+        "SELECT 1 AS found FROM messages WHERE session_id = ? AND data_class = 'restricted' LIMIT 1",
+      )
+      .get(sessionId);
+    return !hasRestrictedMsg;
+  } catch {
+    return false;
+  }
+}
+
 function isTurnContextSnapshotSafeToReplay(
   db: KernelDatabase,
   snap: PersistedTurnContextSnapshot,
   scope: ChannelDataScope,
 ): boolean {
   if (scope === "public_only" && snap.dataClass !== "public") return false;
-  if (detectInlineSecretPattern([snap.envelope])) return false;
+  if (detectInlineSecretPattern([snap.envelope]) || classifyLocalSensitivity(snap.envelope).level === "secret") return false;
   const { revokedItems, revokedSources } = loadRevocationSets(db.dataDir);
   if (snap.cognitiveIds?.length && revokedItems.size > 0) {
     for (const id of snap.cognitiveIds) {
@@ -324,6 +348,12 @@ function isTurnContextSnapshotSafeToReplay(
         const msgId = ref.slice("message:".length);
         const referenced = db.getMessage(msgId);
         if (!referenced || referenced.metadata.superseded === true) return false;
+        if (referenced.dataClass === "restricted") return false;
+        if (scope === "public_only" && referenced.dataClass !== "public") return false;
+        if (!isSideChatStillEligibleForMainReplay(db, referenced.sessionId)) return false;
+      } else if (ref.startsWith("session:")) {
+        const sessId = ref.slice("session:".length);
+        if (!isSideChatStillEligibleForMainReplay(db, sessId)) return false;
       }
     }
   }
@@ -616,14 +646,10 @@ export function buildRecentActiveSideChatHint(
   session: SessionRecord,
   nowMs: number = Date.now(),
 ): { text: string; sourceRefs: TraceBlobSourceRef[] } | null {
-  if (session.kind !== "bot" || session.channel === "web_sidechat" || session.dataClass === "restricted") {
+  if (!isSessionEligibleForDreamNotices(session, db)) {
     return null;
   }
   try {
-    const selfIsSide = db.raw
-      .query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE session_id = ? LIMIT 1")
-      .get(session.id);
-    if (selfIsSide) return null;
 
     const cutoffIso = new Date(nowMs - RECENT_ACTIVE_SIDE_CHAT_WINDOW_MS).toISOString();
     const rows = db.raw
@@ -670,13 +696,13 @@ export function buildRecentActiveSideChatHint(
       if (entries.length >= RECENT_ACTIVE_SIDE_CHAT_MAX_ITEMS) break;
       const latestMsg = latestMsgStmt.get(row.session_id);
       const rawTitle = (row.topic || row.session_title || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
-      if (!rawTitle || detectInlineSecretPattern([rawTitle])) continue;
+      if (!rawTitle || detectInlineSecretPattern([rawTitle]) || classifyLocalSensitivity(rawTitle).level === "secret") continue;
       if (!latestMsg && /^(?:新旁聊|new side chat)$/i.test(rawTitle)) continue;
 
       const cleanPreview = latestMsg
         ? latestMsg.content.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim()
         : "";
-      if (cleanPreview && detectInlineSecretPattern([cleanPreview])) continue;
+      if (cleanPreview && (detectInlineSecretPattern([cleanPreview]) || classifyLocalSensitivity(cleanPreview).level === "secret")) continue;
 
       const titleChars = Array.from(rawTitle);
       const shortTitle = titleChars.length > 18 ? `${titleChars.slice(0, 17).join("")}…` : rawTitle;
@@ -875,7 +901,7 @@ export function collectDynamicTurnContext(params: {
         pushBlock("dream_notices", dreamBlock, "personal", { deduplicatable: false });
       }
     }
-    if (session.kind === "bot" && session.channel !== "web_sidechat") {
+    if (isSessionEligibleForDreamNotices(session, db)) {
       const sideHint = buildRecentActiveSideChatHint(db, session);
       if (sideHint) {
         sourceRefs.push(...sideHint.sourceRefs);
