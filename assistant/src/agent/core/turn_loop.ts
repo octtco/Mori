@@ -332,6 +332,24 @@ function isSystemSyntheticMessage(msg: Pick<MessageRecord, "content" | "metadata
   if (msg.metadata.userAuthored === true) return false;
   return msg.content.trim().startsWith("[系统通知：");
 }
+const LOW_SIGNAL_ACK_ZH_RE = /^(?:可以|好|好的|好呀|好哦|好哒|嗯|嗯嗯|哦|哦哦|行|行的|收到|谢谢|感谢|厉害|这么厉害|牛|赞|明白|了解)$/;
+const LOW_SIGNAL_ACK_EN_RE = /^(?:ok|okay|yes|yep|yeah|yup|sure|thanks|thx|ty|cool|nice|great)$/;
+const LOW_SIGNAL_CORRECTION_RE = /(?:不|别|错|改|换|停|算了|取消|忘|删|重来|不对|不是|\bno\b|\bnot\b|\bstop\b|\bwrong\b|\bcancel\b|\bnever\b)/i;
+
+/**
+ * Returns true for ultra-short pure acknowledgements / chitchat (e.g. `"可以"`, `"这么厉害"`, `"ok"`, `"thanks"`)
+ * without correction keywords so background learning stops wasting 0%-cache calls on pure acks.
+ */
+export function isLowSignalAckForLearning(content: string): boolean {
+  const stripped = content
+    .trim()
+    .replace(/^[\s.,!?。，！？~～…、]+|[\s.,!?。，！？~～…、]+$/g, "");
+  if (!stripped) return true;
+  if (LOW_SIGNAL_CORRECTION_RE.test(stripped)) return false;
+  if (LOW_SIGNAL_ACK_EN_RE.test(stripped.toLowerCase())) return true;
+  return Array.from(stripped).length <= 4 && LOW_SIGNAL_ACK_ZH_RE.test(stripped);
+}
+
 function isMessageStructurallyEligibleForLearning(msg: Pick<MessageRecord, "role" | "content" | "dataClass" | "metadata">): boolean {
   if (msg.role !== "user") return false;
   if (msg.dataClass === "restricted") return false;
@@ -780,6 +798,7 @@ export class AssistantRuntime {
                 if (!isMessageStructurallyEligibleForLearning(m)) return false;
                 // F09: Require explicit `learningEligible === true`; missing or false (disabled-period/legacy) NEVER enters compaction targets!
                 if (m.metadata.learningEligible !== true) return false;
+                if (!m.metadata.images?.length && isLowSignalAckForLearning(m.content)) return false;
                 return true;
               })
               .map((m) => `message:${m.id}`)
@@ -1531,11 +1550,13 @@ export class AssistantRuntime {
       for (let i = 0; i < learningCandidates.length; i += 1) {
         let candidateMsg = learningCandidates[i]!;
         const blockedByUntrusted = untrustedTurn && i > 0;
+        const lowSignalAck = !candidateMsg.metadata.images?.length && isLowSignalAckForLearning(candidateMsg.content);
         const eligible = session.kind === "bot"
           && !blockedByUntrusted
           && autoLearningEnabled
           && candidateMsg.metadata.learningEligible !== false
-          && isMessageStructurallyEligibleForLearning(candidateMsg);
+          && isMessageStructurallyEligibleForLearning(candidateMsg)
+          && !lowSignalAck;
         if (session.kind === "bot" && blockedByUntrusted && candidateMsg.metadata.learningEligible !== false) {
           candidateMsg = this.db.updateMessage(candidateMsg.id, { metadata: { learningEligible: false } });
         }

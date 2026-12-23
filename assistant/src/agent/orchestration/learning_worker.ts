@@ -359,6 +359,58 @@ export class LearningWorker {
     this.customHandlers.set(eventType, handler);
   }
 
+  /**
+   * Wakes budget-deferred learning outbox events immediately when `researchDailyBudgetUsd` is raised:
+   * - Resets `next_run_at` to `now` for pending/failed events deferred due to `BUDGET_EXCEEDED`.
+   * - Revives `dead_letter` events from the last 24h whose `last_error` matches `BUDGET_EXCEEDED`
+   *   (`status = 'pending'`, `retry_count = 0`, `next_run_at = now`).
+   * Incurs 0 SQLite writes when no matching events exist.
+   */
+  public wakeBudgetDeferredEvents(nowDate: Date = new Date()): number {
+    const nowIso = nowDate.toISOString();
+    const cutoff24hIso = new Date(nowDate.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const candidates = this.db.raw
+      .query<
+        { event_id: string; status: string; next_run_at: string; last_error: string | null; updated_at: string },
+        [string, string]
+      >(
+        `SELECT event_id, status, next_run_at, last_error, updated_at
+         FROM learning_outbox
+         WHERE (status IN ('pending', 'failed') AND next_run_at > ?)
+            OR (status = 'dead_letter' AND updated_at >= ?)`,
+      )
+      .all(nowIso, cutoff24hIso);
+
+    const toWake = candidates.filter((row) => row.last_error != null && isBudgetExceededError(row.last_error));
+    if (toWake.length === 0) return 0;
+
+    let woken = 0;
+    this.db.raw.transaction(() => {
+      const wakeDeferredStmt = this.db.raw.query(
+        "UPDATE learning_outbox SET status = 'pending', next_run_at = ?, lease_until = NULL, updated_at = ? WHERE event_id = ?",
+      );
+      const reviveDeadLetterStmt = this.db.raw.query(
+        "UPDATE learning_outbox SET status = 'pending', retry_count = 0, next_run_at = ?, lease_until = NULL, updated_at = ? WHERE event_id = ?",
+      );
+      for (const row of toWake) {
+        const res = row.status === "dead_letter"
+          ? reviveDeadLetterStmt.run(nowIso, nowIso, row.event_id)
+          : wakeDeferredStmt.run(nowIso, nowIso, row.event_id);
+        woken += res.changes;
+      }
+    })();
+
+    if (woken > 0) {
+      this.db.appendAuditEvent({
+        eventType: "learning.budget_deferred_woken",
+        actor: "system",
+        dataClass: "public",
+        payload: { wokenCount: woken, now: nowIso },
+      });
+    }
+    return woken;
+  }
+
   private isModelAvailable(event: LearningOutboxRecord): boolean {
     if (!event.pinnedProvider || !event.pinnedModel) return true;
     const slot: ModelRoleSlot = event.pinnedSlot ?? "companion";
@@ -1341,9 +1393,10 @@ export class LearningWorker {
         recordProposalOutcome({ index: idx, kind: decision.kind, decision: "skipped", reason: "counterexample_missing_target", targetItemId: decision.targetItemId ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
         continue;
       }
-      const evidence: CognitiveEvidenceEntry = {
+      const evidence: CognitiveEvidenceEntry & { sessionId?: string } = {
         sourceRef: allSourceRefs[0]!,
         taskId: effectiveTaskId,
+        sessionId: event.sessionId,
         occurredAt: messageOccurredAt,
         origin,
         role: isCounterexample ? "counterexample" : "support",
@@ -1448,9 +1501,10 @@ export class LearningWorker {
     if (event.eventType === "preference_candidate" || event.eventType === "web_research_note") {
       const body = String(p.body ?? "").trim();
       if (!body) return;
-      const evidence: CognitiveEvidenceEntry = {
+      const evidence: CognitiveEvidenceEntry & { sessionId?: string } = {
         sourceRef: event.sourceRefs[0] ?? `event:${event.eventId}`,
         taskId: event.taskId ?? (typeof p.taskId === "string" ? p.taskId : undefined),
+        sessionId: event.sessionId,
         occurredAt: typeof p.occurredAt === "string" ? p.occurredAt : event.createdAt,
         origin,
         role: p.role === "counterexample" ? "counterexample" : "support",

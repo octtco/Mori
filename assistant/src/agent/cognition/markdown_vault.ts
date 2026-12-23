@@ -201,22 +201,90 @@ export function normalizeCandidateTitle(title: string | null | undefined): strin
     .replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
+const MIN_INDEPENDENT_OBSERVATION_GAP_MS = 30 * 60_000;
+
+type EvidenceWithOptionalMeta = CognitiveEvidenceEntry & {
+  sessionId?: string;
+  at?: string;
+  observedAt?: string;
+};
+
+function parseEvidenceTimestampMs(ev: EvidenceWithOptionalMeta): number {
+  const raw = ev.occurredAt || ev.observedAt || ev.at;
+  if (typeof raw !== "string" || !raw.trim()) return NaN;
+  return Date.parse(raw);
+}
+
 /**
  * Counts independent user support samples (D03) and counterexamples on a candidate document.
  * - Repeated retries inside the same `taskId` collapse to ONE sample (`task:<taskId>`).
+ * - Without `taskId`, timed observations in the same session (or lacking session distinction)
+ *   are greedily clustered so entries within `< 30 minutes` of a cluster's start collapse to
+ *   ONE independent observation (preventing e.g. a 36s `"可以"` follow-up from false-promoting!).
+ * - Observations across distinct explicit `sessionId`s or distinct `taskId`s (or legacy entries
+ *   with no parseable timestamps) remain independent.
  * - Tool/web/system observations NEVER count as user preference support (B02 / B05).
  */
 export function countIndependentCandidateSupport(doc: Pick<VaultDocument, "evidence">): CandidateSupportStats {
   const supportKeys = new Set<string>();
   const counterKeys = new Set<string>();
-  for (const ev of doc.evidence ?? []) {
-    const key = ev.taskId ? `task:${ev.taskId}` : `ref:${ev.sourceRef}`;
+  const timedSupport: Array<{ sessionId: string | null; tsMs: number; sourceRef: string }> = [];
+
+  for (const rawEv of doc.evidence ?? []) {
+    const ev = rawEv as EvidenceWithOptionalMeta;
     if (ev.role === "counterexample") {
+      const key = ev.taskId ? `task:${ev.taskId}` : `ref:${ev.sourceRef}`;
       counterKeys.add(key);
-    } else if (ev.origin === "user") {
-      supportKeys.add(key);
+      continue;
+    }
+    if (ev.origin !== "user") continue;
+    if (ev.taskId) {
+      supportKeys.add(`task:${ev.taskId}`);
+      continue;
+    }
+    const tsMs = parseEvidenceTimestampMs(ev);
+    if (!Number.isFinite(tsMs)) {
+      supportKeys.add(`ref:${ev.sourceRef}`);
+      continue;
+    }
+    const explicitSession = typeof ev.sessionId === "string" && ev.sessionId.trim()
+      ? ev.sessionId.trim()
+      : (ev.sourceRef.startsWith("session:") ? ev.sourceRef : null);
+    timedSupport.push({ sessionId: explicitSession, tsMs, sourceRef: ev.sourceRef });
+  }
+
+  if (timedSupport.length > 0) {
+    const explicitSessions = new Set(
+      timedSupport.map((e) => e.sessionId).filter((s): s is string => Boolean(s)),
+    );
+    // If legacy unsessioned entries coexist with exactly one explicit session, cluster them together
+    // so an existing on-disk candidate cannot false-promote on a quick follow-up after upgrade.
+    const fallbackBucket = explicitSessions.size === 1 ? Array.from(explicitSessions)[0]! : "default";
+    const bySession = new Map<string, Array<{ tsMs: number; sourceRef: string }>>();
+    for (const entry of timedSupport) {
+      const bucket = entry.sessionId ?? fallbackBucket;
+      const list = bySession.get(bucket) ?? [];
+      list.push({ tsMs: entry.tsMs, sourceRef: entry.sourceRef });
+      bySession.set(bucket, list);
+    }
+    for (const [bucket, entries] of bySession.entries()) {
+      entries.sort((a, b) => (a.tsMs - b.tsMs) || a.sourceRef.localeCompare(b.sourceRef));
+      let lastClusterStartMs: number | null = null;
+      let clusterIdx = 0;
+      for (const entry of entries) {
+        if (lastClusterStartMs === null || (entry.tsMs - lastClusterStartMs) >= MIN_INDEPENDENT_OBSERVATION_GAP_MS) {
+          lastClusterStartMs = entry.tsMs;
+          clusterIdx += 1;
+          supportKeys.add(
+            bucket === "default"
+              ? `obs:${clusterIdx}:${entry.sourceRef}`
+              : `session:${bucket}:obs:${clusterIdx}:${entry.sourceRef}`,
+          );
+        }
+      }
     }
   }
+
   return {
     supportCount: supportKeys.size,
     counterexampleCount: counterKeys.size,

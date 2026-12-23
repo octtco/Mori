@@ -384,6 +384,9 @@ describe("Foundation Hardening — Daily Ops, Worktree GC, Routine Migration, S0
       content: "这种测试你自己跑一下看结果就行，不用问我。",
       metadata: { userAuthored: true, learningEligible: true },
     });
+    // Space Turn 1 observation 45m earlier so Turn 2 counts as a genuinely independent >=30m observation.
+    app.db.raw.query("UPDATE messages SET created_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 45 * 60_000).toISOString(), m1.id);
     app.db.enqueueLearningEvent({
       eventType: "turn_learning_extract",
       idempotencyKey: `turn_learn:${m1.id}`,

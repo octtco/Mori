@@ -432,7 +432,22 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   }
 
   if (p === "/api/settings/models" && m === "GET") return json({ settings: deps.modelSettings.getSettings() });
-  if (p === "/api/settings/models" && m === "PUT") return json({ settings: deps.modelSettings.updateSettings(await readJson<ModelSettings>(req)) });
+  if (p === "/api/settings/models" && m === "PUT") {
+    const prevResearchBudget = deps.modelSettings.getSettings().researchDailyBudgetUsd;
+    const patch = await readJson<ModelSettings>(req);
+    const updated = deps.modelSettings.updateSettings(patch);
+    const budgetRaised =
+      typeof updated.researchDailyBudgetUsd === "number"
+      && typeof prevResearchBudget === "number"
+      && updated.researchDailyBudgetUsd > prevResearchBudget;
+    const wokenLearningEvents = budgetRaised && deps.learningWorker
+      ? deps.learningWorker.wakeBudgetDeferredEvents()
+      : 0;
+    return json({
+      settings: updated,
+      ...(wokenLearningEvents > 0 ? { wokenLearningEvents } : {}),
+    });
+  }
   if (p === "/api/settings/models/discover" && m === "POST") {
     const body = await readJson<DiscoverModelsInput>(req);
     try {

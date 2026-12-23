@@ -291,6 +291,7 @@ describe("Phase 2A — DreamingService (Offline Consolidation, No-Op Gating & Ta
 
       const tNow = new Date();
       const withinWindow = new Date(tNow.getTime() - 2 * 3_600_000).toISOString();
+      const withinWindowLater = new Date(tNow.getTime() - 1 * 3_600_000).toISOString();
       const slowStart = new Date(tNow.getTime() - 60_000).toISOString();
 
       // 2) Seed 2 real Trace error spans (same tool + errorCode) + 1 slow trace.
@@ -358,7 +359,7 @@ describe("Phase 2A — DreamingService (Offline Consolidation, No-Op Gating & Ta
         authority: "inferred",
         evidence: {
           sourceRef: "message:msg_obs_2",
-          occurredAt: withinWindow,
+          occurredAt: withinWindowLater,
           origin: "user",
           role: "support",
         },

@@ -155,7 +155,7 @@ test("replays native tool pairs and clears older outputs after Prompt Cache cool
   expect(outputs[1]!.output).toBe(outputPreview);
 
   setResponse((request) => hasToolOutput(request) ? [] : [call("web_fetch", { url: nextUrl }, calls[0]!.callId)]);
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 6; i += 1) {
     expect((await send("public").completion).assistantMessage.status).toBe("committed");
   }
   setResponse(() => []);
@@ -163,12 +163,19 @@ test("replays native tool pairs and clears older outputs after Prompt Cache cool
   const hotOutputs = requests.at(-1)!.items!.filter((item) => item.type === "function_call_output");
   expect(hotOutputs[1]!.output).toContain(firstOutput);
 
+  // Within 15m warm window, older tool outputs stay intact for Prompt Cache prefix stability.
   app.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date(Date.now() - 6 * 60_000).toISOString() });
+  await send("public").completion;
+  const warmOutputs = requests.at(-1)!.items!.filter((item) => item.type === "function_call_output");
+  expect(warmOutputs[1]!.output).toContain(firstOutput);
+
+  // Past 15m cooldown with >= 4,000 clearable chars, older tool outputs clear while latest 4 trace turns remain intact.
+  app.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date(Date.now() - 16 * 60_000).toISOString() });
   await send("public").completion;
   const replay = requests.at(-1)!.items!;
   const replayOutputs = replay.filter((item) => item.type === "function_call_output");
   expect(replayOutputs[1]!.output).toBe("[tool output cleared; status=completed]");
-  for (const { output } of replayOutputs.slice(2)) expect(output).toContain(nextOutput);
+  for (const { output } of replayOutputs.slice(-4)) expect(output).toContain(nextOutput);
 });
 
 test("replays an empty interrupted assistant turn without an empty text block or private outputs", async () => {

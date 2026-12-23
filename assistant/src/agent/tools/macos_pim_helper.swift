@@ -26,6 +26,7 @@ struct CalendarEventDTO: Encodable {
     let title: String
     let startIso: String
     let endIso: String
+    let isAllDay: Bool
     let notes: String
 }
 
@@ -75,14 +76,21 @@ func statusName(_ status: EKAuthorizationStatus) -> String {
     }
 }
 
-let isoFormatterFractional: ISO8601DateFormatter = {
+let isoParserFractional: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return f
 }()
 
-let isoFormatterPlain: ISO8601DateFormatter = {
+let isoParserPlain: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+}()
+
+let localIsoOutputFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.timeZone = TimeZone.current
     f.formatOptions = [.withInternetDateTime]
     return f
 }()
@@ -107,12 +115,12 @@ let localDateFormatters: [DateFormatter] = {
 }()
 
 func formatIso(_ date: Date) -> String {
-    isoFormatterFractional.string(from: date)
+    localIsoOutputFormatter.string(from: date)
 }
 
 func parseIso(_ raw: String) -> Date? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    if let d = isoFormatterFractional.date(from: trimmed) ?? isoFormatterPlain.date(from: trimmed) {
+    if let d = isoParserFractional.date(from: trimmed) ?? isoParserPlain.date(from: trimmed) {
         return d
     }
     for df in localDateFormatters {
@@ -302,6 +310,7 @@ case "list_events":
                 title: ev.title ?? "",
                 startIso: formatIso(startDate),
                 endIso: formatIso(endDate),
+                isAllDay: ev.isAllDay,
                 notes: String(notes)
             )
         }
@@ -348,8 +357,9 @@ case "create_event":
         id: ev.eventIdentifier ?? ev.calendarItemIdentifier,
         calendarName: calendar.title,
         title: input.title,
-        startIso: input.startIso,
-        endIso: input.endIso,
+        startIso: formatIso(ev.startDate ?? startDate),
+        endIso: formatIso(ev.endDate ?? endDate),
+        isAllDay: ev.isAllDay,
         notes: input.notes ?? ""
     )
     emit(HelperResponse(ok: true, data: dto, error: nil, errorCode: nil, authStatus: "full_access"), outPath: outPath)

@@ -119,7 +119,8 @@ export function isImageInputRejectionError(err: unknown): boolean {
 // --- Turn Prompt, History, Tool-Clear Watermark & Dynamic Context Builder ---
 
 const RECENT_TOOL_TRACE_MESSAGES = 4;
-const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
+const PROMPT_CACHE_WARM_WINDOW_MS = 15 * 60_000;
+const TOOL_CLEAR_COLD_THRESHOLD_CHARS = 4_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
 export const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_history", "context_read_range", "context_outline"]);
 export const PRIVATE_SCOPE_TOOLS = new Set([
@@ -602,6 +603,117 @@ export function createRuntimeHealthPulseContextContributor(source: RuntimeHealth
   };
 }
 
+const RECENT_ACTIVE_SIDE_CHAT_WINDOW_MS = 15 * 60_000;
+const RECENT_ACTIVE_SIDE_CHAT_MAX_ITEMS = 3;
+const RECENT_ACTIVE_SIDE_CHAT_MAX_CHARS = 200;
+
+/**
+ * Summarizes up to 3 non-restricted active side chats updated within the last 15 minutes
+ * as a single compact <=200-char dynamic line for `main_chat` ONLY (never `side_chat`, never `public_only`).
+ */
+export function buildRecentActiveSideChatHint(
+  db: KernelDatabase,
+  session: SessionRecord,
+  nowMs: number = Date.now(),
+): { text: string; sourceRefs: TraceBlobSourceRef[] } | null {
+  if (session.kind !== "bot" || session.channel === "web_sidechat" || session.dataClass === "restricted") {
+    return null;
+  }
+  try {
+    const selfIsSide = db.raw
+      .query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE session_id = ? LIMIT 1")
+      .get(session.id);
+    if (selfIsSide) return null;
+
+    const cutoffIso = new Date(nowMs - RECENT_ACTIVE_SIDE_CHAT_WINDOW_MS).toISOString();
+    const rows = db.raw
+      .query<
+        { session_id: string; topic: string; session_title: string; effective_updated_at: string },
+        [string, string]
+      >(
+        `SELECT sc.session_id,
+                sc.topic,
+                s.title AS session_title,
+                CASE WHEN s.updated_at > sc.updated_at THEN s.updated_at ELSE sc.updated_at END AS effective_updated_at
+         FROM side_chats sc
+         JOIN sessions s ON s.id = sc.session_id
+         WHERE sc.parent_session_id = ?
+           AND sc.status = 'active'
+           AND s.data_class != 'restricted'
+           AND NOT EXISTS (
+             SELECT 1 FROM messages rm
+             WHERE rm.session_id = sc.session_id AND rm.data_class = 'restricted'
+           )
+           AND (CASE WHEN s.updated_at > sc.updated_at THEN s.updated_at ELSE sc.updated_at END) >= ?
+         ORDER BY effective_updated_at DESC
+         LIMIT 6`,
+      )
+      .all(session.id, cutoffIso);
+    if (rows.length === 0) return null;
+
+    const latestMsgStmt = db.raw.query<{ id: string; content: string }, [string]>(
+      `SELECT id, content
+       FROM messages
+       WHERE session_id = ?
+         AND role IN ('user', 'assistant')
+         AND status = 'committed'
+         AND data_class != 'restricted'
+         AND (NOT json_valid(metadata_json) OR COALESCE(json_extract(metadata_json, '$.superseded'), 0) != 1)
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`,
+    );
+
+    const prefix = "[RECENT SIDE CHATS] ";
+    const entries: string[] = [];
+    const sourceRefs: TraceBlobSourceRef[] = [];
+    for (const row of rows) {
+      if (entries.length >= RECENT_ACTIVE_SIDE_CHAT_MAX_ITEMS) break;
+      const latestMsg = latestMsgStmt.get(row.session_id);
+      const rawTitle = (row.topic || row.session_title || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+      if (!rawTitle || detectInlineSecretPattern([rawTitle])) continue;
+      if (!latestMsg && /^(?:新旁聊|new side chat)$/i.test(rawTitle)) continue;
+
+      const cleanPreview = latestMsg
+        ? latestMsg.content.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim()
+        : "";
+      if (cleanPreview && detectInlineSecretPattern([cleanPreview])) continue;
+
+      const titleChars = Array.from(rawTitle);
+      const shortTitle = titleChars.length > 18 ? `${titleChars.slice(0, 17).join("")}…` : rawTitle;
+      const previewChars = Array.from(cleanPreview);
+      const shortPreview = previewChars.length > 26 ? `${previewChars.slice(0, 25).join("")}…` : cleanPreview;
+      const piece = shortPreview ? `${shortTitle}:${shortPreview}` : shortTitle;
+
+      const candidateLine = `${prefix}${[...entries, piece].join(" | ")}`;
+      if (candidateLine.length <= RECENT_ACTIVE_SIDE_CHAT_MAX_CHARS) {
+        entries.push(piece);
+        sourceRefs.push({ sourceKind: "session", sourceId: row.session_id, sensitive: false });
+        if (latestMsg) sourceRefs.push({ sourceKind: "message", sourceId: latestMsg.id, sensitive: true });
+      } else if (entries.length === 0) {
+        const budget = Math.max(8, RECENT_ACTIVE_SIDE_CHAT_MAX_CHARS - prefix.length - 1);
+        let truncated = "";
+        for (const ch of Array.from(piece)) {
+          if (truncated.length + ch.length > budget) break;
+          truncated += ch;
+        }
+        if (truncated) {
+          entries.push(`${truncated}…`);
+          sourceRefs.push({ sourceKind: "session", sourceId: row.session_id, sensitive: false });
+          if (latestMsg) sourceRefs.push({ sourceKind: "message", sourceId: latestMsg.id, sensitive: true });
+        }
+        break;
+      } else {
+        break;
+      }
+    }
+    if (entries.length === 0) return null;
+    const text = `${prefix}${entries.join(" | ")}`;
+    return { text, sourceRefs };
+  } catch {
+    return null;
+  }
+}
+
 export function collectDynamicTurnContext(params: {
   db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
   allowRestricted?: boolean;
@@ -761,6 +873,13 @@ export function collectDynamicTurnContext(params: {
       const dreamBlock = formatDreamNoticeBlock(rawDreamNotices);
       if (dreamBlock) {
         pushBlock("dream_notices", dreamBlock, "personal", { deduplicatable: false });
+      }
+    }
+    if (session.kind === "bot" && session.channel !== "web_sidechat") {
+      const sideHint = buildRecentActiveSideChatHint(db, session);
+      if (sideHint) {
+        sourceRefs.push(...sideHint.sourceRefs);
+        pushBlock("recent_active_side_chats", sideHint.text, "personal", { deduplicatable: true });
       }
     }
   } else {
@@ -970,7 +1089,7 @@ export function buildConversationItems(params: {
       })
     : []);
 
-  // Monotonic Prompt-Cache-safe tool output clearing watermark: only advance when cache is cold (>5m) or savings >= ~10k tokens.
+  // Monotonic Prompt-Cache-safe tool output clearing watermark: only advance when cache is cold (>15m) with >=4k clearable chars, or hot savings >= ~10k tokens.
   const traceMsgIndices = traces.flatMap((t, i) => (t.length ? [i] : []));
   let cutoffIdx = session.toolClearCutoffMessageId ? history.findIndex((m) => m.id === session.toolClearCutoffMessageId) : -1;
   const eligibleIdx = traceMsgIndices.length > RECENT_TOOL_TRACE_MESSAGES ? traceMsgIndices[traceMsgIndices.length - RECENT_TOOL_TRACE_MESSAGES - 1]! : -1;
@@ -984,7 +1103,7 @@ export function buildConversationItems(params: {
         if (!EXCLUDE_CLEAR_TOOLS.has(e.toolName) && !EXCLUDE_CLEAR_TOOLS.has(res)) clearableChars += (e.outputPreview || e.errorText || "").length;
       }
     }
-    if ((cold && clearableChars > 0) || clearableChars >= TOOL_CLEAR_HOT_THRESHOLD_CHARS) {
+    if ((cold && clearableChars >= TOOL_CLEAR_COLD_THRESHOLD_CHARS) || clearableChars >= TOOL_CLEAR_HOT_THRESHOLD_CHARS) {
       cutoffIdx = eligibleIdx;
       db.updateSessionToolClearState(session.id, { cutoffMessageId: history[cutoffIdx]!.id });
     }

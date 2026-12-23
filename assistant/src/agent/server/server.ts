@@ -77,6 +77,12 @@ export async function maybeCompressResponse(req: Request, res: Response): Promis
   return new Response(compressed, { status: res.status, statusText: res.statusText, headers });
 }
 
+export function shouldRecordWsCloseError(code: number, reason?: string | null): boolean {
+  if (code === 1000 || code === 1001) return false;
+  if (code === 1006 && /inactivity/i.test(reason ?? "")) return false;
+  return true;
+}
+
 export function createAssistantServer(options: AssistantServerOptions): RunningAssistantServer {
   const sockets = new Set<ServerWebSocket<WsUiClientData>>();
   const nodeSockets = new Set<ServerWebSocket<WsDeviceNodeData>>();
@@ -166,6 +172,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
       return new Response("Not Found", { status: 404 });
     },
     websocket: {
+      sendPings: true,
       open(ws) {
         if (ws.data.kind === "node") {
           const nodeWs = ws as ServerWebSocket<WsDeviceNodeData>;
@@ -271,8 +278,8 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         }
         const clientWs = ws as ServerWebSocket<WsUiClientData>;
         sockets.delete(clientWs);
-        // Record ws_connect trace on abnormal disconnects only (normal 1000/1001 closes incur 0 SQLite writes).
-        if (code !== 1000 && code !== 1001 && options.deps.traceStore) {
+        // Record ws_connect trace on genuine abnormal disconnects only (normal 1000/1001 closes and 1006 inactivity timeouts incur 0 SQLite writes).
+        if (shouldRecordWsCloseError(code, reason) && options.deps.traceStore) {
           const wsTraceId = newTraceId();
           const wsSpanId = newSpanId();
           const at = new Date().toISOString();

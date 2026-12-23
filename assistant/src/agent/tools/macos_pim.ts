@@ -6,14 +6,15 @@ import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, IndeterminateSideEffectError, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import { DEFAULT_TRUST_PROFILE, type TrustProfile } from "../core/permission_policy.ts";
 
-export interface CalendarEventItem { id: string; calendarName: string; title: string; startIso: string; endIso: string; notes?: string; }
+export interface CalendarEventItem { id: string; calendarName: string; title: string; startIso: string; endIso: string; isAllDay?: boolean; notes?: string; }
+export type CalendarEvent = CalendarEventItem;
 export interface AgentReminderItem { id: string; listName: string; title: string; dueIso?: string | null; notes?: string; completed: boolean; agentTag: string | null; }
 
 export interface PimBackend {
   readonly backendName: string;
   readonly isRemote?: boolean;
   listUpcomingEvents(daysAhead: number): Promise<CalendarEventItem[]>;
-  createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem>;
+  createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; isAllDay?: boolean; notes?: string }): Promise<CalendarEventItem>;
   listAgentInboxReminders(): Promise<AgentReminderItem[]>;
   upsertAgentInboxReminder(input: { title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }): Promise<{ item: AgentReminderItem; deduplicated: boolean }>;
   completeAgentInboxReminder(agentTag: string): Promise<{ updated: boolean }>;
@@ -57,10 +58,16 @@ export class InMemoryPimBackend implements PimBackend {
 
   public async listUpcomingEvents(daysAhead: number): Promise<CalendarEventItem[]> {
     const now = Date.now(), limit = now + daysAhead * 86_400_000;
-    return this.events.filter((e) => { const ts = Date.parse(e.startIso); return Number.isFinite(ts) && ts >= now - 3_600_000 && ts <= limit; });
+    return this.events.filter((e) => {
+      const startTs = Date.parse(e.startIso);
+      if (!Number.isFinite(startTs)) return false;
+      const endTs = Date.parse(e.endIso);
+      const effectiveEnd = Number.isFinite(endTs) ? endTs : startTs;
+      return effectiveEnd >= now - 3_600_000 && startTs <= limit;
+    });
   }
 
-  public async createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem> {
+  public async createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; isAllDay?: boolean; notes?: string }): Promise<CalendarEventItem> {
     const calendarName = input.calendarName?.trim() || "Default";
     const item: CalendarEventItem = { id: `evt_${crypto.randomUUID().slice(0, 12)}`, ...input, calendarName };
     this.events.push(item);
@@ -420,13 +427,13 @@ export class MacOSPimBackend implements PimBackend {
     return this.withEventKitOrJxaFallback(
       () => this.runEventKit<CalendarEventItem[]>("list_events", { args: ["--days", String(days)], sideEffect: false }),
       () => {
-        const script = `function run(a){const d=Math.min(Math.max(1,Number(a[0])||7),30),app=Application("Calendar"),now=new Date(),end=new Date(now.getTime()+d*86400000),out=[];for(const c of app.calendars()){const n=c.name();for(const e of c.events.whose({_and:[{startDate:{_greaterThanEquals:now}},{startDate:{_lessThanEquals:end}}]})()){out.push({id:String(e.uid()),calendarName:n,title:String(e.summary()||""),startIso:e.startDate().toISOString(),endIso:e.endDate().toISOString(),notes:e.description()?String(e.description()).slice(0,300):""});}}return JSON.stringify(out.slice(0,60));}`;
+        const script = `function run(a){const d=Math.min(Math.max(1,Number(a[0])||7),30),app=Application("Calendar"),now=new Date(),end=new Date(now.getTime()+d*86400000),pad=n=>String(n).padStart(2,"0"),fmt=dt=>{const o=-dt.getTimezoneOffset(),s=o>=0?"+":"-",m=Math.abs(o);return dt.getFullYear()+"-"+pad(dt.getMonth()+1)+"-"+pad(dt.getDate())+"T"+pad(dt.getHours())+":"+pad(dt.getMinutes())+":"+pad(dt.getSeconds())+s+pad(Math.floor(m/60))+":"+pad(m%60);},out=[];for(const c of app.calendars()){const n=c.name();for(const e of c.events.whose({_and:[{endDate:{_greaterThanEquals:now}},{startDate:{_lessThanEquals:end}}]})()){out.push({id:String(e.uid()),calendarName:n,title:String(e.summary()||""),startIso:fmt(e.startDate()),endIso:fmt(e.endDate()),isAllDay:typeof e.alldayEvent==="function"?Boolean(e.alldayEvent()):false,notes:e.description()?String(e.description()).slice(0,300):""});}}return JSON.stringify(out.slice(0,60));}`;
         return this.runJxa<CalendarEventItem[]>(script, [String(days)], { sideEffect: false });
       },
     );
   }
 
-  public async createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem> {
+  public async createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; isAllDay?: boolean; notes?: string }): Promise<CalendarEventItem> {
     const normalized = {
       ...input,
       calendarName: input.calendarName?.trim() || undefined,
@@ -436,7 +443,7 @@ export class MacOSPimBackend implements PimBackend {
     return this.withEventKitOrJxaFallback(
       () => this.runEventKit<CalendarEventItem>("create_event", { inputJson: normalized, sideEffect: true }),
       () => {
-        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),req=(p.calendarName||"").trim(),useDef=!req||req.toLowerCase()==="default"||req==="默认";let c=null;if(useDef){c=app.calendars()[0];}else{const cs=app.calendars.whose({name:req})();c=cs.length?cs[0]:null;if(!c){const avail=app.calendars().map(x=>x.name()).join(", ");throw new Error("Calendar '"+req+"' not found. Available calendars: "+avail);}}if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,notes:p.notes||""});}`;
+        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),req=(p.calendarName||"").trim(),useDef=!req||req.toLowerCase()==="default"||req==="默认";let c=null;if(useDef){c=app.calendars()[0];}else{const cs=app.calendars.whose({name:req})();c=cs.length?cs[0]:null;if(!c){const avail=app.calendars().map(x=>x.name()).join(", ");throw new Error("Calendar '"+req+"' not found. Available calendars: "+avail);}}if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,isAllDay:typeof ev.alldayEvent==="function"?Boolean(ev.alldayEvent()):false,notes:p.notes||""});}`;
         return this.runJxa<CalendarEventItem>(script, [JSON.stringify(normalized)], { sideEffect: true });
       },
     );
@@ -520,7 +527,11 @@ export function createPimTools(
       async execute(args, ctx) {
         assertRemotePimAllowed(backend, ctx);
         const days = typeof args.daysAhead === "number" ? args.daysAhead : 7;
-        return { output: { backend: backend.backendName, daysAhead: days, events: await backend.listUpcomingEvents(days) }, dataClass: "personal" };
+        const events = (await backend.listUpcomingEvents(days)).map((ev) => ({
+          ...ev,
+          ...(typeof ev.isAllDay === "boolean" ? { isAllDay: ev.isAllDay } : {}),
+        }));
+        return { output: { backend: backend.backendName, daysAhead: days, events }, dataClass: "personal" };
       },
     },
     {
