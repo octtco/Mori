@@ -1134,7 +1134,7 @@ export class WorkDistillationService {
         taskKind: "other",
         instructions: "你是严谨的个人技术学习整理助手。严格基于给定证据输出有效 JSON，禁止编造未提供的事实。",
         messages: [{ role: "user", content: safePrompt, dataClass: promptDataClass }],
-        maxOutputTokens: 900,
+        maxOutputTokens: 4_096,
         allowRestrictedModelEgress: false,
         metadata: { cacheLane: "work_distill" },
         queryPreview: `work_distill:${params.base.title.slice(0, 80)}`,

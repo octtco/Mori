@@ -9,6 +9,7 @@ import {
 } from "./agent/orchestration/acp_capability_store.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
 import { DeviceNodeHub, type DeviceNodeHubOptions } from "./agent/orchestration/device_node_hub.ts";
+import { DreamingAuditAgent } from "./agent/orchestration/dreaming_auditor.ts";
 import { DreamingService, type DreamGitDiffSummary, type DreamRunResult } from "./agent/orchestration/dreaming_service.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
@@ -159,7 +160,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
   deviceNodeHub: DeviceNodeHub;
-  dreamingService: DreamingService; decisionPointStore: DecisionPointStore; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService; autoEvolutionRunner: AutoEvolutionRunner;
+  dreamingService: DreamingService; dreamingAuditor: DreamingAuditAgent; decisionPointStore: DecisionPointStore; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService; autoEvolutionRunner: AutoEvolutionRunner;
   segmentedContext: SegmentedContextStore;
   legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager; inlineCards: InlineCardsService;
@@ -182,6 +183,7 @@ export interface BootstrapOverrides {
   deviceNodeHubOptions?: DeviceNodeHubOptions;
   repoRoot?: string;
   dreamingGitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
+  disableAgenticDreamingAudit?: boolean;
   selfEvolutionVerifyRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   selfEvolutionPostMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
   autoEvolutionImplementerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionImplementerResult>;
@@ -828,6 +830,17 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   );
   workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
   const decisionPointStore = new DecisionPointStore(config.dataDir, db);
+  const dreamingAuditor = new DreamingAuditAgent({
+    dataDir: config.dataDir,
+    db,
+    gateway,
+    traceQueries,
+    traceStore,
+    repoRoot,
+    getDynamicSecrets,
+    includeNonRestrictedSideChats: true,
+    maxOutputTokens: config.maxOutputTokens,
+  });
   const dreamingService = new DreamingService({
     dataDir: config.dataDir,
     db,
@@ -838,6 +851,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     traceStore,
     gateway,
     decisionPointStore,
+    agenticAuditor: overrides.disableAgenticDreamingAudit ? undefined : dreamingAuditor,
     repoRoot,
     gitDiffRunner: overrides.dreamingGitDiffRunner,
   });
@@ -1516,7 +1530,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, permissionPolicy, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
-    dreamingService, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
+    dreamingService, dreamingAuditor, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
     notifications, routines, inlineCards, browserAdapter, traceStore, traceQueries,
     runMaintenanceTick,

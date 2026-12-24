@@ -15,6 +15,11 @@ import type { TraceQueryService, TraceRunRow, TraceSpanRow, TraceTimelineResult 
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { DecisionPointRubric, DecisionPointStore } from "../eval/decision_point_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore } from "./acp_capability_store.ts";
+import type {
+  DreamingAuditAgent,
+  DreamingAuditDecisionPointCandidate,
+  DreamingAuditResult,
+} from "./dreaming_auditor.ts";
 
 export interface DreamGitDiffSummary {
   headSha: string | null;
@@ -31,6 +36,7 @@ export interface DreamingServiceDeps {
   traceStore?: TraceStore;
   gateway?: KernelGateway;
   decisionPointStore?: DecisionPointStore;
+  agenticAuditor?: DreamingAuditAgent;
   repoRoot?: string;
   now?: () => Date;
   gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
@@ -232,6 +238,7 @@ export interface DreamReport {
   uxFrictionEpisodes?: DreamUxFrictionEpisode[];
   uxReflectionSummary?: string | null;
   uxReflectionFindings?: DreamUxReflectionFinding[];
+  agenticAuditMeta?: { stepsUsed: number; toolCallsUsed: number; healthScore: number | null };
   capturedDecisionPointIds?: string[];
   oneLineNotice: string | null;
   notes: string[];
@@ -1021,6 +1028,7 @@ export class DreamingService {
   private readonly traceStore?: TraceStore;
   private readonly gateway?: KernelGateway;
   private readonly decisionPointStore?: DecisionPointStore;
+  private readonly agenticAuditor?: DreamingAuditAgent;
   private readonly repoRoot?: string;
   private readonly nowFn: () => Date;
   private readonly gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
@@ -1039,6 +1047,7 @@ export class DreamingService {
     this.traceStore = deps.traceStore ?? deps.traceQueries?.getStore();
     this.gateway = deps.gateway;
     this.decisionPointStore = deps.decisionPointStore;
+    this.agenticAuditor = deps.agenticAuditor;
     this.repoRoot = deps.repoRoot ? path.resolve(deps.repoRoot) : undefined;
     this.nowFn = deps.now ?? (() => new Date());
     this.gitDiffRunner = deps.gitDiffRunner;
@@ -3413,6 +3422,8 @@ export class DreamingService {
 
       let uxReflectionCandidates: DreamDecisionPointCandidate[] = [];
       let uxReflectionTruncated = false;
+      const auditHolder: { result: DreamingAuditResult | null } = { result: null };
+      let auditDecisionPointCandidates: DreamingAuditDecisionPointCandidate[] = [];
       const runSynthesis = async () => {
         if (options.synthesizer) {
           try {
@@ -3444,22 +3455,62 @@ export class DreamingService {
             notes.push(`Synthesizer hook failed open: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), 160)}`);
           }
         } else {
-          if (
-            painPoints.length > 0
-            || acpResearchNeeded.length > 0
-            || promotedPreferences.length > 0
-          ) {
-            const gatewayNote = await this.runOptionalGatewayNote(snapshot);
-            if (gatewayNote) notes.push(gatewayNote);
+          if (this.agenticAuditor) {
+            try {
+              const audit = await this.agenticAuditor.runAudit({
+                windowHours,
+                nowDate,
+                headSha: gitSummary.headSha,
+                painPoints,
+                uxFrictionEpisodes,
+              });
+              if (audit.ok) {
+                auditHolder.result = audit;
+                uxReflectionSummary = audit.summary;
+                uxReflectionFindings = audit.findings;
+                auditDecisionPointCandidates = audit.decisionPointCandidates;
+                if (audit.truncated) {
+                  uxReflectionTruncated = true;
+                  notes.push("Agentic 审计输出触及 token 上限，末尾结构化内容可能不完整。");
+                }
+                if (audit.evolutionProposals.length > 0) {
+                  const prioritized = this.sanitizeProposalDrafts(audit.evolutionProposals);
+                  const seenTitles = new Set(prioritized.map((p) => p.title));
+                  const merged = [...prioritized];
+                  for (const existing of evolutionProposals) {
+                    if (!seenTitles.has(existing.title)) {
+                      seenTitles.add(existing.title);
+                      merged.push(existing);
+                    }
+                  }
+                  evolutionProposals = merged;
+                }
+              } else if (audit.error && audit.error !== "mock_provider" && audit.error !== "public_only_scope" && audit.error !== "gateway_unavailable") {
+                notes.push(`Agentic 深度反思降级为轻量复盘：${sanitizeSingleLine(audit.error, 140)}`);
+              }
+            } catch (auditErr) {
+              notes.push(`Agentic 深度反思异常，已降级：${sanitizeSingleLine(auditErr instanceof Error ? auditErr.message : String(auditErr), 140)}`);
+            }
           }
-          if (uxFrictionEpisodes.length > 0) {
-            const uxReflection = await this.runOptionalUxReflection(uxFrictionEpisodes, windowHours);
-            uxReflectionSummary = uxReflection.summary;
-            uxReflectionFindings = uxReflection.findings;
-            uxReflectionCandidates = uxReflection.decisionPointCandidates ?? [];
-            if (uxReflection.truncated) {
-              uxReflectionTruncated = true;
-              notes.push("UX 复盘模型输出被截断，结构化 findings 已降级为空，请关注输出上限或输入体量。");
+
+          if (!auditHolder.result) {
+            if (
+              painPoints.length > 0
+              || acpResearchNeeded.length > 0
+              || promotedPreferences.length > 0
+            ) {
+              const gatewayNote = await this.runOptionalGatewayNote(snapshot);
+              if (gatewayNote) notes.push(gatewayNote);
+            }
+            if (uxFrictionEpisodes.length > 0) {
+              const uxReflection = await this.runOptionalUxReflection(uxFrictionEpisodes, windowHours);
+              uxReflectionSummary = uxReflection.summary;
+              uxReflectionFindings = uxReflection.findings;
+              uxReflectionCandidates = uxReflection.decisionPointCandidates ?? [];
+              if (uxReflection.truncated) {
+                uxReflectionTruncated = true;
+                notes.push("UX 复盘模型输出被截断，结构化 findings 已降级为空，请关注输出上限或输入体量。");
+              }
             }
           }
         }
@@ -3481,6 +3532,14 @@ export class DreamingService {
               noteCount: notes.length,
               uxFrictionCount: uxFrictionEpisodes.length,
               uxFindingCount: uxReflectionFindings.length,
+              ...(auditHolder.result
+                ? {
+                    agenticAuditUsed: true,
+                    agenticStepsUsed: auditHolder.result.stepsUsed,
+                    agenticToolCallsUsed: auditHolder.result.toolCallsUsed,
+                    agenticHealthScore: auditHolder.result.healthScore,
+                  }
+                : {}),
               ...(uxReflectionTruncated ? { uxReflectionTruncated: true } : {}),
             },
           });
@@ -3518,13 +3577,33 @@ export class DreamingService {
       const reflectionMarkdownPath = path.join(this.dataDir, "dreaming", "reflections", `${formatLocalDateYmd(nowDate)}_alcor.md`);
 
       const capturedDecisionPointIds: string[] = [];
-      if (this.decisionPointStore && uxFrictionEpisodes.length > 0) {
+      if (this.decisionPointStore && (auditDecisionPointCandidates.length > 0 || uxFrictionEpisodes.length > 0)) {
         try {
+          const capturedMsgIds = new Set<string>();
+          for (const cand of auditDecisionPointCandidates) {
+            if (capturedDecisionPointIds.length >= 4) break;
+            if (capturedMsgIds.has(cand.messageId)) continue;
+            const res = this.decisionPointStore.captureFromMessage({
+              sessionId: cand.sessionId,
+              assistantMessageId: cand.messageId,
+              source: "dreaming_auto",
+              title: cand.title,
+              traceId: cand.traceId ?? null,
+              capturedHeadSha: gitSummary.headSha,
+              signals: ["user_correction_or_frustration"],
+              reason: cand.rubric.expectation ?? cand.title ?? "Agentic audit decision point",
+              rubric: cand.rubric,
+            });
+            if (res.captured && res.item) {
+              capturedMsgIds.add(cand.messageId);
+              capturedDecisionPointIds.push(res.item.id);
+            }
+          }
           const candidateByEpId = new Map(uxReflectionCandidates.map((c) => [c.episodeId, c]));
           const toCapture = uxFrictionEpisodes
-            .filter((ep) => ep.sessionId && ep.messageId && (candidateByEpId.has(ep.id) || ep.severity >= 4))
-            .slice(0, 4);
+            .filter((ep) => ep.sessionId && ep.messageId && !capturedMsgIds.has(ep.messageId) && (candidateByEpId.has(ep.id) || ep.severity >= 4));
           for (const ep of toCapture) {
+            if (capturedDecisionPointIds.length >= 4) break;
             const candidate = candidateByEpId.get(ep.id);
             const res = this.decisionPointStore.captureFromMessage({
               sessionId: ep.sessionId!,
@@ -3538,6 +3617,7 @@ export class DreamingService {
               rubric: candidate?.rubric,
             });
             if (res.captured && res.item) {
+              capturedMsgIds.add(ep.messageId!);
               capturedDecisionPointIds.push(res.item.id);
             }
           }
@@ -3565,6 +3645,15 @@ export class DreamingService {
         uxFrictionEpisodes,
         uxReflectionSummary,
         uxReflectionFindings,
+        ...(auditHolder.result
+          ? {
+              agenticAuditMeta: {
+                stepsUsed: auditHolder.result.stepsUsed,
+                toolCallsUsed: auditHolder.result.toolCallsUsed,
+                healthScore: auditHolder.result.healthScore,
+              },
+            }
+          : {}),
         ...(capturedDecisionPointIds.length > 0 ? { capturedDecisionPointIds } : {}),
         oneLineNotice,
         notes,
@@ -3574,9 +3663,28 @@ export class DreamingService {
       };
 
       const markdownReport = renderReportMarkdown(report);
+      const agenticAudit = auditHolder.result;
+      const reflectionMarkdown = agenticAudit?.markdownReport
+        ? [
+            agenticAudit.markdownReport.trim(),
+            "",
+            "---",
+            "",
+            "## 附录：Dreaming 后台巩固与自进化联动摘要",
+            `- Run ID: \`${runId}\`${dreamTraceId ? ` · Trace: \`${dreamTraceId}\`` : ""} · Git HEAD: \`${gitSummary.headSha ?? "unknown"}\``,
+            `- Agentic 审计取证：${agenticAudit.stepsUsed} 步 / ${agenticAudit.toolCallsUsed} 次只读工具调用`,
+            `- 记忆晋升：${promotedPreferences.length > 0 ? promotedPreferences.map((p) => p.title).join("；") : "无"}`,
+            `- ACP 能力观测：${acpResearchNeeded.length === 0 && acpLowPassAgents.length === 0 ? "全部稳定" : `版本变更 ${acpResearchNeeded.length} 项 / 低通过率 ${acpLowPassAgents.length} 项`}`,
+            `- 本次入队演进提案（${evolutionProposals.length} 条）：`,
+            ...(evolutionProposals.length > 0
+              ? evolutionProposals.map((p) => `  - [${p.category}] **${p.title}** (${p.suggestedFiles.map((f) => `\`${f}\``).join(", ") || "待定位"})`)
+              : ["  - (无)"]),
+            "",
+          ].join("\n")
+        : markdownReport;
       atomicWriteText(reportJsonPath, JSON.stringify(report, null, 2));
       atomicWriteText(reportMarkdownPath, markdownReport);
-      atomicWriteText(reflectionMarkdownPath, markdownReport);
+      atomicWriteText(reflectionMarkdownPath, reflectionMarkdown);
 
       if (this.traceStore && dreamTraceId) {
         const emitAt = clockStamp();
