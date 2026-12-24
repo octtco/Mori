@@ -389,7 +389,7 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
     },
     {
       descriptor: {
-        name: "browser_act", description: "交互或等待（balanced 档位下常规浏览/点击/滚动免审批，涉及删除/支付/登录将自动拦截审批）。弹窗标签请指定 pageLabel；对话框需 hand_off。用户明确确认后才可 resume，返回当前页正文与快照。",
+        name: "browser_act", description: "交互或等待（balanced 档位下常规浏览/点击/滚动/普通网页使用须知与免责确认免审批，仅删除/支付/登录将自动拦截审批）。弹窗标签请指定 pageLabel；仅原生 JS 对话框阻塞(DIALOG_BLOCKED)或登录/验证码/2FA/支付需 hand_off。用户完成人工操作或明确授权由你代点普通网页确认后，调用 resume 拿回控制权并返回当前页正文与快照。",
         defaultPermission: "scoped", sideEffect: true, ...external,
         nonSandboxWarning: "将在你本机已登录的浏览器中执行真实网页交互操作（点击/填写/提交等），请核对目标与参数；登录、验证码、2FA 或支付步骤请改用 browser_read(action='hand_off') 交由用户手动完成。",
         parameters: { type: "object", required: ["action"], additionalProperties: false, properties: {
