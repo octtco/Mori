@@ -89,7 +89,7 @@ function createHarness(options: {
         db,
         budget,
         provider: options.provider ?? new MockModelProvider(),
-        maxOutputTokensCap: 4096,
+        maxOutputTokensCap: 16384,
       });
   if (gateway && options.channelDataScope) {
     gateway.setSlotConfig("companion", {
@@ -781,7 +781,7 @@ describe("DreamingService — Conversation UX & Soft-Friction Review", () => {
 });
 
 describe("DreamingService — Optional Fail-Open LLM UX Reflection", () => {
-  test("caps input to top <= 6 sanitized episodes and <= 3,500 chars, uses background_research + maxOutputTokens 700, and renders findings", async () => {
+  test("caps input to top <= 30 sanitized episodes and <= 60,000 chars, uses background_research + maxOutputTokens 16384, and renders findings", async () => {
     const capturedRequests: ModelStreamRequest[] = [];
     const provider: ModelProvider = {
       name: "openai",
@@ -873,17 +873,17 @@ describe("DreamingService — Optional Fail-Open LLM UX Reflection", () => {
       // Exactly 1 gateway call for UX reflection (painPoints === 0 -> runOptionalGatewayNote skipped!)
       expect(capturedRequests).toHaveLength(1);
       const uxReq = capturedRequests[0]!;
-      expect(uxReq.maxOutputTokens).toBe(700);
+      expect(uxReq.maxOutputTokens).toBe(16384);
       expect(uxReq.messages).toHaveLength(1);
       const promptContent = uxReq.messages[0]!.content;
-      expect(promptContent.length).toBeLessThanOrEqual(3_500);
+      expect(promptContent.length).toBeLessThanOrEqual(60_000);
 
-      // Extract JSON array from prompt to verify strictly <= 6 episodes!
+      // Extract JSON array from prompt to verify strictly <= 30 episodes!
       const jsonStart = promptContent.indexOf("[");
       expect(jsonStart).toBeGreaterThan(-1);
       const parsedEpisodes = JSON.parse(promptContent.slice(jsonStart)) as Array<{ id: string }>;
       expect(parsedEpisodes.length).toBeGreaterThanOrEqual(1);
-      expect(parsedEpisodes.length).toBeLessThanOrEqual(6);
+      expect(parsedEpisodes.length).toBeLessThanOrEqual(30);
 
       // Verify turn_trace recorded pool & dataClass properly!
       const uxTurnTrace = h.db.listTurnTraces(10).find((t) => t.queryPreview === "dreaming_ux_reflection");

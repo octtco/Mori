@@ -697,6 +697,12 @@ export function cardAnswerText(
     } else {
       selected = cardValue(undefined, locale);
     }
+    const isAutoFieldId = Boolean(fieldName && field.label === fieldName && /^f\d+$/i.test(fieldName));
+    if (isAutoFieldId) {
+      return locale === "en"
+        ? `User selected "${selected}" on card "${title}".`
+        : `用户在卡片「${title}」中选了「${selected}」。`;
+    }
     return locale === "en"
       ? `User selected "${selected}" for "${field.label}" on card "${title}".`
       : `用户在卡片「${title}」的「${field.label}」里选了「${selected}」。`;

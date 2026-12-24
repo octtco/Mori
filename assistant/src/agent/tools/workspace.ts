@@ -341,7 +341,7 @@ export function createWorkspaceTools(
     {
       descriptor: {
         name: "workspace_read",
-        description: "只读访问助理专属安全工作区：action=read 读取文件，action=list 列出文件列表（dir 省略或传 \".\" / \"/\" 均列出工作区根目录，禁止越界与符号链接）。",
+        description: "只读访问助理专属安全工作区：action=read 读取 UTF-8 文本文件（图片或二进制文件将返回元信息而不输出乱码），action=list 列出文件列表（dir 省略或传 \".\" / \"/\" 均列出工作区根目录，禁止越界与符号链接）。",
         parameters: { type: "object", properties: { action: { type: "string", enum: ["read", "list"] }, path: { type: "string", minLength: 1, maxLength: 240 }, dir: { type: "string" } }, additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "personal",
       },
@@ -353,6 +353,22 @@ export function createWorkspaceTools(
           return { output: { files: workspace.listFiles(dir) }, dataClass: dcOf(dir, true) };
         }
         if (typeof args.path !== "string" || !args.path.trim()) throw new Error("`path` is required for workspace_read(action=read).");
+        const inspected = workspace.inspectFile(args.path);
+        if (!inspected.isText) {
+          return {
+            output: {
+              path: inspected.path,
+              binary: true,
+              isImage: inspected.isImage,
+              mimeType: inspected.mimeType,
+              sizeBytes: inspected.sizeBytes,
+              note: inspected.isImage
+                ? "该文件是二进制图片，不支持纯文本读取。请直接使用网页正文/快照信息，或将路径交给支持图像分析的后台任务处理。"
+                : "该文件是二进制文件，不支持纯文本读取。",
+            },
+            dataClass: isPrivateCanonical(inspected.path) ? "restricted" : "personal",
+          };
+        }
         const out = workspace.readFile(args.path);
         return { output: out, dataClass: isPrivateCanonical(out.path) ? "restricted" : "personal" };
       },

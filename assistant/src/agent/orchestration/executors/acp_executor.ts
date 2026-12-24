@@ -3296,8 +3296,12 @@ export class AcpExecutor implements TaskExecutor {
         const tcId = u.toolCallId || `acp_tc_${toolMap.size + 1}`;
         const prev = toolMap.get(tcId);
         const hint = u.toolCallId ? toolCallHints.get(u.toolCallId) : undefined;
-        const explicitLabel = u.name || u.title || u.kind;
-        const rawLabel = explicitLabel || (prev ? "" : (hint?.name || hint?.title || hint?.kind || "tool"));
+        const looksLikeRawShellTitle = (val: string | undefined): boolean =>
+          Boolean(val && (val.length > 48 || /(?:^|[\s"'`])(?:cd|python3?|curl|bun|npm|npx|git|sh|bash|zsh|rg|grep|sed|awk|ls|cat|find)\s/i.test(val)));
+        const sanitizedTitle = looksLikeRawShellTitle(u.title) ? (u.kind || "exec_command") : u.title;
+        const sanitizedHintTitle = looksLikeRawShellTitle(hint?.title) ? (hint?.kind || "exec_command") : hint?.title;
+        const explicitLabel = u.name || sanitizedTitle || u.kind;
+        const rawLabel = explicitLabel || (prev ? "" : (hint?.name || sanitizedHintTitle || hint?.kind || "tool"));
         const toolName = rawLabel
           ? `acp:${agentId}:${rawLabel.trim().slice(0, 80)}`
           : (prev?.toolName ?? `acp:${agentId}:tool`);

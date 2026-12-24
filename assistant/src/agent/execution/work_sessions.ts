@@ -2845,14 +2845,71 @@ export class WorkSessionManager {
               evolutionWorktreePath = this.evolutionWorktreeResolver(evolutionProposalId) ?? undefined;
               if (!evolutionWorktreePath) throw new Error(`Evolution proposal '${evolutionProposalId}' has no active managed worktree.`);
             }
+            const profile = args.profile === "coding" ? "coding" : "general";
+            const executor = typeof args.executor === "string" && VALID_EXECUTOR_CHOICES.has(args.executor)
+              ? (args.executor as WorkExecutorChoice)
+              : undefined;
+            const acpAgentId = typeof args.acpAgentId === "string" ? args.acpAgentId : undefined;
+
+            // Prevent duplicate parallel spawns when a main-chat turn retries shortly after spawning a running worker.
+            const RETRY_DEDUP_WINDOW_MS = 180_000;
+            const normText = (s: string) => s.toLowerCase().replace(/[\s\p{P}]+/gu, "");
+            const bigrams = (s: string): Set<string> => {
+              const n = normText(s);
+              const out = new Set<string>();
+              for (let i = 0; i < n.length - 1; i += 1) out.add(n.slice(i, i + 2));
+              return out;
+            };
+            const similarity = (a: string, b: string): number => {
+              const na = normText(a), nb = normText(b);
+              if (!na || !nb) return 0;
+              if (na === nb) return 1;
+              const ba = bigrams(na), bb = bigrams(nb);
+              if (ba.size === 0 || bb.size === 0) return 0;
+              let inter = 0;
+              for (const g of ba) if (bb.has(g)) inter += 1;
+              return inter / (ba.size + bb.size - inter);
+            };
+            const nowMs = Date.now();
+            const recentDuplicate = this.db.listSessions("work")
+              .filter((w) => w.status === "active")
+              .find((w) => {
+                const createdMs = Date.parse(w.createdAt);
+                if (!Number.isFinite(createdMs) || nowMs - createdMs > RETRY_DEDUP_WINDOW_MS) return false;
+                const spec = parseTaskSpec(w.taskSpecJson);
+                if (spec.parentSessionId !== ctx.sessionId) return false;
+                if ((spec.profile ?? "general") !== profile) return false;
+                if (executor && spec.executor && spec.executor !== executor) return false;
+                if (acpAgentId && spec.acpAgentId && spec.acpAgentId !== acpAgentId) return false;
+                if (evolutionWorktreePath && spec.worktreePath === evolutionWorktreePath) return true;
+                return normText(w.title) === normText(title)
+                  || normText(spec.goal) === normText(goal)
+                  || similarity(`${w.title} ${spec.goal}`, `${title} ${goal}`) >= 0.55;
+              });
+            if (recentDuplicate) {
+              const existingSpec = parseTaskSpec(recentDuplicate.taskSpecJson);
+              return {
+                output: {
+                  workSessionId: recentDuplicate.id,
+                  title: recentDuplicate.title,
+                  status: recentDuplicate.status,
+                  reused: true,
+                  note: "检测到同源后台任务仍在执行中，已直接复用该任务，未重复派发。",
+                  nodeId: existingSpec.nodeId ?? nodeId ?? "local",
+                  nodePolicy: existingSpec.nodePolicy ?? nodePolicy ?? "local",
+                },
+                dataClass: "personal",
+              };
+            }
+
             const { workSession, completion } = this.spawnWorkSession({
               parentSessionId: ctx.sessionId, title, goal,
               projectId: typeof args.projectId === "string" ? args.projectId : undefined,
               taskKind: typeof args.taskKind === "string" ? args.taskKind : undefined,
               domain: typeof args.domain === "string" ? args.domain : undefined,
-              profile: args.profile === "coding" ? "coding" : "general",
-              executor: typeof args.executor === "string" && VALID_EXECUTOR_CHOICES.has(args.executor) ? (args.executor as WorkExecutorChoice) : undefined,
-              acpAgentId: typeof args.acpAgentId === "string" ? args.acpAgentId : undefined,
+              profile,
+              executor,
+              acpAgentId,
               cwd: evolutionWorktreePath ?? (typeof args.cwd === "string" ? args.cwd : undefined),
               worktreePath: evolutionWorktreePath,
               allowedPaths: sanitizeScopePaths(args.allowedPaths),

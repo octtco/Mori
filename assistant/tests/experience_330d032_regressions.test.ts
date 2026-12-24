@@ -519,8 +519,8 @@ describe("Mori UX experience review regressions (UX1 – UX6)", () => {
     }
   });
 
-  test("UX5: default maxOutputTokens raised to 4096 and truncated metadata remains recorded", async () => {
-    expect(loadConfig([], {}).maxOutputTokens).toBe(4096);
+  test("UX5: default maxOutputTokens raised to 16384 and truncated metadata remains recorded", async () => {
+    expect(loadConfig([], {}).maxOutputTokens).toBe(16384);
     const dir = makeTempDir("ux5");
     const provider = makeProvider("trunc", "ux5-1", async function* () {
       yield* replyText("第一章 概述\n接口参数包括", "length");

@@ -368,6 +368,7 @@ function isCorruptionError(err: unknown): boolean {
 
 function inferSyntheticRootKind(ev: KernelModelTraceStart): TraceRootKind {
   const lane = (ev.cacheLane ?? "").trim().toLowerCase();
+  if (lane === "decision_point_eval" || lane === "decision_point_judge" || lane.startsWith("decision_point_")) return "replay";
   if (lane === "dreaming" || lane.startsWith("dreaming")) return "dreaming";
   if (lane === "side_distill" || lane.startsWith("side_distill")) return "side_distill";
   if (lane === "self_evolution" || lane.startsWith("evolution")) return "self_evolution";
@@ -1947,10 +1948,11 @@ export class TraceStore {
           let traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : active?.traceId) ?? null;
           let ownsRun = false;
           if (!traceId) {
+            const syntheticRootKind = inferSyntheticRootKind(ev);
             traceId = this.startRun({
-              rootKind: inferSyntheticRootKind(ev),
-              sessionId: ev.sessionId,
-              messageId: ev.messageId,
+              rootKind: syntheticRootKind,
+              sessionId: syntheticRootKind === "replay" ? null : ev.sessionId,
+              messageId: syntheticRootKind === "replay" ? null : ev.messageId,
               startedAt: ev.startedAt,
             }).traceId;
             ownsRun = true;

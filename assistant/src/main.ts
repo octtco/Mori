@@ -126,7 +126,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
     dailyBudgetUsd: posNum(env.ASSISTANT_DAILY_BUDGET_USD, Number.POSITIVE_INFINITY),
     researchDailyBudgetUsd: nonNeg(env.ASSISTANT_RESEARCH_BUDGET_USD, Number.POSITIVE_INFINITY),
     turnBudgetUsd: posNum(env.ASSISTANT_TURN_BUDGET_USD, Number.POSITIVE_INFINITY),
-    maxOutputTokens: Math.floor(posNum(env.ASSISTANT_MAX_OUTPUT_TOKENS, 4096)),
+    maxOutputTokens: Math.floor(posNum(env.ASSISTANT_MAX_OUTPUT_TOKENS, 16384)),
     maxBackups: Math.floor(posNum(env.ASSISTANT_MAX_BACKUPS, 10)),
     maxConcurrentSessions: Math.max(2, Math.floor(posNum(env.ASSISTANT_MAX_CONCURRENT_SESSIONS, 3))),
     backupOnly,

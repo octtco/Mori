@@ -110,6 +110,7 @@ export interface DreamUxReflectionResult {
   summary: string | null;
   findings: DreamUxReflectionFinding[];
   decisionPointCandidates?: DreamDecisionPointCandidate[];
+  truncated?: boolean;
 }
 
 export interface DreamTracePainPoint {
@@ -305,10 +306,10 @@ const STUCK_RUNNING_THRESHOLD_MS = 30 * 60_000;
 const UX_HIGH_STEP_TOOL_COUNT = 4;
 const UX_SLOW_TOOL_THRESHOLD_MS = 15_000;
 const UX_SLOW_USER_TURN_THRESHOLD_MS = 25_000;
-const MAX_UX_FRICTION_EPISODES = 12;
-const MAX_UX_REFLECTION_EPISODES = 6;
-const MAX_UX_REFLECTION_INPUT_CHARS = 3_500;
-const MAX_UX_REFLECTION_OUTPUT_TOKENS = 700;
+const MAX_UX_FRICTION_EPISODES = 50;
+const MAX_UX_REFLECTION_EPISODES = 30;
+const MAX_UX_REFLECTION_INPUT_CHARS = 60_000;
+const MAX_UX_REFLECTION_OUTPUT_TOKENS = 16_384;
 const MAX_TAIL_NOTICES = 5;
 const MAX_SESSION_CURSORS = 200;
 const MAX_NOTICE_CHARS = 160;
@@ -905,10 +906,10 @@ function renderReportMarkdown(report: DreamReport): string {
       const metricPart = metrics.length > 0 ? ` (${metrics.join(", ")})` : "";
       lines.push(`- [${ep.signals.join(", ")}] ${refs.join(" ")}${metricPart} — ${ep.summary}`);
       if (ep.userSnippet) {
-        lines.push(`  - User: ${ep.userSnippet}`);
+        lines.push(`  - User: ${sanitizeSingleLine(ep.userSnippet, 240)}`);
       }
       if (ep.followUpUserSnippet) {
-        lines.push(`  - Follow-up: ${ep.followUpUserSnippet}`);
+        lines.push(`  - Follow-up: ${sanitizeSingleLine(ep.followUpUserSnippet, 240)}`);
       }
     }
     if (uxSummary || uxFindings.length > 0) {
@@ -1556,7 +1557,7 @@ export class DreamingService {
         for (const sig of patch.signals) ep.signals.add(sig);
       }
       if (patch.reason) {
-        const cleanReason = sanitizeSingleLine(patch.reason, 180);
+        const cleanReason = sanitizeSingleLine(patch.reason, 400);
         if (cleanReason && !ep.reasons.includes(cleanReason)) {
           ep.reasons.push(cleanReason);
         }
@@ -1583,15 +1584,15 @@ export class DreamingService {
         }
       }
       if (!ep.userSnippet && patch.userSnippet) {
-        const clean = sanitizeSingleLine(patch.userSnippet, 160);
+        const clean = sanitizeSingleLine(patch.userSnippet, 1_200);
         if (clean) ep.userSnippet = clean;
       }
       if (!ep.assistantSnippet && patch.assistantSnippet) {
-        const clean = sanitizeSingleLine(patch.assistantSnippet, 160);
+        const clean = sanitizeSingleLine(patch.assistantSnippet, 1_200);
         if (clean) ep.assistantSnippet = clean;
       }
       if (!ep.followUpUserSnippet && patch.followUpUserSnippet) {
-        const clean = sanitizeSingleLine(patch.followUpUserSnippet, 160);
+        const clean = sanitizeSingleLine(patch.followUpUserSnippet, 800);
         if (clean) ep.followUpUserSnippet = clean;
       }
       return ep;
@@ -3025,11 +3026,11 @@ export class DreamingService {
           ...(ep.durationMs !== null ? { durationMs: ep.durationMs } : {}),
           ...(ep.toolCallCount > 0 ? { toolCallCount: ep.toolCallCount } : {}),
           ...(ep.maxToolDurationMs !== null ? { maxToolDurationMs: ep.maxToolDurationMs } : {}),
-          ...(ep.toolsUsed.length > 0 ? { toolsUsed: ep.toolsUsed.slice(0, 8) } : {}),
-          ...(ep.userSnippet ? { user: sanitizeSingleLine(ep.userSnippet, 140) } : {}),
-          ...(ep.assistantSnippet ? { assistant: sanitizeSingleLine(ep.assistantSnippet, 140) } : {}),
-          ...(ep.followUpUserSnippet ? { followUpUser: sanitizeSingleLine(ep.followUpUserSnippet, 140) } : {}),
-          summary: sanitizeSingleLine(ep.summary, 200),
+          ...(ep.toolsUsed.length > 0 ? { toolsUsed: ep.toolsUsed.slice(0, 20) } : {}),
+          ...(ep.userSnippet ? { user: sanitizeSingleLine(ep.userSnippet, 1_000) } : {}),
+          ...(ep.assistantSnippet ? { assistant: sanitizeSingleLine(ep.assistantSnippet, 1_000) } : {}),
+          ...(ep.followUpUserSnippet ? { followUpUser: sanitizeSingleLine(ep.followUpUserSnippet, 600) } : {}),
+          summary: sanitizeSingleLine(ep.summary, 400),
         };
         const candidate = `${header}${JSON.stringify([...payloadItems, item])}`;
         if (candidate.length <= MAX_UX_REFLECTION_INPUT_CHARS) {
@@ -3057,6 +3058,7 @@ export class DreamingService {
       const primary = this.db.getOrCreatePrimaryBotSession();
       const activeTrace = getCurrentTraceContext();
       let rawText = "";
+      let finishReason: string | undefined;
       for await (const chunk of this.gateway.streamModel({
         sessionId: primary.id,
         roleSlot: "companion",
@@ -3067,7 +3069,7 @@ export class DreamingService {
         instructions: [
           "你是 Alcor 的后台对话体验（UX）复盘助手，专注发现零报错但体验低效的交互/提示词/工具契约盲区。",
           "严格基于输入片段分析，禁止编造文件名、工具名或 traceId。",
-          "请输出 JSON：{\"summary\":\"一句话概括主要 UX 盲区\",\"findings\":[{\"title\":\"简短标题\",\"blindSpot\":\"具体盲区表现\",\"minimalImprovement\":\"最小可落地改进\",\"evidenceRefs\":[\"trace:...或msg:...或audit:...\"],\"suggestedArea\":\"prompt|tool_contract|routing|ux\"}],\"decisionPointCandidates\":[{\"episodeId\":\"来自输入的id\",\"title\":\"简短用例名\",\"behaviorId\":\"行为类别\",\"expectation\":\"该决策点下一轮应有的正确动作\",\"mustDo\":[\"应做项\"],\"mustAvoid\":[\"禁做项\"]}]}，最多 4 条 findings、最多 3 条 decisionPointCandidates。",
+          "请输出完整 JSON：{\"summary\":\"概括主要 UX 盲区与优先级\",\"findings\":[{\"title\":\"简短标题\",\"blindSpot\":\"具体盲区表现与证据细节\",\"minimalImprovement\":\"具体可落地的改进方案\",\"evidenceRefs\":[\"trace:...或msg:...或audit:...\"],\"suggestedArea\":\"prompt|tool_contract|routing|ux\"}],\"decisionPointCandidates\":[{\"episodeId\":\"来自输入的id\",\"title\":\"简短用例名\",\"behaviorId\":\"行为类别\",\"expectation\":\"该决策点下一轮应有的正确动作\",\"mustDo\":[\"应做项\"],\"mustAvoid\":[\"禁做项\"]}]}。按真实证据完整列出所有重要发现，不因条数限制漏掉问题，也不要为凑数编造。",
         ].join("\n"),
         messages: [{ role: "user", content: prompt, dataClass: "personal" }],
         maxOutputTokens: MAX_UX_REFLECTION_OUTPUT_TOKENS,
@@ -3076,11 +3078,15 @@ export class DreamingService {
         queryPreview: "dreaming_ux_reflection",
       })) {
         if (chunk.type === "delta") rawText += chunk.text;
-        if (chunk.type === "completed") rawText = chunk.text || rawText;
+        if (chunk.type === "completed") {
+          rawText = chunk.text || rawText;
+          finishReason = chunk.finishReason;
+        }
       }
 
       const trimmed = rawText.trim();
       if (!trimmed) return empty;
+      const wasTruncated = finishReason === "length" || finishReason === "max_tokens";
 
       const defaultRef = topEpisodes[0]?.traceId ? `trace:${topEpisodes[0].traceId}` : (topEpisodes[0]?.id ?? "");
       const unfenced = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
@@ -3092,18 +3098,18 @@ export class DreamingService {
         };
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const summary = typeof parsed.summary === "string"
-            ? (sanitizeSingleLine(parsed.summary, 280) || null)
+            ? (sanitizeSingleLine(parsed.summary, 1_200) || null)
             : null;
           const findings: DreamUxReflectionFinding[] = [];
           const decisionPointCandidates: DreamDecisionPointCandidate[] = [];
           if (Array.isArray(parsed.findings)) {
-            for (const item of parsed.findings.slice(0, 4)) {
+            for (const item of parsed.findings.slice(0, 12)) {
               if (!item || typeof item !== "object") continue;
-              const title = sanitizeSingleLine(typeof item.title === "string" ? item.title : "", 120);
-              const blindSpot = sanitizeSingleLine(typeof item.blindSpot === "string" ? item.blindSpot : "", 260);
+              const title = sanitizeSingleLine(typeof item.title === "string" ? item.title : "", 200);
+              const blindSpot = sanitizeSingleLine(typeof item.blindSpot === "string" ? item.blindSpot : "", 1_200);
               const minimalImprovement = sanitizeSingleLine(
                 typeof item.minimalImprovement === "string" ? item.minimalImprovement : "",
-                260,
+                1_200,
               );
               if (!title && !blindSpot && !minimalImprovement) continue;
               const rawRefs = Array.isArray(item.evidenceRefs) ? item.evidenceRefs : [];
@@ -3114,7 +3120,7 @@ export class DreamingService {
                     .map((r) => sanitizeSingleLine(r, 120))
                     .filter(Boolean),
                 ),
-              ).slice(0, 6);
+              ).slice(0, 12);
               if (evidenceRefs.length === 0 && defaultRef) {
                 evidenceRefs.push(defaultRef);
               }
@@ -3132,19 +3138,19 @@ export class DreamingService {
           }
           if (Array.isArray(parsed.decisionPointCandidates)) {
             const validIds = new Set(topEpisodes.map((e) => e.id));
-            for (const item of parsed.decisionPointCandidates.slice(0, 3)) {
+            for (const item of parsed.decisionPointCandidates.slice(0, 10)) {
               if (!item || typeof item !== "object") continue;
               const episodeId = typeof item.episodeId === "string" ? item.episodeId.trim() : "";
               if (!episodeId || !validIds.has(episodeId)) continue;
-              const expectation = sanitizeSingleLine(typeof item.expectation === "string" ? item.expectation : "", 260);
+              const expectation = sanitizeSingleLine(typeof item.expectation === "string" ? item.expectation : "", 600);
               if (!expectation) continue;
-              const title = sanitizeSingleLine(typeof item.title === "string" ? item.title : "", 100) || undefined;
+              const title = sanitizeSingleLine(typeof item.title === "string" ? item.title : "", 140) || undefined;
               const behaviorId = sanitizeSingleLine(typeof item.behaviorId === "string" ? item.behaviorId : "", 48) || undefined;
               const mustDo = Array.isArray(item.mustDo)
-                ? item.mustDo.filter((v): v is string => typeof v === "string").map((v) => sanitizeSingleLine(v, 140)).filter(Boolean).slice(0, 4)
+                ? item.mustDo.filter((v): v is string => typeof v === "string").map((v) => sanitizeSingleLine(v, 240)).filter(Boolean).slice(0, 6)
                 : undefined;
               const mustAvoid = Array.isArray(item.mustAvoid)
-                ? item.mustAvoid.filter((v): v is string => typeof v === "string").map((v) => sanitizeSingleLine(v, 140)).filter(Boolean).slice(0, 4)
+                ? item.mustAvoid.filter((v): v is string => typeof v === "string").map((v) => sanitizeSingleLine(v, 240)).filter(Boolean).slice(0, 6)
                 : undefined;
               decisionPointCandidates.push({
                 episodeId,
@@ -3170,6 +3176,16 @@ export class DreamingService {
         // Non-JSON response falls through to concise sanitized text summary.
       }
 
+      if (wasTruncated || unfenced.startsWith("{")) {
+        return {
+          summary: wasTruncated
+            ? "UX 复盘输出触及 token 上限被截断，未能完成结构化 JSON 解析。"
+            : null,
+          findings: [],
+          truncated: true,
+        };
+      }
+
       const fallbackSummary = sanitizeSingleLine(trimmed, 320);
       if (!fallbackSummary) return empty;
       return {
@@ -3189,12 +3205,19 @@ export class DreamingService {
       if (slot.isMock || slot.channelDataScope === "public_only") return null;
       const primary = this.db.getOrCreatePrimaryBotSession();
       const prompt = sanitizeText(
-        `请基于以下只读运行快照写一句不超过 100 字的中文诊断备注（严禁编造未出现的事实）：\n${JSON.stringify({
-          painPoints: snapshot.tracePainPoints.slice(0, 3).map((p) => ({ code: p.errorCode, count: p.count, tool: p.toolName })),
+        `请基于以下只读运行快照写一段简洁清晰的系统运维诊断总结（严禁编造未出现的事实）：\n${JSON.stringify({
+          painPoints: snapshot.tracePainPoints.slice(0, 12).map((p) => ({
+            code: p.errorCode,
+            classification: p.classification,
+            count: p.count,
+            tool: p.toolName,
+            sample: p.sampleMessage,
+          })),
           acpResearch: snapshot.acpResearchNeeded.map((a) => `${a.agentId}:${a.previousVersion}->${a.version}`),
+          acpLowPass: snapshot.acpLowPassAgents,
           candidates: snapshot.activeCandidates.filter((c) => c.eligibleForPromotion).map((c) => c.title),
         })}`,
-        1800,
+        12_000,
       );
       if (!prompt || detectInlineSecretPattern([prompt])) return null;
       let text = "";
@@ -3206,9 +3229,9 @@ export class DreamingService {
         pool: "background_research",
         traceId: activeTrace?.traceId,
         spanId: activeTrace?.spanId,
-        instructions: "你是谨慎的系统运维诊断助手，只输出一句简洁中文总结。",
+        instructions: "你是严谨的系统运维诊断助手，基于真实快照给出简洁清晰的中文诊断结论与关注重点。",
         messages: [{ role: "user", content: prompt, dataClass: "personal" }],
-        maxOutputTokens: 120,
+        maxOutputTokens: 4_096,
         allowRestrictedModelEgress: false,
         metadata: { cacheLane: "dreaming" },
         queryPreview: "dreaming_synthesis",
@@ -3216,7 +3239,7 @@ export class DreamingService {
         if (chunk.type === "delta") text += chunk.text;
         if (chunk.type === "completed") text = chunk.text || text;
       }
-      return sanitizeSingleLine(text, 160) || null;
+      return sanitizeSingleLine(text, 1_200) || null;
     } catch {
       // Optional model note is strictly fail-open.
       return null;
@@ -3238,9 +3261,11 @@ export class DreamingService {
 
   private async executeDreamRun(options: DreamRunOptions = {}): Promise<DreamRunResult> {
     const force = options.force === true;
+    const wallStartMs = Date.now();
     const nowDate = options.now ?? this.nowFn();
     const nowIso = nowDate.toISOString();
     const nowMs = nowDate.getTime();
+    const clockStamp = () => new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString();
     const windowHours = clampWindowHours(options.windowHours);
 
     if (!force && !this.enabled) {
@@ -3373,7 +3398,6 @@ export class DreamingService {
       }
 
       const synthSpanId = this.traceStore && dreamTraceId ? newSpanId() : null;
-      const clockStamp = () => (options.now ? nowIso : new Date().toISOString());
       if (this.traceStore && dreamTraceId && synthSpanId) {
         this.traceStore.startSpan({
           spanId: synthSpanId,
@@ -3388,6 +3412,7 @@ export class DreamingService {
       }
 
       let uxReflectionCandidates: DreamDecisionPointCandidate[] = [];
+      let uxReflectionTruncated = false;
       const runSynthesis = async () => {
         if (options.synthesizer) {
           try {
@@ -3432,6 +3457,10 @@ export class DreamingService {
             uxReflectionSummary = uxReflection.summary;
             uxReflectionFindings = uxReflection.findings;
             uxReflectionCandidates = uxReflection.decisionPointCandidates ?? [];
+            if (uxReflection.truncated) {
+              uxReflectionTruncated = true;
+              notes.push("UX 复盘模型输出被截断，结构化 findings 已降级为空，请关注输出上限或输入体量。");
+            }
           }
         }
       };
@@ -3452,6 +3481,7 @@ export class DreamingService {
               noteCount: notes.length,
               uxFrictionCount: uxFrictionEpisodes.length,
               uxFindingCount: uxReflectionFindings.length,
+              ...(uxReflectionTruncated ? { uxReflectionTruncated: true } : {}),
             },
           });
         }
@@ -3640,7 +3670,7 @@ export class DreamingService {
         ? await runWithTraceContext({ traceId: dreamTraceId, spanId: dreamRootSpanId, rootKind: "dreaming" }, executeBody)
         : await executeBody();
       if (this.traceStore && dreamTraceId && dreamRootSpanId) {
-        const endStamp = options.now ? nowIso : new Date().toISOString();
+        const endStamp = clockStamp();
         this.traceStore.finishSpan({
           spanId: dreamRootSpanId,
           traceId: dreamTraceId,
@@ -3657,7 +3687,7 @@ export class DreamingService {
       return result;
     } catch (err) {
       if (this.traceStore && dreamTraceId && dreamRootSpanId) {
-        const endStamp = options.now ? nowIso : new Date().toISOString();
+        const endStamp = clockStamp();
         const msg = err instanceof Error ? err.message : String(err);
         this.traceStore.finishSpan({
           spanId: dreamRootSpanId,
