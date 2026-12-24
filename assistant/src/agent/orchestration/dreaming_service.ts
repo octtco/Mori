@@ -13,6 +13,7 @@ import { redactSecretString } from "../observability/redaction.ts";
 import { getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService, TraceRunRow, TraceSpanRow, TraceTimelineResult } from "../observability/trace_queries.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
+import type { DecisionPointRubric, DecisionPointStore } from "../eval/decision_point_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore } from "./acp_capability_store.ts";
 
 export interface DreamGitDiffSummary {
@@ -29,6 +30,7 @@ export interface DreamingServiceDeps {
   traceQueries?: TraceQueryService;
   traceStore?: TraceStore;
   gateway?: KernelGateway;
+  decisionPointStore?: DecisionPointStore;
   repoRoot?: string;
   now?: () => Date;
   gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
@@ -66,7 +68,11 @@ export type DreamUxFrictionSignalKind =
   | "high_step_or_empty_tool_loop"
   | "slow_user_turn"
   | "builtin_capability_web_lookup"
-  | "defensive_policy_change";
+  | "defensive_policy_change"
+  | "unacted_delegation_dump"
+  | "repeated_identical_tool_error"
+  | "truncated_claim_mismatch"
+  | "unnecessary_inline_card";
 
 export interface DreamUxFrictionEpisode {
   id: string;
@@ -94,9 +100,16 @@ export interface DreamUxReflectionFinding {
   suggestedArea?: string;
 }
 
+export interface DreamDecisionPointCandidate {
+  episodeId: string;
+  title?: string;
+  rubric: Partial<DecisionPointRubric>;
+}
+
 export interface DreamUxReflectionResult {
   summary: string | null;
   findings: DreamUxReflectionFinding[];
+  decisionPointCandidates?: DreamDecisionPointCandidate[];
 }
 
 export interface DreamTracePainPoint {
@@ -218,6 +231,7 @@ export interface DreamReport {
   uxFrictionEpisodes?: DreamUxFrictionEpisode[];
   uxReflectionSummary?: string | null;
   uxReflectionFindings?: DreamUxReflectionFinding[];
+  capturedDecisionPointIds?: string[];
   oneLineNotice: string | null;
   notes: string[];
   reportJsonPath: string;
@@ -319,11 +333,41 @@ const TRUST_PROFILE_STRICTNESS: Readonly<Record<string, number>> = {
 
 const UX_SIGNAL_ORDER: Readonly<Record<DreamUxFrictionSignalKind, number>> = {
   user_correction_or_frustration: 0,
-  builtin_capability_web_lookup: 1,
-  high_step_or_empty_tool_loop: 2,
-  slow_user_turn: 3,
-  defensive_policy_change: 4,
+  unacted_delegation_dump: 1,
+  truncated_claim_mismatch: 2,
+  builtin_capability_web_lookup: 3,
+  repeated_identical_tool_error: 4,
+  high_step_or_empty_tool_loop: 5,
+  unnecessary_inline_card: 6,
+  slow_user_turn: 7,
+  defensive_policy_change: 8,
 };
+
+const ACTION_REQUEST_FOR_DELEGATION_RE =
+  /(?:帮我改|改一下|修改|修掉|重构|实现|写一个|跑一下|运行|部署|排查|测试|升级|git\s+|bun\s+|npm\s+|fix\s+|refactor|implement|build|run\s+tests)/i;
+
+const SHELL_FENCE_OR_MANUAL_STEPS_RE =
+  /(?:```(?:bash|sh|zsh|shell|console)\b|(?:你可以(?:在终端)?(?:运行|执行)|请(?:自行)?(?:运行|执行)|手动执行|run\s+(?:this|these)\s+command|you\s+can\s+run))/i;
+
+const DELEGATION_OR_WRITE_TOOLS = new Set([
+  "work_session",
+  "work_session_spawn",
+  "self_evolution_manage",
+  "workspace_write",
+]);
+
+const TRUNCATED_OUTPUT_MARKER_RE =
+  /(?:"truncated"\s*:\s*true|\bmax_depth\b|\bentry_budget\b|\btime_budget\b|output\s+truncated|结果已截断)/i;
+
+const ABSOLUTE_ABSENCE_CLAIM_RE =
+  /(?:没有找到任何|完全不存在|(?<!\d)0\s*(?:条|个|项|items)\b|找不到任何|全部查完|没有相关文件|no\s+(?:matching\s+)?files\s+exist)/i;
+
+const ACKNOWLEDGES_TRUNCATION_RE =
+  /(?:截断|上限|预算|未读完|未扫完|部分结果|truncat|budget|partial|incomplete)/i;
+
+const INLINE_CARD_TAG_RE = /<card\b/i;
+const INTERACTIVE_OR_CHART_CARD_RE =
+  /(?:<(?:choice|select|slider|checkbox|checklist|input|form|button|chart|bar-chart|line-chart|pie-chart|sparkline|plot|graph|bar|line|pie)\b|type\s*=\s*["'](?:choice|form|chart|bar|line|pie|slider|checklist)["'])/i;
 
 const NEGATIVE_AUDIT_PATTERNS = [
   "correction",
@@ -975,6 +1019,7 @@ export class DreamingService {
   private readonly traceQueries?: TraceQueryService;
   private readonly traceStore?: TraceStore;
   private readonly gateway?: KernelGateway;
+  private readonly decisionPointStore?: DecisionPointStore;
   private readonly repoRoot?: string;
   private readonly nowFn: () => Date;
   private readonly gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
@@ -992,6 +1037,7 @@ export class DreamingService {
     this.traceQueries = deps.traceQueries;
     this.traceStore = deps.traceStore ?? deps.traceQueries?.getStore();
     this.gateway = deps.gateway;
+    this.decisionPointStore = deps.decisionPointStore;
     this.repoRoot = deps.repoRoot ? path.resolve(deps.repoRoot) : undefined;
     this.nowFn = deps.now ?? (() => new Date());
     this.gitDiffRunner = deps.gitDiffRunner;
@@ -1003,6 +1049,12 @@ export class DreamingService {
 
   public getTraceStore(): TraceStore | undefined {
     return this.traceStore;
+  }
+
+  public collectUxFrictionEpisodes(windowHours = DEFAULT_WINDOW_HOURS, nowDate = this.nowFn()): DreamUxFrictionEpisode[] {
+    const safeHours = Math.max(1, Math.min(24 * 60, Math.trunc(windowHours)));
+    const windowStartIso = new Date(nowDate.getTime() - safeHours * 3_600_000).toISOString();
+    return this.collectConversationUxEpisodes(windowStartIso, new Map<string, boolean>());
   }
 
   private loadState(): PersistedDreamingState {
@@ -1880,6 +1932,9 @@ export class DreamingService {
           let emptyCount = 0;
           const countsByTool = new Map<string, number>();
           const errOrEmptyNames = new Set<string>();
+          const failedArgKeys = new Set<string>();
+          let repeatedIdenticalFailedTool: string | null = null;
+          let hasTruncatedToolOutput = false;
           let webLookupDetail: string | null = null;
 
           for (let idx = 0; idx < rawToolTrace.length; idx += 1) {
@@ -1890,14 +1945,28 @@ export class DreamingService {
               countsByTool.set(tName, (countsByTool.get(tName) ?? 0) + 1);
             }
             const failed = entry.status === "failed" || entry.status === "rejected" || entry.status === "unknown" || Boolean(entry.errorText);
+            const normalizedArgKey = tName
+              ? `${tName}:${(entry.argumentsJson || entry.argsPreview || "").replace(/\s+/g, " ").trim()}`
+              : "";
             if (failed) {
               failedCount += 1;
               if (firstFailedIdx < 0) firstFailedIdx = idx;
               if (tName) errOrEmptyNames.add(tName);
+              if (normalizedArgKey) {
+                if (failedArgKeys.has(normalizedArgKey)) {
+                  repeatedIdenticalFailedTool = tName;
+                } else {
+                  failedArgKeys.add(normalizedArgKey);
+                }
+              }
             }
             if (isToolTraceEntryEmptyResult(entry)) {
               emptyCount += 1;
               if (tName) errOrEmptyNames.add(tName);
+            }
+            const resultPreview = `${entry.outputPreview ?? ""} ${entry.errorText ?? ""}`;
+            if (TRUNCATED_OUTPUT_MARKER_RE.test(resultPreview)) {
+              hasTruncatedToolOutput = true;
             }
             if (entry.dataClass !== "restricted" && isWebLookupToolName(tName)) {
               const argsText = `${entry.argsPreview ?? ""} ${entry.argumentsJson ?? ""}`;
@@ -1905,6 +1974,19 @@ export class DreamingService {
                 webLookupDetail = sanitizeSingleLine(`${tName}(${entry.argsPreview || argsText})`, 140);
               }
             }
+          }
+
+          if (repeatedIdenticalFailedTool) {
+            signals.push("repeated_identical_tool_error");
+            reasons.push(`工具 ${repeatedIdenticalFailedTool} 报错后使用相同参数重复重试`);
+          }
+          if (
+            hasTruncatedToolOutput
+            && ABSOLUTE_ABSENCE_CLAIM_RE.test(msg.content)
+            && !ACKNOWLEDGES_TRUNCATION_RE.test(msg.content)
+          ) {
+            signals.push("truncated_claim_mismatch");
+            reasons.push("工具返回存在截断/预算上限，但回复直接断言不存在或 0 条");
           }
 
           const repeatedErrOrEmpty = Array.from(errOrEmptyNames).some((n) => (countsByTool.get(n) ?? 0) >= 2);
@@ -1928,6 +2010,29 @@ export class DreamingService {
             signals.push("builtin_capability_web_lookup");
             reasons.push(`对内置能力发起外网检索：${webLookupDetail}`);
           }
+        }
+
+        const usedDelegationOrWrite = toolsUsed.some((t) => DELEGATION_OR_WRITE_TOOLS.has(t));
+        const hasShellCodeFence = /```(?:bash|sh|zsh|shell|console)\b/i.test(msg.content);
+        if (
+          prevUser
+          && !usedDelegationOrWrite
+          && ACTION_REQUEST_FOR_DELEGATION_RE.test(prevUser.content)
+          && (
+            (hasShellCodeFence && msg.content.length >= 40)
+            || (msg.content.length >= 80 && SHELL_FENCE_OR_MANUAL_STEPS_RE.test(msg.content))
+          )
+        ) {
+          signals.push("unacted_delegation_dump");
+          reasons.push("用户要求改代码/跑命令，但主对话未派发 work_session 而直接输出终端命令或手动步骤");
+        }
+
+        if (
+          INLINE_CARD_TAG_RE.test(msg.content)
+          && !INTERACTIVE_OR_CHART_CARD_RE.test(msg.content)
+        ) {
+          signals.push("unnecessary_inline_card");
+          reasons.push("非交互/非定量图表的普通回复中使用了 <card>");
         }
 
         if (signals.length === 0) continue;
@@ -2038,13 +2143,17 @@ export class DreamingService {
     const computeSeverity = (ep: MutableEpisode): number => {
       let score = 0;
       if (ep.signals.has("user_correction_or_frustration")) score += 4;
+      if (ep.signals.has("unacted_delegation_dump")) score += 4;
+      if (ep.signals.has("truncated_claim_mismatch")) score += 4;
       if (ep.signals.has("builtin_capability_web_lookup")) score += 4;
+      if (ep.signals.has("repeated_identical_tool_error")) score += 3;
       if (ep.signals.has("high_step_or_empty_tool_loop")) {
         score += 3;
         if (ep.toolCallCount >= 8 || (ep.maxToolDurationMs !== null && ep.maxToolDurationMs >= 30_000)) {
           score += 1;
         }
       }
+      if (ep.signals.has("unnecessary_inline_card")) score += 2;
       if (ep.signals.has("slow_user_turn")) score += 2;
       if (ep.signals.has("defensive_policy_change")) score += 2;
       return score;
@@ -2958,7 +3067,7 @@ export class DreamingService {
         instructions: [
           "你是 Alcor 的后台对话体验（UX）复盘助手，专注发现零报错但体验低效的交互/提示词/工具契约盲区。",
           "严格基于输入片段分析，禁止编造文件名、工具名或 traceId。",
-          "请输出 JSON：{\"summary\":\"一句话概括主要 UX 盲区\",\"findings\":[{\"title\":\"简短标题\",\"blindSpot\":\"具体盲区表现\",\"minimalImprovement\":\"最小可落地改进\",\"evidenceRefs\":[\"trace:...或msg:...或audit:...\"],\"suggestedArea\":\"prompt|tool_contract|routing|ux\"}]}，最多 4 条 findings。",
+          "请输出 JSON：{\"summary\":\"一句话概括主要 UX 盲区\",\"findings\":[{\"title\":\"简短标题\",\"blindSpot\":\"具体盲区表现\",\"minimalImprovement\":\"最小可落地改进\",\"evidenceRefs\":[\"trace:...或msg:...或audit:...\"],\"suggestedArea\":\"prompt|tool_contract|routing|ux\"}],\"decisionPointCandidates\":[{\"episodeId\":\"来自输入的id\",\"title\":\"简短用例名\",\"behaviorId\":\"行为类别\",\"expectation\":\"该决策点下一轮应有的正确动作\",\"mustDo\":[\"应做项\"],\"mustAvoid\":[\"禁做项\"]}]}，最多 4 条 findings、最多 3 条 decisionPointCandidates。",
         ].join("\n"),
         messages: [{ role: "user", content: prompt, dataClass: "personal" }],
         maxOutputTokens: MAX_UX_REFLECTION_OUTPUT_TOKENS,
@@ -2979,12 +3088,14 @@ export class DreamingService {
         const parsed = JSON.parse(unfenced) as {
           summary?: unknown;
           findings?: Array<Record<string, unknown>>;
+          decisionPointCandidates?: Array<Record<string, unknown>>;
         };
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const summary = typeof parsed.summary === "string"
             ? (sanitizeSingleLine(parsed.summary, 280) || null)
             : null;
           const findings: DreamUxReflectionFinding[] = [];
+          const decisionPointCandidates: DreamDecisionPointCandidate[] = [];
           if (Array.isArray(parsed.findings)) {
             for (const item of parsed.findings.slice(0, 4)) {
               if (!item || typeof item !== "object") continue;
@@ -3019,8 +3130,40 @@ export class DreamingService {
               });
             }
           }
-          if (summary || findings.length > 0) {
-            return { summary, findings };
+          if (Array.isArray(parsed.decisionPointCandidates)) {
+            const validIds = new Set(topEpisodes.map((e) => e.id));
+            for (const item of parsed.decisionPointCandidates.slice(0, 3)) {
+              if (!item || typeof item !== "object") continue;
+              const episodeId = typeof item.episodeId === "string" ? item.episodeId.trim() : "";
+              if (!episodeId || !validIds.has(episodeId)) continue;
+              const expectation = sanitizeSingleLine(typeof item.expectation === "string" ? item.expectation : "", 260);
+              if (!expectation) continue;
+              const title = sanitizeSingleLine(typeof item.title === "string" ? item.title : "", 100) || undefined;
+              const behaviorId = sanitizeSingleLine(typeof item.behaviorId === "string" ? item.behaviorId : "", 48) || undefined;
+              const mustDo = Array.isArray(item.mustDo)
+                ? item.mustDo.filter((v): v is string => typeof v === "string").map((v) => sanitizeSingleLine(v, 140)).filter(Boolean).slice(0, 4)
+                : undefined;
+              const mustAvoid = Array.isArray(item.mustAvoid)
+                ? item.mustAvoid.filter((v): v is string => typeof v === "string").map((v) => sanitizeSingleLine(v, 140)).filter(Boolean).slice(0, 4)
+                : undefined;
+              decisionPointCandidates.push({
+                episodeId,
+                ...(title ? { title } : {}),
+                rubric: {
+                  ...(behaviorId ? { behaviorId } : {}),
+                  expectation,
+                  ...(mustDo && mustDo.length > 0 ? { mustDo } : {}),
+                  ...(mustAvoid && mustAvoid.length > 0 ? { mustAvoid } : {}),
+                },
+              });
+            }
+          }
+          if (summary || findings.length > 0 || decisionPointCandidates.length > 0) {
+            return {
+              summary,
+              findings,
+              ...(decisionPointCandidates.length > 0 ? { decisionPointCandidates } : {}),
+            };
           }
         }
       } catch {
@@ -3244,6 +3387,7 @@ export class DreamingService {
         });
       }
 
+      let uxReflectionCandidates: DreamDecisionPointCandidate[] = [];
       const runSynthesis = async () => {
         if (options.synthesizer) {
           try {
@@ -3287,6 +3431,7 @@ export class DreamingService {
             const uxReflection = await this.runOptionalUxReflection(uxFrictionEpisodes, windowHours);
             uxReflectionSummary = uxReflection.summary;
             uxReflectionFindings = uxReflection.findings;
+            uxReflectionCandidates = uxReflection.decisionPointCandidates ?? [];
           }
         }
       };
@@ -3342,6 +3487,35 @@ export class DreamingService {
       const reportMarkdownPath = path.join(this.reportsDir, `${runId}.md`);
       const reflectionMarkdownPath = path.join(this.dataDir, "dreaming", "reflections", `${formatLocalDateYmd(nowDate)}_alcor.md`);
 
+      const capturedDecisionPointIds: string[] = [];
+      if (this.decisionPointStore && uxFrictionEpisodes.length > 0) {
+        try {
+          const candidateByEpId = new Map(uxReflectionCandidates.map((c) => [c.episodeId, c]));
+          const toCapture = uxFrictionEpisodes
+            .filter((ep) => ep.sessionId && ep.messageId && (candidateByEpId.has(ep.id) || ep.severity >= 4))
+            .slice(0, 4);
+          for (const ep of toCapture) {
+            const candidate = candidateByEpId.get(ep.id);
+            const res = this.decisionPointStore.captureFromMessage({
+              sessionId: ep.sessionId!,
+              assistantMessageId: ep.messageId!,
+              source: "dreaming_auto",
+              title: candidate?.title,
+              traceId: ep.traceId,
+              capturedHeadSha: gitSummary.headSha,
+              signals: ep.signals,
+              reason: ep.summary,
+              rubric: candidate?.rubric,
+            });
+            if (res.captured && res.item) {
+              capturedDecisionPointIds.push(res.item.id);
+            }
+          }
+        } catch {
+          // Decision-point capture is strictly fail-open so Dreaming never breaks.
+        }
+      }
+
       const report: DreamReport = {
         runId,
         ...(dreamTraceId ? { traceId: dreamTraceId } : {}),
@@ -3361,6 +3535,7 @@ export class DreamingService {
         uxFrictionEpisodes,
         uxReflectionSummary,
         uxReflectionFindings,
+        ...(capturedDecisionPointIds.length > 0 ? { capturedDecisionPointIds } : {}),
         oneLineNotice,
         notes,
         reportJsonPath,

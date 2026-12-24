@@ -12,6 +12,7 @@
     "verify": "bun run scripts/verify.ts",
     "backup": "bun run src/main.ts --backup-only",
     "trace": "bun run scripts/trace.ts",
+    "eval": "bun run scripts/eval.ts",
     "node": "bun run src/node/alcor_node_cli.ts"
   }
 }

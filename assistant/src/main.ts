@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
+import { DecisionPointRunner } from "./agent/eval/decision_point_runner.ts";
+import { DecisionPointStore } from "./agent/eval/decision_point_store.ts";
+import { COMPANION_GROUNDING_PROTOCOL } from "./agent/identity/kernel_prompt.ts";
 import {
   AcpCapabilityStore, collectWikiUnavailableAcpWarnings, createAcpAgentManageTool,
 } from "./agent/orchestration/acp_capability_store.ts";
@@ -40,6 +44,7 @@ import {
   createDreamNoticeContextContributor,
   createRuntimeHealthPulseContextContributor,
   createWorkingStateContextContributor,
+  toolAllowedInSession,
 } from "./agent/core/context_builder.ts";
 import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
 import { PermissionPolicyManager } from "./agent/core/permission_policy.ts";
@@ -153,7 +158,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
   deviceNodeHub: DeviceNodeHub;
-  dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService; autoEvolutionRunner: AutoEvolutionRunner;
+  dreamingService: DreamingService; decisionPointStore: DecisionPointStore; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService; autoEvolutionRunner: AutoEvolutionRunner;
   segmentedContext: SegmentedContextStore;
   legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager; inlineCards: InlineCardsService;
@@ -821,6 +826,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   );
   workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
+  const decisionPointStore = new DecisionPointStore(config.dataDir, db);
   const dreamingService = new DreamingService({
     dataDir: config.dataDir,
     db,
@@ -830,6 +836,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     traceQueries,
     traceStore,
     gateway,
+    decisionPointStore,
     repoRoot,
     gitDiffRunner: overrides.dreamingGitDiffRunner,
   });
@@ -1012,6 +1019,38 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       `- 下一步：可在设置 → 自主进化记录中一键重试，或直接回复让我换代理重跑 / 诊断原因。`,
     ].join("\n");
   };
+  const defaultDecisionPointEvalHook = async (
+    proposal: SelfEvolutionProposal,
+    worktreePath: string,
+  ) => {
+    const slot = gateway.getSlotInfo("companion");
+    if (slot.isMock || slot.channelDataScope === "public_only") return null;
+    const cases = decisionPointStore.list({ status: "active", limit: 10 });
+    if (cases.length === 0) return null;
+    const wtKernelPath = path.join(worktreePath, "assistant", "src", "agent", "identity", "kernel_prompt.ts");
+    if (!fs.existsSync(wtKernelPath)) return null;
+    const mod = await import(`${wtKernelPath}?t=${Date.now()}`);
+    if (typeof mod.COMPANION_GROUNDING_PROTOCOL !== "string") return null;
+    const baseInstructions = identity.compileSystemInstructions(COMPANION_GROUNDING_PROTOCOL, "bot");
+    const headInstructions = identity.compileSystemInstructions(mod.COMPANION_GROUNDING_PROTOCOL, "bot");
+    if (baseInstructions === headInstructions) return null;
+    const companionTools = toolGateway.listDescriptors().filter((t) => toolAllowedInSession(t.name, "bot"));
+    const runner = new DecisionPointRunner({ dataDir: config.dataDir, db, gateway });
+    const cmp = await runner.compareVariants(
+      cases,
+      { label: "base", instructions: baseInstructions, tools: companionTools },
+      { label: `proposal:${proposal.id}`, instructions: headInstructions, tools: companionTools },
+      { concurrency: 2, persist: true },
+    );
+    return {
+      summary: `${cmp.totalCases} 题通过率 ${(cmp.basePassRate * 100).toFixed(0)}% -> ${(cmp.headPassRate * 100).toFixed(0)}%（修好 ${cmp.fixedCount}，退化 ${cmp.regressedCount}）`,
+      totalCases: cmp.totalCases,
+      basePassRate: cmp.basePassRate,
+      headPassRate: cmp.headPassRate,
+      fixedCount: cmp.fixedCount,
+      regressedCount: cmp.regressedCount,
+    };
+  };
   const autoEvolutionRunner = new AutoEvolutionRunner({
     db,
     selfEvolution,
@@ -1021,6 +1060,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     selectAgentPair: overrides.autoEvolutionSelectAgentPair,
     implementerRunner: overrides.autoEvolutionImplementerRunner ?? defaultAutoEvolutionImplementerRunner,
     reviewerRunner: overrides.autoEvolutionReviewerRunner ?? defaultAutoEvolutionReviewerRunner,
+    decisionPointEvalHook: defaultDecisionPointEvalHook,
     onEvolutionOutcome: (event) => {
       if (shuttingDown) return;
       try {
@@ -1143,7 +1183,14 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     if (revokedItemIds.size > 0) {
       segmentedContext.scrubWorkingStateByMatchText(null, Array.from(revokedItemIds), "restore_revocation_enforce");
     }
-  }, traceStore);
+    decisionPointStore.purgeForForget({
+      itemIds: Array.from(revokedItemIds),
+      sourceRefs: [
+        ...Array.from(revokedSessionIds).map((id) => `session:${id}`),
+        ...Array.from(revokedMessageIds).map((id) => `message:${id}`),
+      ],
+    });
+  }, traceStore, decisionPointStore);
   forgetAndBackupRef = forgetAndBackup;
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   const objectRegistry = new ObjectRegistryService(db);
@@ -1202,7 +1249,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     notifications, routines, browserAdapter, inlineCards, permissionPolicy,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore, deviceNodeHub,
-    dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
+    dreamingService, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
@@ -1446,7 +1493,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, permissionPolicy, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
-    dreamingService, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
+    dreamingService, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
     notifications, routines, inlineCards, browserAdapter, traceStore, traceQueries,
     runMaintenanceTick,

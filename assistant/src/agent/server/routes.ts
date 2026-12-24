@@ -33,6 +33,7 @@ import type { DeviceNodeHub } from "../orchestration/device_node_hub.ts";
 import type { AutoEvolutionRunner } from "../orchestration/auto_evolution_runner.ts";
 import { validateRemoteNodeId, type DeviceNodeCapabilities } from "../orchestration/device_node_protocol.ts";
 import type { DreamingService } from "../orchestration/dreaming_service.ts";
+import type { DecisionPointStore } from "../eval/decision_point_store.ts";
 import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId, type AcpAgentProfile } from "../orchestration/executors/acp_registry.ts";
 import type { WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
@@ -87,6 +88,7 @@ export interface ApiRouterDeps {
   acpCapabilityStore?: AcpCapabilityStore;
   deviceNodeHub?: DeviceNodeHub;
   dreamingService?: DreamingService;
+  decisionPointStore?: DecisionPointStore;
   workDistillation?: WorkDistillationService;
   selfEvolution?: SelfEvolutionService;
   autoEvolutionRunner?: AutoEvolutionRunner;
@@ -2294,6 +2296,59 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       windowHours: typeof b.windowHours === "number" ? b.windowHours : undefined,
     });
     return json(result);
+  }
+
+  if (p === "/api/eval/decision-points" && m === "GET") {
+    if (!deps.decisionPointStore) return err("Decision-point store unavailable.", 503);
+    const rawStatus = url.searchParams.get("status");
+    const status = rawStatus === "active" || rawStatus === "archived" || rawStatus === "all" ? rawStatus : "active";
+    const behaviorId = url.searchParams.get("behavior")?.trim() || undefined;
+    const rawLimit = url.searchParams.get("limit");
+    const limit = rawLimit ? Number(rawLimit) : 60;
+    if (rawLimit && (!Number.isInteger(limit) || limit < 1 || limit > 300)) {
+      return err("`limit` must be an integer between 1 and 300.", 400);
+    }
+    const cases = deps.decisionPointStore.list({ status, behaviorId, limit });
+    return json({ total: cases.length, cases });
+  }
+  if (p === "/api/eval/decision-points/pin" && m === "POST") {
+    if (!deps.decisionPointStore) return err("Decision-point store unavailable.", 503);
+    const b = await readJsonObject(req);
+    const sessionId = typeof b.sessionId === "string" ? b.sessionId.trim() : "";
+    const assistantMessageId = typeof b.assistantMessageId === "string" ? b.assistantMessageId.trim() : "";
+    const expectation = typeof b.expectation === "string" ? b.expectation.trim() : "";
+    if (!sessionId || !assistantMessageId || !expectation) {
+      return err("`sessionId`, `assistantMessageId`, and `expectation` are required.", 400);
+    }
+    const signals = Array.isArray(b.signals) ? b.signals.filter((s: unknown): s is string => typeof s === "string") : undefined;
+    const mustDo = Array.isArray(b.mustDo) ? b.mustDo.filter((s: unknown): s is string => typeof s === "string") : undefined;
+    const mustAvoid = Array.isArray(b.mustAvoid) ? b.mustAvoid.filter((s: unknown): s is string => typeof s === "string") : undefined;
+    const res = deps.decisionPointStore.captureFromMessage({
+      sessionId,
+      assistantMessageId,
+      source: "manual_pin",
+      pinned: true,
+      title: typeof b.title === "string" ? b.title : undefined,
+      signals,
+      reason: typeof b.reason === "string" ? b.reason : undefined,
+      rubric: {
+        ...(typeof b.behaviorId === "string" && b.behaviorId.trim() ? { behaviorId: b.behaviorId.trim() } : {}),
+        expectation,
+        ...(mustDo && mustDo.length > 0 ? { mustDo } : {}),
+        ...(mustAvoid && mustAvoid.length > 0 ? { mustAvoid } : {}),
+      },
+    });
+    if (!res.captured || !res.item) {
+      return err(`Unable to pin decision point: ${res.skippedReason ?? "unknown"}`, 400);
+    }
+    return json(res, res.updated ? 200 : 201);
+  }
+  const evalDpDeleteM = /^\/api\/eval\/decision-points\/([^/]+)$/.exec(p);
+  if (evalDpDeleteM && m === "DELETE") {
+    if (!deps.decisionPointStore) return err("Decision-point store unavailable.", 503);
+    const id = decodeURIComponent(evalDpDeleteM[1]!);
+    const removed = deps.decisionPointStore.remove(id);
+    return removed ? json({ ok: true, id }) : err("Decision point not found.", 404);
   }
 
   if (p === "/api/evolution/settings" && m === "GET") {

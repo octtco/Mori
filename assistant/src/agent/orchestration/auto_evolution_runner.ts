@@ -89,6 +89,15 @@ export interface AutoEvolutionOutcomeEvent {
   sessionId: string;
 }
 
+export interface AutoEvolutionDecisionPointEvalSummary {
+  summary: string;
+  totalCases: number;
+  basePassRate: number;
+  headPassRate: number;
+  fixedCount: number;
+  regressedCount: number;
+}
+
 export interface AutoEvolutionRunnerDeps {
   db: KernelDatabase;
   selfEvolution: SelfEvolutionService;
@@ -101,6 +110,7 @@ export interface AutoEvolutionRunnerDeps {
   } | null;
   implementerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionImplementerResult>;
   reviewerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionReviewerResult>;
+  decisionPointEvalHook?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionDecisionPointEvalSummary | null>;
   onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
   now?: () => Date;
 }
@@ -224,6 +234,7 @@ export class AutoEvolutionRunner {
   private readonly selectAgentPairHook?: AutoEvolutionRunnerDeps["selectAgentPair"];
   private readonly implementerRunner: AutoEvolutionRunnerDeps["implementerRunner"];
   private readonly reviewerRunner: AutoEvolutionRunnerDeps["reviewerRunner"];
+  private readonly decisionPointEvalHook?: AutoEvolutionRunnerDeps["decisionPointEvalHook"];
   private readonly onEvolutionOutcome?: AutoEvolutionRunnerDeps["onEvolutionOutcome"];
   private readonly now: () => Date;
   private inFlight = false;
@@ -237,8 +248,28 @@ export class AutoEvolutionRunner {
     this.selectAgentPairHook = deps.selectAgentPair;
     this.implementerRunner = deps.implementerRunner;
     this.reviewerRunner = deps.reviewerRunner;
+    this.decisionPointEvalHook = deps.decisionPointEvalHook;
     this.onEvolutionOutcome = deps.onEvolutionOutcome;
     this.now = deps.now ?? (() => new Date());
+  }
+
+  private shouldRunDecisionPointEval(proposal: SelfEvolutionProposal): boolean {
+    if (!this.decisionPointEvalHook) return false;
+    if (proposal.category === "memory_or_prompt") return true;
+    return proposal.targetFiles.some((f) => /(?:kernel_prompt|identity_store)\.ts$/i.test(f));
+  }
+
+  private async runOptionalDecisionPointEval(
+    proposal: SelfEvolutionProposal,
+    worktreePath: string,
+  ): Promise<AutoEvolutionDecisionPointEvalSummary | null> {
+    if (!this.shouldRunDecisionPointEval(proposal) || !this.decisionPointEvalHook) return null;
+    try {
+      return await this.decisionPointEvalHook(proposal, worktreePath);
+    } catch {
+      // Decision-point A/B evaluation is strictly advisory/fail-open so transient model glitches never block verified patches.
+      return null;
+    }
   }
 
   private notifyOutcome(event: AutoEvolutionOutcomeEvent): void {
@@ -595,11 +626,15 @@ export class AutoEvolutionRunner {
         this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: reason, sessionId });
         return { started: true, proposal: rejected, message: summary, error: reason };
       }
+      const dpEval = await this.runOptionalDecisionPointEval(verified, verified.worktreePath!);
       const review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, sessionId, () =>
         this.reviewerRunner(verified, verified.worktreePath!, { ignoreBackgroundPause: true }),
       );
+      const mergedReviewSummary = dpEval
+        ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
+        : (review.summary || "Malformed review output.");
       const reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
-        reviewerAgentId: proposal.reviewerAgentId!, verdict: review.verdict, summary: review.summary || "Malformed review output.",
+        reviewerAgentId: proposal.reviewerAgentId!, verdict: review.verdict, summary: mergedReviewSummary,
         findings: review.findings, workSessionId: review.workSessionId,
       });
       if (review.verdict === "approved") {
@@ -811,13 +846,17 @@ export class AutoEvolutionRunner {
         return this.finish(selected.fingerprint, proposal.id, summary);
       }
 
+      const dpEval = await this.runOptionalDecisionPointEval(verified, verified.worktreePath!);
       const review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, primarySessionId, () =>
         this.reviewerRunner(verified, verified.worktreePath!),
       );
+      const mergedReviewSummary = dpEval
+        ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
+        : (review.summary || "Malformed or empty review output.");
       const reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
         reviewerAgentId: pair.reviewerAgentId,
         verdict: review.verdict,
-        summary: review.summary || "Malformed or empty review output.",
+        summary: mergedReviewSummary,
         findings: review.findings,
         workSessionId: review.workSessionId,
       });

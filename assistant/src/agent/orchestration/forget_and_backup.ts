@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { type KernelDatabase, runVacuumBackup, verifyBackupFile } from "../../kernel/db.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
+import type { DecisionPointStore } from "../eval/decision_point_store.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 
 const MAX_MANIFEST_ENTRY_BYTES = 512 * 1024 * 1024;
@@ -20,6 +21,7 @@ export interface ForgetReport {
   tombstonedTraceBlobs: number;
   deletedTraceRunFiles: number;
   scrubbedReplayFixtures: number;
+  purgedDecisionPoints?: number;
 }
 
 export interface ManifestFileEntry {
@@ -106,6 +108,7 @@ export class ForgetAndBackupService {
     private readonly cognitiveIndex: CognitiveIndex,
     private readonly onArtifactsRestored?: (context?: ArtifactsRestoredContext) => void,
     private readonly traceStore?: TraceStore,
+    private readonly decisionPointStore?: DecisionPointStore,
   ) {}
 
   /**
@@ -211,6 +214,15 @@ export class ForgetAndBackupService {
         })
       : { tombstonesWritten: 0, tombstonedBlobs: 0, deletedBlobFiles: 0, deletedRunFiles: 0, scrubbedExportLines: 0, redactedSpans: 0 };
 
+    // T5 Purge matching decision-point regression cases (zero resurrection)
+    const dpPurge = this.decisionPointStore
+      ? this.decisionPointStore.purgeForForget({
+          itemIds: Array.from(itemIdsForTrace),
+          sourceRefs: Array.from(sourceRefsForTrace),
+          matchTokens: tokensArr,
+        })
+      : { removedCount: 0, removedIds: [] };
+
     // T5 Controlled audit.jsonl compaction rewrite (strip matching sensitive entries before appending public count-only audit)
     let scrubbedAuditEvents = 0;
     if (tokensArr.length > 0) {
@@ -230,6 +242,7 @@ export class ForgetAndBackupService {
         deletedTraceBlobCount: traceReport.tombstonedBlobs,
         deletedTraceRunFiles: traceReport.deletedRunFiles,
         scrubbedReplayFixtures: traceReport.scrubbedExportLines,
+        purgedDecisionPoints: dpPurge.removedCount,
       },
     });
 
@@ -241,6 +254,7 @@ export class ForgetAndBackupService {
       tombstonedTraceBlobs: traceReport.tombstonedBlobs,
       deletedTraceRunFiles: traceReport.deletedRunFiles,
       scrubbedReplayFixtures: traceReport.scrubbedExportLines,
+      purgedDecisionPoints: dpPurge.removedCount,
     };
   }
 

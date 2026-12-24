@@ -80,6 +80,20 @@ export class ModelSettingsManager {
     throw new Error("Unknown model protocol.");
   }
 
+  /**
+   * Instantiates an isolated ModelProvider using the saved slot's protocol/endpoint/credential
+   * with an optional model override, without mutating live gateway or database settings.
+   */
+  public createTransientProvider(slot: ModelRoleSlot = "companion", modelOverride?: string): ModelProvider | null {
+    const raw = this.db.getState("model_slots_v02");
+    const saved = raw ? (JSON.parse(raw) as ModelSettings) : {};
+    const base = saved[slot] ?? (slot !== "companion" ? saved.companion : null) ?? null;
+    if (!base) return null;
+    const override = modelOverride?.trim();
+    const setting: ModelSlotSetting = override ? { ...base, model: override } : base;
+    return this.createProvider(setting);
+  }
+
   private resolveSlotCapability(
     saved: ModelSettings,
     slot: ModelRoleSlot,
