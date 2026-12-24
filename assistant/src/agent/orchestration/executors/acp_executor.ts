@@ -1198,11 +1198,24 @@ function hasSecretTargetInReadRequest(req: AcpPermissionRequest): boolean {
 
 const SAFE_TEST_ENV_ASSIGNMENTS: Readonly<Record<string, RegExp>> = {
   ASSISTANT_DISABLE_KEYCHAIN: /^(?:1|true)$/i,
+  ASSISTANT_HOST: /^(?:127\.0\.0\.1|localhost|::1)$/i,
+  ASSISTANT_PORT: /^[0-9]{1,5}$/,
+  NO_PROXY: /^[a-zA-Z0-9._:,*-]+$/,
+  no_proxy: /^[a-zA-Z0-9._:,*-]+$/,
   NO_COLOR: /^(?:1|true)$/i,
   CI: /^(?:1|true)$/i,
   NODE_ENV: /^test$/i,
   BUN_ENV: /^test$/i,
+  BUN_TEST_TIMEOUT: /^[0-9]{1,7}$/,
   FORCE_COLOR: /^(?:0|1)$/i,
+  TZ: /^[A-Za-z0-9/_+-]{1,64}$/,
+  LANG: /^[A-Za-z0-9._-]{1,48}$/,
+  LC_ALL: /^[A-Za-z0-9._-]{1,48}$/,
+  LC_CTYPE: /^[A-Za-z0-9._-]{1,48}$/,
+  TERM: /^[A-Za-z0-9._-]{1,48}$/,
+  DEBUG: /^[A-Za-z0-9._,:/*-]{0,128}$/,
+  LOG_LEVEL: /^(?:trace|debug|info|warn|error|silent)$/i,
+  MORI_APPS_DIR: /^(?:none|[A-Za-z0-9._/-]{1,240})$/,
 };
 
 function isSafeLeadingTestEnvAssignment(token: string): boolean {
@@ -1210,6 +1223,7 @@ function isSafeLeadingTestEnvAssignment(token: string): boolean {
   if (eqIdx <= 0) return false;
   const key = token.slice(0, eqIdx);
   const val = token.slice(eqIdx + 1);
+  if (val.includes("..")) return false;
   const re = SAFE_TEST_ENV_ASSIGNMENTS[key];
   return Boolean(re && re.test(val));
 }

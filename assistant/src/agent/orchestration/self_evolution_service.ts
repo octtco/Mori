@@ -3,7 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
+import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
+import { classifyLocalSensitivity, type SideEffectLedger, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord, StoredDataClass } from "../../types.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 
@@ -132,6 +133,7 @@ export interface SelfEvolutionProposal {
   rollbackReason: string | null;
   rollbackBlockedReason: string | null;
   requiresManualIntervention: boolean;
+  recoveryPatchPath?: string | null;
   rejectionReason: string | null;
   failureReason: string | null;
   createdAt: string;
@@ -1134,6 +1136,194 @@ export class SelfEvolutionService {
     return cloneProposal(proposal);
   }
 
+  /**
+   * Safely auto-commits clean, path-fence-verified uncommitted/untracked changes on the isolated
+   * `evo/<proposalId>` worktree branch before verification so an implementer that finished editing
+   * valid files without running `git commit` does not lose all its work.
+   * NEVER bypasses the red-line path fence, symlink checks, or inline secret guard.
+   */
+  public commitIsolatedWorktreeChangesIfSafe(proposalId: string): {
+    committed: boolean;
+    headSha?: string;
+    changedFiles: string[];
+    blockedReason?: string;
+  } {
+    const proposal = this.requireProposal(proposalId);
+    const worktreePath = proposal.worktreePath;
+    const baseCommitSha = proposal.baseCommitSha;
+    if (!worktreePath || !baseCommitSha || !fs.existsSync(worktreePath)) {
+      return { committed: false, changedFiles: [] };
+    }
+
+    const untrackedRes = runGitText(worktreePath, ["ls-files", "-z", "--others", "--exclude-standard"]);
+    const unstagedRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames"]);
+    const stagedRes = runGitText(worktreePath, ["diff", "-z", "--cached", "--name-only", "--no-renames"]);
+    const committedRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames", `${baseCommitSha}..HEAD`]);
+    if (!untrackedRes.ok || !unstagedRes.ok || !stagedRes.ok || !committedRes.ok) {
+      return { committed: false, changedFiles: [], blockedReason: "Failed to inspect git status in evolution worktree." };
+    }
+
+    const untrackedFiles = parseNulSeparatedPaths(untrackedRes.stdout);
+    const unstagedFiles = parseNulSeparatedPaths(unstagedRes.stdout);
+    const stagedFiles = parseNulSeparatedPaths(stagedRes.stdout);
+    const committedFiles = parseNulSeparatedPaths(committedRes.stdout);
+    const dirtyFiles = Array.from(new Set([...untrackedFiles, ...unstagedFiles, ...stagedFiles])).sort();
+    if (dirtyFiles.length === 0) {
+      return { committed: false, changedFiles: committedFiles };
+    }
+
+    const allChangedFiles = Array.from(new Set([...dirtyFiles, ...committedFiles])).sort();
+    const pathFence = validateEvolutionPatchPaths(allChangedFiles);
+    const gitModeViolations = [
+      ...inspectGitDiffModeViolations(worktreePath, [`${baseCommitSha}..HEAD`]),
+      ...inspectGitDiffModeViolations(worktreePath, [baseCommitSha]),
+    ];
+    const fsSymlinkViolations = inspectWorktreeSymlinkViolations(worktreePath, allChangedFiles);
+    const allViolations = deduplicateViolations([
+      ...pathFence.violations,
+      ...gitModeViolations,
+      ...fsSymlinkViolations,
+    ]);
+    if (allViolations.length > 0) {
+      return {
+        committed: false,
+        changedFiles: allChangedFiles,
+        blockedReason: `Path fence blocked auto-commit: ${allViolations.map((v) => `${v.rawPath} [${v.code}]`).join(", ")}`,
+      };
+    }
+
+    // Refuse auto-commit if any dirty file contains inline secrets.
+    for (const relPath of dirtyFiles) {
+      const absPath = path.resolve(worktreePath, relPath);
+      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) continue;
+      try {
+        const content = fs.readFileSync(absPath, "utf8");
+        if (detectInlineSecretPattern([content]) || classifyLocalSensitivity(content).level === "secret") {
+          return {
+            committed: false,
+            changedFiles: allChangedFiles,
+            blockedReason: `Potential secret detected in ${relPath}; refusing auto-commit.`,
+          };
+        }
+      } catch (readErr) {
+        void readErr;
+      }
+    }
+
+    const stageRes = runGitText(worktreePath, ["add", "-A", "--", ...dirtyFiles]);
+    if (!stageRes.ok) {
+      return { committed: false, changedFiles: allChangedFiles, blockedReason: `git add failed: ${stageRes.stderr.trim()}` };
+    }
+
+    const safeTitle = proposal.title.replace(/[\r\n]+/g, " ").trim().slice(0, 72) || proposal.id;
+    const commitRes = runGitText(
+      worktreePath,
+      ["commit", "-m", `evo(${proposal.id}): ${safeTitle}`],
+      {
+        GIT_AUTHOR_NAME: "Alcor Evolution",
+        GIT_AUTHOR_EMAIL: "alcor-evo@local",
+        GIT_COMMITTER_NAME: "Alcor Evolution",
+        GIT_COMMITTER_EMAIL: "alcor-evo@local",
+      },
+    );
+    if (!commitRes.ok) {
+      return { committed: false, changedFiles: allChangedFiles, blockedReason: `git commit failed: ${commitRes.stderr.trim() || commitRes.stdout.trim()}` };
+    }
+
+    const headRes = runGitText(worktreePath, ["rev-parse", "--verify", "HEAD"]);
+    const headSha = headRes.ok ? headRes.stdout.trim() : undefined;
+    this.emitAudit("evolution.worktree_auto_committed", {
+      proposalId: proposal.id,
+      headSha: headSha ?? null,
+      autoCommittedFiles: dirtyFiles,
+      totalChangedFiles: allChangedFiles.length,
+    }, proposal.sessionId, "system");
+    return { committed: true, headSha, changedFiles: allChangedFiles };
+  }
+
+  private saveRecoveryPatchIfPresent(proposal: SelfEvolutionProposal): string | null {
+    const worktreePath = proposal.worktreePath;
+    const baseCommitSha = proposal.baseCommitSha;
+    if (!worktreePath || !baseCommitSha || !fs.existsSync(worktreePath)) return null;
+    try {
+      const untrackedRes = runGitText(worktreePath, ["ls-files", "-z", "--others", "--exclude-standard"]);
+      const diffFilesRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames", baseCommitSha]);
+      if (!untrackedRes.ok || !diffFilesRes.ok) return null;
+
+      const untracked = parseNulSeparatedPaths(untrackedRes.stdout);
+      const trackedChanged = parseNulSeparatedPaths(diffFilesRes.stdout);
+      const safeTracked = trackedChanged.filter((f) => validateEvolutionPatchPaths([f]).allowed);
+      const safeUntracked = untracked.filter(
+        (f) => validateEvolutionPatchPaths([f]).allowed && inspectWorktreeSymlinkViolations(worktreePath, [f]).length === 0,
+      );
+      if (safeTracked.length === 0 && safeUntracked.length === 0) return null;
+
+      const sections: string[] = [];
+      if (safeTracked.length > 0) {
+        const diffRes = runGitText(worktreePath, ["diff", "--no-ext-diff", "--binary", baseCommitSha, "--", ...safeTracked]);
+        if (diffRes.ok && diffRes.stdout.trim()) {
+          sections.push(diffRes.stdout);
+        }
+      }
+      for (const relPath of safeUntracked) {
+        const absPath = path.resolve(worktreePath, relPath);
+        if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) continue;
+        const raw = fs.readFileSync(absPath, "utf8");
+        const lines = raw.split("\n");
+        const body = lines.map((l) => `+${l}`).join("\n");
+        sections.push([
+          `diff --git a/${relPath} b/${relPath}`,
+          "new file mode 100644",
+          "--- /dev/null",
+          `+++ b/${relPath}`,
+          `@@ -0,0 +1,${lines.length} @@`,
+          body,
+        ].join("\n"));
+      }
+      if (sections.length === 0) return null;
+
+      const dynamicSecrets = this.readDynamicSecrets();
+      const rawPatch = sections.join("\n\n");
+      const redacted = redactSecretString(rawPatch, dynamicSecrets).value;
+      const bounded = truncateBoundedOutput(redacted, 512 * 1024);
+
+      const proposalDir = path.join(this.evolutionDir, proposal.id);
+      fs.mkdirSync(proposalDir, { recursive: true, mode: 0o700 });
+      const patchPath = path.join(proposalDir, "recovery.patch");
+      const tmpPath = `${patchPath}.${crypto.randomUUID()}.tmp`;
+      const fd = fs.openSync(tmpPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, bounded, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmpPath, patchPath);
+
+      atomicWriteJson(path.join(proposalDir, "recovery.json"), {
+        proposalId: proposal.id,
+        title: proposal.title,
+        baseCommitSha,
+        savedAt: this.nowIso(),
+        trackedFiles: safeTracked,
+        untrackedFiles: safeUntracked,
+        patchPath,
+      });
+
+      this.emitAudit("evolution.recovery_patch_saved", {
+        proposalId: proposal.id,
+        patchPath,
+        trackedCount: safeTracked.length,
+        untrackedCount: safeUntracked.length,
+      }, proposal.sessionId, "system");
+      return patchPath;
+    } catch (err) {
+      // Recovery snapshot is strictly fail-open so proposal cleanup never blocks.
+      void err;
+      return null;
+    }
+  }
+
   public async verifyWorktree(proposalId: string): Promise<SelfEvolutionProposal> {
     if (this.activeVerifyIds.has(proposalId)) {
       throw new Error(`Verification is already running for proposal '${proposalId}'.`);
@@ -1855,6 +2045,10 @@ export class SelfEvolutionService {
         proposal.rollbackReason = params.rollbackReason;
         proposal.rollbackBlockedReason = null;
         proposal.requiresManualIntervention = false;
+        const savedPatch = this.saveRecoveryPatchIfPresent(proposal);
+        if (savedPatch) {
+          proposal.recoveryPatchPath = savedPatch;
+        }
         proposal.failureReason = null;
         proposal.updatedAt = this.nowIso();
         this.saveProposals();
@@ -1990,6 +2184,11 @@ export class SelfEvolutionService {
           // Approval already resolved concurrently.
         }
       }
+    }
+
+    const savedPatch = this.saveRecoveryPatchIfPresent(proposal);
+    if (savedPatch) {
+      proposal.recoveryPatchPath = savedPatch;
     }
 
     this.cleanupWorktreeAndBranch(proposal, { forceDeleteBranch: true });

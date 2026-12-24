@@ -21,6 +21,8 @@ import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
 import {
   AutoEvolutionRunner,
   describeWorkSessionNonCompletedReason,
+  parseEvolutionReviewerOutput,
+  type AutoEvolutionImplementerOptions,
   type AutoEvolutionImplementerResult,
   type AutoEvolutionOutcomeEvent,
   type AutoEvolutionReviewerResult,
@@ -186,7 +188,7 @@ export interface BootstrapOverrides {
   disableAgenticDreamingAudit?: boolean;
   selfEvolutionVerifyRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   selfEvolutionPostMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
-  autoEvolutionImplementerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionImplementerResult>;
+  autoEvolutionImplementerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string, options?: AutoEvolutionImplementerOptions) => Promise<AutoEvolutionImplementerResult>;
   autoEvolutionReviewerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionReviewerResult>;
   autoEvolutionSelectAgentPair?: (draft: { category: string; title: string; summary: string; rationale: string; evidenceRefs: string[]; suggestedFiles: string[] }, roster: unknown) => { implementerAgentId: string; reviewerAgentId: string } | null;
   onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
@@ -915,14 +917,22 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     env,
     disableBackgroundTimers: overrides.disableBackgroundTimers,
   });
-  const defaultAutoEvolutionImplementerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: { ignoreBackgroundPause?: boolean }): Promise<AutoEvolutionImplementerResult> => {
+  const defaultAutoEvolutionImplementerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: AutoEvolutionImplementerOptions): Promise<AutoEvolutionImplementerResult> => {
     try {
+      const fb = runOptions?.feedback;
+      const targetHint = proposal.targetFiles.length > 0
+        ? `优先修改这些目标文件：${proposal.targetFiles.join(", ")}。`
+        : "请在允许的后端源码与测试目录（assistant/src/agent/*、assistant/tests/*）内定位并修改。";
+      const guardRules = "硬红线：禁止触碰 assistant/src/kernel/*、assistant/tests/arch_guard.test.ts、assistant/scripts/verify.ts、docs/doc.zip、docs/doc/*。自测请使用 `cd assistant && bun run typecheck && bun run lint && bun test <相关测试>`；完成后必须用单行 `git commit -m \"...\"` 将全部修改干净提交到当前隔离分支。";
+      const goal = fb
+        ? fb.kind === "verify_failed"
+          ? `在现有隔离工作树 ${worktreePath} 中修复自进化提案「${proposal.title}」的验证失败（第 ${fb.round} 轮修复）。请先查看报错，精准修正代码或测试并通过 \`cd assistant && bun run verify\`，再用单行 \`git commit -m "..."\` 提交。\n${guardRules}\n验证失败输出：\n${fb.details.slice(0, 2500)}`
+          : `在现有隔离工作树 ${worktreePath} 中按独立评审意见修订自进化提案「${proposal.title}」（第 ${fb.round} 轮修订）。请逐条落实合理意见、补齐回归测试并通过验证，再用单行 \`git commit -m "..."\` 提交。\n${guardRules}\n独立评审意见：\n${fb.details.slice(0, 2500)}`
+        : `在隔离工作树 ${worktreePath} 中实现自进化提案「${proposal.title}」。${targetHint}${guardRules}\n提案摘要：${proposal.summary}\n依据：${proposal.rationale}`;
       const spawned = workSessions.spawnWorkSession({
         parentSessionId: null,
-        title: `实现自进化提案：${proposal.title}`,
-        goal: proposal.targetFiles.length > 0
-          ? `在 ${worktreePath} 中实现自进化提案。优先修改这些目标文件：${proposal.targetFiles.join(", ")}。完成后必须提交 git commit。提案摘要：${proposal.summary}。依据：${proposal.rationale}`
-          : `在 ${worktreePath} 中实现自进化提案。请严格在允许的后端源码与测试目录内定位并修改，禁止触碰 assistant/src/kernel/*、assistant/tests/arch_guard.test.ts、assistant/scripts/verify.ts、docs/doc.zip、docs/doc/* 等受保护路径。完成后必须提交 git commit。提案摘要：${proposal.summary}。依据：${proposal.rationale}`,
+        title: fb ? `修复/修订自进化提案：${proposal.title}` : `实现自进化提案：${proposal.title}`,
+        goal,
         dataClass: "personal",
         profile: "coding",
         executor: proposal.implementerAgentId as WorkExecutorChoice,
@@ -962,7 +972,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       const spawned = workSessions.spawnWorkSession({
         parentSessionId: null,
         title: `独立评审自进化提案：${proposal.title}`,
-        goal: `只读评审 ${worktreePath}。检查 git diff ${proposal.baseCommitSha}..HEAD 是否符合提案、红线和测试要求。最后只能输出严格 JSON：{"verdict":"approved"|"changes_requested","summary":"...","findings":["..."]}。禁止修改文件和提交。`,
+        goal: `只读评审 ${worktreePath}。检查 git diff ${proposal.baseCommitSha}..HEAD 是否符合提案「${proposal.title}」、红线路径与测试质量要求。禁止修改文件、禁止提交。最后必须输出严格 JSON（建议只输出 JSON 或以 \`\`\`json 块包裹）：{"verdict":"approved"|"changes_requested","summary":"简明评审结论","findings":["若为 changes_requested 列出具体可行动问题，approved 则为空数组"]}。`,
         dataClass: "personal",
         profile: "coding",
         executor: proposal.reviewerAgentId as WorkExecutorChoice,
@@ -992,16 +1002,13 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       const text = [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
         ?? detail.artifacts[0]?.content
         ?? "";
-      const normalized = text.replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
-      try {
-        const parsed = JSON.parse(normalized) as Record<string, unknown>;
-        const verdict = parsed.verdict === "approved" || parsed.verdict === "changes_requested" ? parsed.verdict : "changes_requested";
-        const summary = typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : "评审输出缺少有效 summary。";
-        const findings = Array.isArray(parsed.findings) ? parsed.findings.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean) : [];
-        return { verdict, summary, findings, workSessionId: spawned.workSession.id };
-      } catch {
-        return { verdict: "changes_requested", summary: "评审 JSON 解析失败。", findings: ["malformed_review_output"], workSessionId: spawned.workSession.id };
-      }
+      const parsedReview = parseEvolutionReviewerOutput(text);
+      return {
+        verdict: parsedReview.verdict,
+        summary: parsedReview.summary,
+        findings: parsedReview.findings,
+        workSessionId: spawned.workSession.id,
+      };
     } catch (error) {
       return { verdict: "changes_requested", summary: "独立评审运行失败。", findings: [error instanceof Error ? error.message : String(error)] };
     }

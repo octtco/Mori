@@ -71,6 +71,115 @@ export interface AutoEvolutionRunnerResult {
   summary?: string;
 }
 
+export function parseEvolutionReviewerOutput(rawText: string): {
+  ok: boolean;
+  verdict: "approved" | "changes_requested";
+  summary: string;
+  findings: string[];
+} {
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch (err) {
+      void err;
+    }
+    return null;
+  };
+
+  let parsed: Record<string, unknown> | null = tryParse(rawText);
+
+  if (!parsed) {
+    // Try fenced code blocks from last to first (reviewers often put summary prose before ```json ... ```).
+    const fenceMatches = Array.from(rawText.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi));
+    for (let i = fenceMatches.length - 1; i >= 0; i -= 1) {
+      const hit = tryParse(fenceMatches[i]?.[1] ?? "");
+      if (hit && ("verdict" in hit || "summary" in hit)) {
+        parsed = hit;
+        break;
+      }
+    }
+  }
+
+  if (!parsed) {
+    // Fallback: scan balanced outermost JSON objects from the end and pick one containing `verdict`.
+    const candidates: string[] = [];
+    let depth = 0;
+    let start = -1;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < rawText.length; i += 1) {
+      const ch = rawText[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        if (depth === 0) start = i;
+        depth += 1;
+      } else if (ch === "}") {
+        if (depth > 0) {
+          depth -= 1;
+          if (depth === 0 && start >= 0) {
+            candidates.push(rawText.slice(start, i + 1));
+            start = -1;
+          }
+        }
+      }
+    }
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const hit = tryParse(candidates[i]!);
+      if (hit && ("verdict" in hit || "summary" in hit)) {
+        parsed = hit;
+        break;
+      }
+    }
+  }
+
+  if (!parsed) {
+    return {
+      ok: false,
+      verdict: "changes_requested",
+      summary: "评审 JSON 解析失败。",
+      findings: ["malformed_review_output"],
+    };
+  }
+
+  const verdict = parsed.verdict === "approved" || parsed.verdict === "changes_requested"
+    ? parsed.verdict
+    : "changes_requested";
+  const summary = typeof parsed.summary === "string" && parsed.summary.trim()
+    ? parsed.summary.trim()
+    : "评审输出缺少有效 summary。";
+  const findings = Array.isArray(parsed.findings)
+    ? parsed.findings.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean)
+    : [];
+  return { ok: true, verdict, summary, findings };
+}
+
+export interface AutoEvolutionImplementerFeedback {
+  kind: "verify_failed" | "review_changes_requested";
+  round: number;
+  details: string;
+}
+
+export interface AutoEvolutionImplementerOptions {
+  ignoreBackgroundPause?: boolean;
+  feedback?: AutoEvolutionImplementerFeedback;
+}
+
 export interface AutoEvolutionImplementerResult {
   ok: boolean;
   workSessionId?: string;
@@ -138,10 +247,14 @@ export interface AutoEvolutionRunnerDeps {
     implementerAgentId: string;
     reviewerAgentId: string;
   } | null;
-  implementerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionImplementerResult>;
+  implementerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: AutoEvolutionImplementerOptions) => Promise<AutoEvolutionImplementerResult>;
   reviewerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionReviewerResult>;
   decisionPointEvalHook?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionDecisionPointEvalSummary | null>;
   onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
+  /** Max bounded self-repair rounds when `verifyWorktree` fails on a path-fence-valid change (default 1). */
+  maxVerifyRepairs?: number;
+  /** Max bounded revision rounds when cross-review returns concrete `changes_requested` findings (default 1). */
+  maxReviewRevisions?: number;
   now?: () => Date;
 }
 
@@ -269,6 +382,8 @@ export class AutoEvolutionRunner {
   private readonly reviewerRunner: AutoEvolutionRunnerDeps["reviewerRunner"];
   private readonly decisionPointEvalHook?: AutoEvolutionRunnerDeps["decisionPointEvalHook"];
   private readonly onEvolutionOutcome?: AutoEvolutionRunnerDeps["onEvolutionOutcome"];
+  private readonly maxVerifyRepairs: number;
+  private readonly maxReviewRevisions: number;
   private readonly now: () => Date;
   private inFlight = false;
 
@@ -283,7 +398,105 @@ export class AutoEvolutionRunner {
     this.reviewerRunner = deps.reviewerRunner;
     this.decisionPointEvalHook = deps.decisionPointEvalHook;
     this.onEvolutionOutcome = deps.onEvolutionOutcome;
+    this.maxVerifyRepairs = Math.max(0, Math.min(2, Math.trunc(deps.maxVerifyRepairs ?? 1)));
+    this.maxReviewRevisions = Math.max(0, Math.min(2, Math.trunc(deps.maxReviewRevisions ?? 1)));
     this.now = deps.now ?? (() => new Date());
+  }
+
+  private async runImplementAndVerifyWithRepair(params: {
+    proposal: SelfEvolutionProposal;
+    worktreePath: string;
+    sessionId: string;
+    evoTraceId: string | null;
+    evoRootSpanId: string | null;
+    ignoreBackgroundPause?: boolean;
+    initialFeedback?: AutoEvolutionImplementerFeedback;
+    phasePrefix?: string;
+  }): Promise<
+    | { ok: true; verified: SelfEvolutionProposal }
+    | { ok: false; stage: "implement" | "verify"; reason: string }
+  > {
+    const { proposal, worktreePath, sessionId, evoTraceId, evoRootSpanId, ignoreBackgroundPause } = params;
+    const prefix = params.phasePrefix ?? "";
+
+    const impl = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `${prefix}implement`, proposal.id, sessionId, () =>
+      this.implementerRunner(proposal, worktreePath, {
+        ...(ignoreBackgroundPause ? { ignoreBackgroundPause: true } : {}),
+        ...(params.initialFeedback ? { feedback: params.initialFeedback } : {}),
+      }),
+    );
+    if (!impl.ok) {
+      return { ok: false, stage: "implement", reason: impl.error || "Implementer failed." };
+    }
+
+    // Safely auto-commit clean, path-fence-verified edits if the implementer forgot `git commit`.
+    this.selfEvolution.commitIsolatedWorktreeChangesIfSafe?.(proposal.id);
+
+    let verified = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `${prefix}verify`, proposal.id, sessionId, () =>
+      this.selfEvolution.verifyWorktree(proposal.id),
+    );
+    let repairRound = 0;
+    while (
+      (verified.status !== "reviewing" || !verified.verifyPassed)
+      && verified.pathFencePassed
+      && Boolean(verified.verifySummary)
+      && repairRound < this.maxVerifyRepairs
+    ) {
+      repairRound += 1;
+      const details = verified.verifySummary?.outputPreview?.trim() || verified.failureReason || "Verification failed.";
+      let repairImpl: AutoEvolutionImplementerResult;
+      try {
+        repairImpl = await this.runEvolutionPhase(
+          evoTraceId,
+          evoRootSpanId,
+          `${prefix}verify_repair_${repairRound}`,
+          proposal.id,
+          sessionId,
+          () =>
+            this.implementerRunner(verified, worktreePath, {
+              ...(ignoreBackgroundPause ? { ignoreBackgroundPause: true } : {}),
+              feedback: { kind: "verify_failed", round: repairRound, details },
+            }),
+        );
+      } catch (repairErr) {
+        const errMsg = repairErr instanceof Error ? repairErr.message : String(repairErr);
+        return {
+          ok: false,
+          stage: "verify",
+          reason: `${verified.failureReason || "Evolution verification failed."}（自动修复第 ${repairRound} 轮异常：${errMsg}）`,
+        };
+      }
+      if (!repairImpl.ok) {
+        return {
+          ok: false,
+          stage: "verify",
+          reason: `${verified.failureReason || "Evolution verification failed."}（自动修复第 ${repairRound} 轮未完成：${repairImpl.error || "unknown"}）`,
+        };
+      }
+      this.selfEvolution.commitIsolatedWorktreeChangesIfSafe?.(proposal.id);
+      verified = await this.runEvolutionPhase(
+        evoTraceId,
+        evoRootSpanId,
+        `${prefix}verify_retry_${repairRound}`,
+        proposal.id,
+        sessionId,
+        () => this.selfEvolution.verifyWorktree(proposal.id),
+      );
+    }
+
+    if (verified.status !== "reviewing" || !verified.verifyPassed) {
+      return { ok: false, stage: "verify", reason: verified.failureReason || "Evolution verification failed." };
+    }
+    return { ok: true, verified };
+  }
+
+  private isActionableReviewRevision(review: AutoEvolutionReviewerResult): boolean {
+    if (review.verdict !== "changes_requested") return false;
+    const findings = review.findings ?? [];
+    if (findings.some((f) => f === "malformed_review_output" || f === "review_session_not_completed")) {
+      return false;
+    }
+    return findings.length > 0 || Boolean(review.summary?.trim());
   }
 
   private shouldRunDecisionPointEval(proposal: SelfEvolutionProposal): boolean {
@@ -635,41 +848,77 @@ export class AutoEvolutionRunner {
       const prepared = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "prepare_worktree", proposal.id, sessionId, () =>
         this.selfEvolution.prepareWorktree(proposal.id),
       );
-      const implement = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "implement", proposal.id, sessionId, () =>
-        this.implementerRunner(prepared, prepared.worktreePath!, { ignoreBackgroundPause: true }),
-      );
-      if (!implement.ok) {
-        const reason = implement.error || "Direct implementer failed.";
-        traceErrorCode = "evolution_implement_failed";
-        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
-        summary = `主动自进化实现失败：${reason}`;
+      const firstPass = await this.runImplementAndVerifyWithRepair({
+        proposal: prepared,
+        worktreePath: prepared.worktreePath!,
+        sessionId,
+        evoTraceId,
+        evoRootSpanId,
+        ignoreBackgroundPause: true,
+      });
+      if (!firstPass.ok) {
+        traceErrorCode = firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
+        const rejected = this.selfEvolution.rejectProposal(proposal.id, firstPass.reason);
+        const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
+        summary = `${firstPass.stage === "implement" ? "主动自进化实现失败" : "主动自进化验证失败"}：${firstPass.reason}${patchHint}`;
         this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-        this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: reason, sessionId });
-        return { started: true, proposal: rejected, message: summary, error: reason };
+        this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: firstPass.reason, sessionId });
+        return { started: true, proposal: rejected, message: summary, error: firstPass.reason };
       }
-      const verified = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "verify", proposal.id, sessionId, () =>
-        this.selfEvolution.verifyWorktree(proposal.id),
+
+      let currentVerified = firstPass.verified;
+      let dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
+      let review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, sessionId, () =>
+        this.reviewerRunner(currentVerified, currentVerified.worktreePath!, { ignoreBackgroundPause: true }),
       );
-      if (verified.status !== "reviewing" || !verified.verifyPassed) {
-        const reason = verified.failureReason || "Evolution verification failed.";
-        traceErrorCode = "evolution_verify_failed";
-        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
-        summary = `主动自进化验证失败：${reason}`;
-        this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-        this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: reason, sessionId });
-        return { started: true, proposal: rejected, message: summary, error: reason };
-      }
-      const dpEval = await this.runOptionalDecisionPointEval(verified, verified.worktreePath!);
-      const review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, sessionId, () =>
-        this.reviewerRunner(verified, verified.worktreePath!, { ignoreBackgroundPause: true }),
-      );
-      const mergedReviewSummary = dpEval
+      let mergedReviewSummary = dpEval
         ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
         : (review.summary || "Malformed review output.");
-      const reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
+      let reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
         reviewerAgentId: proposal.reviewerAgentId!, verdict: review.verdict, summary: mergedReviewSummary,
         findings: review.findings, workSessionId: review.workSessionId,
       });
+
+      let revisionRound = 0;
+      while (this.isActionableReviewRevision(review) && revisionRound < this.maxReviewRevisions) {
+        revisionRound += 1;
+        const reviewDetails = [
+          review.summary,
+          ...(review.findings ?? []).map((f, idx) => `${idx + 1}. ${f}`),
+        ].filter(Boolean).join("\n");
+        const revPass = await this.runImplementAndVerifyWithRepair({
+          proposal: reviewed,
+          worktreePath: currentVerified.worktreePath!,
+          sessionId,
+          evoTraceId,
+          evoRootSpanId,
+          ignoreBackgroundPause: true,
+          initialFeedback: { kind: "review_changes_requested", round: revisionRound, details: reviewDetails },
+          phasePrefix: `revision_${revisionRound}_`,
+        });
+        if (!revPass.ok) {
+          traceErrorCode = revPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
+          const rejected = this.selfEvolution.rejectProposal(proposal.id, revPass.reason);
+          const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
+          summary = `主动自进化按评审修订失败：${revPass.reason}${patchHint}`;
+          this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
+          this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: revPass.reason, sessionId });
+          return { started: true, proposal: rejected, message: summary, error: revPass.reason };
+        }
+        currentVerified = revPass.verified;
+        dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
+        review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `review_revision_${revisionRound}`, proposal.id, sessionId, () =>
+          this.reviewerRunner(currentVerified, currentVerified.worktreePath!, { ignoreBackgroundPause: true }),
+        );
+        mergedReviewSummary = dpEval
+          ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
+          : (review.summary || "Malformed review output.");
+        reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
+          reviewerAgentId: proposal.reviewerAgentId!, verdict: review.verdict, summary: mergedReviewSummary,
+          findings: review.findings, workSessionId: review.workSessionId,
+        });
+      }
+
       if (review.verdict === "approved") {
         const approved = this.selfEvolution.requestMergeApproval(proposal.id, sessionId).proposal;
         traceOutcome = "ok";
@@ -831,68 +1080,103 @@ export class AutoEvolutionRunner {
       const prepared = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "prepare_worktree", proposal.id, primarySessionId, () =>
         this.selfEvolution.prepareWorktree(proposal!.id),
       );
-      const implement = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "implement", proposal.id, primarySessionId, () =>
-        this.implementerRunner(prepared, prepared.worktreePath!),
-      );
-      if (!implement.ok) {
-        const reason = implement.error || "Autonomous implementer failed.";
-        traceErrorCode = "evolution_implement_failed";
-        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
-        const summary = `自动实现失败：${implement.error || "unknown error"}`;
+      const firstPass = await this.runImplementAndVerifyWithRepair({
+        proposal: prepared,
+        worktreePath: prepared.worktreePath!,
+        sessionId: primarySessionId,
+        evoTraceId,
+        evoRootSpanId,
+      });
+      if (!firstPass.ok) {
+        traceErrorCode = firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
+        const rejected = this.selfEvolution.rejectProposal(proposal.id, firstPass.reason);
+        const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
+        const summary = `${firstPass.stage === "implement" ? "自动实现失败" : "验证失败"}：${firstPass.reason}${patchHint}`;
         this.dreamingService.enqueueTailNotice({
-          id: `auto_evo_failed_${proposal.id}`,
+          id: `${firstPass.stage === "implement" ? "auto_evo_failed" : "auto_evo_verify_failed"}_${proposal.id}`,
           source: "evolution",
-          text: `自动演进 ${proposal.id} 实现失败：${reason}`,
+          text: `自动演进 ${proposal.id} ${firstPass.stage === "implement" ? "实现失败" : "验证失败"}：${firstPass.reason}`,
         });
         this.notifyOutcome({
           proposal: rejected,
           mode: "auto_dream",
           outcome: "failed",
           summary,
-          detail: reason,
+          detail: firstPass.reason,
           sessionId: primarySessionId,
         });
         return this.finish(selected.fingerprint, proposal.id, summary);
       }
 
-      const verified = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "verify", proposal.id, primarySessionId, () =>
-        this.selfEvolution.verifyWorktree(proposal!.id),
+      let currentVerified = firstPass.verified;
+      let dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
+      let review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, primarySessionId, () =>
+        this.reviewerRunner(currentVerified, currentVerified.worktreePath!),
       );
-      if (verified.status !== "reviewing" || !verified.verifyPassed) {
-        const reason = verified.failureReason || "Evolution verification failed.";
-        traceErrorCode = "evolution_verify_failed";
-        const rejected = this.selfEvolution.rejectProposal(proposal.id, reason);
-        const summary = `验证失败：${verified.failureReason || "unknown error"}`;
-        this.dreamingService.enqueueTailNotice({
-          id: `auto_evo_verify_failed_${proposal.id}`,
-          source: "evolution",
-          text: `自动演进 ${proposal.id} 验证失败：${reason}`,
-        });
-        this.notifyOutcome({
-          proposal: rejected,
-          mode: "auto_dream",
-          outcome: "failed",
-          summary,
-          detail: reason,
-          sessionId: primarySessionId,
-        });
-        return this.finish(selected.fingerprint, proposal.id, summary);
-      }
-
-      const dpEval = await this.runOptionalDecisionPointEval(verified, verified.worktreePath!);
-      const review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, primarySessionId, () =>
-        this.reviewerRunner(verified, verified.worktreePath!),
-      );
-      const mergedReviewSummary = dpEval
+      let mergedReviewSummary = dpEval
         ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
         : (review.summary || "Malformed or empty review output.");
-      const reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
+      let reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
         reviewerAgentId: pair.reviewerAgentId,
         verdict: review.verdict,
         summary: mergedReviewSummary,
         findings: review.findings,
         workSessionId: review.workSessionId,
       });
+
+      let revisionRound = 0;
+      while (this.isActionableReviewRevision(review) && revisionRound < this.maxReviewRevisions) {
+        revisionRound += 1;
+        const reviewDetails = [
+          review.summary,
+          ...(review.findings ?? []).map((f, idx) => `${idx + 1}. ${f}`),
+        ].filter(Boolean).join("\n");
+        const revPass = await this.runImplementAndVerifyWithRepair({
+          proposal: reviewed,
+          worktreePath: currentVerified.worktreePath!,
+          sessionId: primarySessionId,
+          evoTraceId,
+          evoRootSpanId,
+          initialFeedback: { kind: "review_changes_requested", round: revisionRound, details: reviewDetails },
+          phasePrefix: `revision_${revisionRound}_`,
+        });
+        if (!revPass.ok) {
+          traceErrorCode = revPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
+          const rejected = this.selfEvolution.rejectProposal(proposal.id, revPass.reason);
+          const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
+          const summary = `自动演进按评审修订失败：${revPass.reason}${patchHint}`;
+          this.dreamingService.enqueueTailNotice({
+            id: `auto_evo_verify_failed_${proposal.id}`,
+            source: "evolution",
+            text: `自动演进 ${proposal.id} 按评审修订失败：${revPass.reason}`,
+          });
+          this.notifyOutcome({
+            proposal: rejected,
+            mode: "auto_dream",
+            outcome: "failed",
+            summary,
+            detail: revPass.reason,
+            sessionId: primarySessionId,
+          });
+          return this.finish(selected.fingerprint, proposal.id, summary);
+        }
+        currentVerified = revPass.verified;
+        dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
+        review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `review_revision_${revisionRound}`, proposal.id, primarySessionId, () =>
+          this.reviewerRunner(currentVerified, currentVerified.worktreePath!),
+        );
+        mergedReviewSummary = dpEval
+          ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
+          : (review.summary || "Malformed or empty review output.");
+        reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
+          reviewerAgentId: pair.reviewerAgentId,
+          verdict: review.verdict,
+          summary: mergedReviewSummary,
+          findings: review.findings,
+          workSessionId: review.workSessionId,
+        });
+      }
+
       if (review.verdict === "approved") {
         traceOutcome = "ok";
         const approved = this.selfEvolution.requestMergeApproval(proposal.id, primarySessionId).proposal;

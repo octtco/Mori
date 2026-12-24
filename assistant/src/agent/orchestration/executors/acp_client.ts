@@ -218,7 +218,13 @@ export class AcpStdioClient {
   public get pid(): number | undefined { return this.child.pid; }
 
   public isAlive(): boolean {
-    return !this.closed && this.exitInfo === null && this.child.exitCode === null && !this.child.killed;
+    return (
+      !this.closed
+      && this.exitInfo === null
+      && this.child.exitCode === null
+      && !this.child.killed
+      && Boolean(this.child.stdin && !this.child.stdin.destroyed && this.child.stdin.writable)
+    );
   }
 
   public isInitialized(): boolean { return this.initialized && this.isAlive(); }
