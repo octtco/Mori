@@ -22,7 +22,7 @@ import {
 } from "../../core/permission_policy.ts";
 import {
   ALL_ACP_AGENT_IDS, augmentAcpLaunchEnv, buildAcpLaunchSpec, createDefaultAcpAgentProfile, DEFAULT_ACP_NODE_ID,
-  parseArgsString, probeAcpAgentStatus, probeAgentAsync, probeAgentsAsync, VALID_ACP_AGENT_IDS,
+  DEFAULT_ACP_TIMEOUT_SEC, parseArgsString, probeAcpAgentStatus, probeAgentAsync, probeAgentsAsync, VALID_ACP_AGENT_IDS,
   type AcpAgentPresetId, type AcpAgentProfile, type AcpAgentStatus,
 } from "./acp_registry.ts";
 
@@ -2019,7 +2019,7 @@ export class AcpExecutor implements TaskExecutor {
       mode: "accept-edits",
       sandbox: true,
       worktreeIsolation: true,
-      timeoutSec: 900,
+      timeoutSec: DEFAULT_ACP_TIMEOUT_SEC,
       idleTtlMs: 10 * 60_000,
       ...config,
       profiles: cloneProfilesMap(config.profiles),
@@ -2104,7 +2104,7 @@ export class AcpExecutor implements TaskExecutor {
         effort: profile.effort ?? "",
         sandbox: profile.sandbox !== false,
         worktreeIsolation: profile.worktreeIsolation !== false,
-        timeoutSec: Number.isFinite(profile.timeoutSec) && profile.timeoutSec >= 30 ? Math.floor(profile.timeoutSec) : 900,
+        timeoutSec: Number.isFinite(profile.timeoutSec) && profile.timeoutSec >= 30 ? Math.floor(profile.timeoutSec) : DEFAULT_ACP_TIMEOUT_SEC,
         dangerouslySkipPermissions: this.config.dangerouslySkipPermissions === true,
       };
     }
@@ -2124,7 +2124,7 @@ export class AcpExecutor implements TaskExecutor {
       worktreeIsolation: this.config.worktreeIsolation !== false,
       timeoutSec: Number.isFinite(this.config.timeoutSec) && (this.config.timeoutSec ?? 0) >= 30
         ? Math.floor(this.config.timeoutSec!)
-        : 900,
+        : DEFAULT_ACP_TIMEOUT_SEC,
       dangerouslySkipPermissions: this.config.dangerouslySkipPermissions === true,
     };
   }

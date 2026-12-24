@@ -3,7 +3,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { describeWorkSessionNonCompletedReason } from "../src/agent/orchestration/auto_evolution_runner.ts";
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "../src/agent/orchestration/evolution_reload.ts";
+import { AcpExecutor } from "../src/agent/orchestration/executors/acp_executor.ts";
+import { createDefaultAcpAgentProfile, DEFAULT_ACP_TIMEOUT_SEC } from "../src/agent/orchestration/executors/acp_registry.ts";
 import { createSelfEvolutionTool } from "../src/agent/orchestration/self_evolution_service.ts";
 import type { DreamReport } from "../src/agent/orchestration/dreaming_service.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
@@ -427,5 +430,45 @@ describe("Phase 2A production reload and post-merge health", () => {
     expect(applied.status).toBe("rolled_back");
     expect(app.db.getState("last_evolution_applied_reload_v1")).toBeNull();
     expect(fs.existsSync(path.join(repo, "assistant/src/agent/rollback.ts"))).toBe(false);
+  });
+
+  test("default ACP timeout is 1800s and non-completed evolution sessions surface underlying failure reasons", () => {
+    expect(DEFAULT_ACP_TIMEOUT_SEC).toBe(1800);
+    expect(createDefaultAcpAgentProfile("codex").timeoutSec).toBe(1800);
+    expect(createDefaultAcpAgentProfile("agy").timeoutSec).toBe(1800);
+    const exec = new AcpExecutor();
+    expect(exec.resolveAgentRuntimeConfig("agy").timeoutSec).toBe(1800);
+
+    expect(
+      describeWorkSessionNonCompletedReason({
+        role: "implementer",
+        status: "paused",
+        pauseReason: "ACP request 'session/prompt' timed out after 1800123ms active execution (limit 1800000ms).",
+      }),
+    ).toBe("Implementer work session ended with status paused: ACP request 'session/prompt' timed out after 1800123ms active execution (limit 1800000ms).");
+
+    expect(
+      describeWorkSessionNonCompletedReason({
+        role: "implementer",
+        status: "paused",
+        attemptErrorText: "ACP stdin is closed.",
+      }),
+    ).toBe("Implementer work session ended with status paused: ACP stdin is closed.");
+
+    expect(
+      describeWorkSessionNonCompletedReason({
+        role: "reviewer",
+        status: "paused",
+        scopeViolationReason: "Modified forbidden path assistant/src/kernel/db.ts",
+        pauseReason: "ignored lower priority",
+      }),
+    ).toBe("评审工作会话未完成（paused）：Modified forbidden path assistant/src/kernel/db.ts");
+
+    expect(
+      describeWorkSessionNonCompletedReason({
+        role: "implementer",
+        status: "paused",
+      }),
+    ).toBe("Implementer work session ended with status paused.");
   });
 });

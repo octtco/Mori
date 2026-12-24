@@ -13,6 +13,36 @@ import {
 
 export const AUTO_EVOLUTION_STATE_KEY = "auto_evolution_state_v1";
 
+export function describeWorkSessionNonCompletedReason(params: {
+  role: "implementer" | "reviewer";
+  status: string;
+  pauseReason?: string | null;
+  attemptErrorText?: string | null;
+  pendingClarificationQuestion?: string | null;
+  scopeViolationReason?: string | null;
+  waitingForDeviceReason?: string | null;
+}): string {
+  const clean = (raw: string | null | undefined, maxLen = 280): string => {
+    const s = typeof raw === "string" ? raw.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim() : "";
+    if (!s) return "";
+    return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+  };
+  const detail =
+    clean(params.scopeViolationReason)
+    || clean(params.pauseReason)
+    || clean(params.attemptErrorText)
+    || (clean(params.pendingClarificationQuestion) ? `等待澄清：${clean(params.pendingClarificationQuestion, 200)}` : "")
+    || (clean(params.waitingForDeviceReason) ? `等待设备节点：${clean(params.waitingForDeviceReason, 200)}` : "");
+  if (params.role === "reviewer") {
+    return detail
+      ? `评审工作会话未完成（${params.status}）：${detail}`
+      : `评审工作会话未完成（${params.status}）。`;
+  }
+  return detail
+    ? `Implementer work session ended with status ${params.status}: ${detail}`
+    : `Implementer work session ended with status ${params.status}.`;
+}
+
 export interface AutoEvolutionState {
   enabled: boolean;
   maxProposalsPerDay: number;

@@ -19,6 +19,7 @@ import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts"
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
 import {
   AutoEvolutionRunner,
+  describeWorkSessionNonCompletedReason,
   type AutoEvolutionImplementerResult,
   type AutoEvolutionOutcomeEvent,
   type AutoEvolutionReviewerResult,
@@ -925,7 +926,19 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         ?? detail.artifacts[0]?.content
         ?? "";
       const ok = detail.session.status === "completed";
-      return { ok, workSessionId: spawned.workSession.id, summary: output.slice(-1000), error: ok ? undefined : `Implementer work session ended with status ${detail.session.status}.` };
+      const latestAttempt = ok ? null : (db.listWorkAttempts(spawned.workSession.id, 1)[0] ?? null);
+      const error = ok
+        ? undefined
+        : describeWorkSessionNonCompletedReason({
+            role: "implementer",
+            status: detail.session.status,
+            pauseReason: detail.spec.pauseReason,
+            attemptErrorText: latestAttempt?.errorText ?? null,
+            pendingClarificationQuestion: detail.spec.pendingClarification?.question ?? null,
+            scopeViolationReason: detail.spec.scopeViolation?.reason ?? null,
+            waitingForDeviceReason: detail.spec.waitingForDeviceReason ?? null,
+          });
+      return { ok, workSessionId: spawned.workSession.id, summary: output.slice(-1000), error };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -950,7 +963,17 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       await spawned.completion;
       const detail = workSessions.getWorkSessionDetail(spawned.workSession.id);
       if (detail.session.status !== "completed") {
-        return { verdict: "changes_requested", summary: `评审工作会话未完成（${detail.session.status}）。`, findings: ["review_session_not_completed"], workSessionId: spawned.workSession.id };
+        const latestAttempt = db.listWorkAttempts(spawned.workSession.id, 1)[0] ?? null;
+        const summary = describeWorkSessionNonCompletedReason({
+          role: "reviewer",
+          status: detail.session.status,
+          pauseReason: detail.spec.pauseReason,
+          attemptErrorText: latestAttempt?.errorText ?? null,
+          pendingClarificationQuestion: detail.spec.pendingClarification?.question ?? null,
+          scopeViolationReason: detail.spec.scopeViolation?.reason ?? null,
+          waitingForDeviceReason: detail.spec.waitingForDeviceReason ?? null,
+        });
+        return { verdict: "changes_requested", summary, findings: ["review_session_not_completed"], workSessionId: spawned.workSession.id };
       }
       const text = [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
         ?? detail.artifacts[0]?.content

@@ -178,6 +178,8 @@ const PRESET_MAP: Record<AcpAgentPresetId, AcpAgentPresetMeta> = {
 
 export const VALID_ACP_AGENT_IDS = new Set<AcpAgentPresetId>(ALL_ACP_AGENT_IDS);
 
+export const DEFAULT_ACP_TIMEOUT_SEC = 1800;
+
 export function createDefaultAcpAgentProfile(agentId: AcpAgentPresetId): AcpAgentProfile {
   return {
     agentId,
@@ -191,7 +193,7 @@ export function createDefaultAcpAgentProfile(agentId: AcpAgentPresetId): AcpAgen
     effort: "",
     sandbox: true,
     worktreeIsolation: true,
-    timeoutSec: 900,
+    timeoutSec: DEFAULT_ACP_TIMEOUT_SEC,
   };
 }
 
