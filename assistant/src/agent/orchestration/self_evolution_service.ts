@@ -168,6 +168,7 @@ export interface SelfEvolutionDeps {
   ledger: SideEffectLedger;
   onInboxUpdated?: (approvalId: string) => void;
   onProposalApplied?: (proposal: SelfEvolutionProposal) => void;
+  onWorktreeCleanedUp?: (worktreePath: string, proposal: SelfEvolutionProposal) => void;
   verifyCommandRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   postMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
   getDynamicSecrets?: () => readonly string[];
@@ -786,6 +787,7 @@ export class SelfEvolutionService {
   private readonly ledger: SideEffectLedger;
   private readonly onInboxUpdated?: (approvalId: string) => void;
   private readonly onProposalApplied?: (proposal: SelfEvolutionProposal) => void;
+  private readonly onWorktreeCleanedUp?: (worktreePath: string, proposal: SelfEvolutionProposal) => void;
   private readonly verifyCommandRunner: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   private readonly postMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
   private readonly getDynamicSecrets?: () => readonly string[];
@@ -803,6 +805,7 @@ export class SelfEvolutionService {
     this.ledger = deps.ledger;
     this.onInboxUpdated = deps.onInboxUpdated;
     this.onProposalApplied = deps.onProposalApplied;
+    this.onWorktreeCleanedUp = deps.onWorktreeCleanedUp;
     this.verifyCommandRunner = deps.verifyCommandRunner ?? ((wt) => runDefaultVerifyCommand(wt));
     this.postMergeHealthCheck = deps.postMergeHealthCheck;
     this.getDynamicSecrets = deps.getDynamicSecrets;
@@ -899,6 +902,15 @@ export class SelfEvolutionService {
       const checkRef = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${proposal.branchName}`]);
       if (checkRef.ok) {
         runGitText(this.repoRoot, ["branch", options.forceDeleteBranch ? "-D" : "-d", proposal.branchName]);
+      }
+    }
+
+    if (wtPath && this.isManagedWorktreePath(wtPath) && this.onWorktreeCleanedUp) {
+      try {
+        this.onWorktreeCleanedUp(wtPath, cloneProposal(proposal));
+      } catch (err) {
+        // Cleanup observer is strictly fail-open so proposal state transition never fails.
+        void err;
       }
     }
   }

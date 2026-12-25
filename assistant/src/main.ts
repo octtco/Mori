@@ -832,6 +832,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   );
   workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
+  workSessions.reconcileDeletedEvolutionWorktreeSessions(path.join(config.dataDir, "evolution", "worktrees"));
   const decisionPointStore = new DecisionPointStore(config.dataDir, db);
   const dreamingAuditor = new DreamingAuditAgent({
     dataDir: config.dataDir,
@@ -1038,6 +1039,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         createdAt: proposal.updatedAt,
       });
       daemonReloader.scheduleReload(proposal);
+    },
+    onWorktreeCleanedUp: (worktreePath, proposal) => {
+      workSessions.cancelWorkSessionsForWorktree(
+        worktreePath,
+        `自进化提案 ${proposal.id} 已结束并清理隔离工作树，关联旧任务已自动关闭；如需重跑请在自主进化记录中点击「重试」。`,
+      );
     },
     verifyCommandRunner: overrides.selfEvolutionVerifyRunner,
     postMergeHealthCheck: overrides.selfEvolutionPostMergeHealthCheck ?? createDefaultPostMergeHealthCheck({ repoRoot, env }),

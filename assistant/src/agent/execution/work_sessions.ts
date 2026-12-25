@@ -1367,6 +1367,69 @@ export class WorkSessionManager {
     return reconciled;
   }
 
+  /**
+   * Cancels lingering active/paused work sessions whose bound worktreePath or cwd matches a
+   * cleaned-up isolated worktree (e.g., after a self-evolution proposal is rejected or applied)
+   * so stale "Paused / Resume" items do not stay clickable after their directory is gone.
+   */
+  public cancelWorkSessionsForWorktree(
+    worktreePath: string,
+    reason = "关联的隔离工作树已被清理，旧任务已自动关闭；如需重跑请在自主进化记录中点击「重试」。",
+  ): string[] {
+    const trimmed = worktreePath.trim();
+    if (!trimmed) return [];
+    const targetResolved = path.resolve(trimmed);
+    const cancelledIds: string[] = [];
+
+    for (const w of this.db.listSessions("work")) {
+      if (w.status !== "active" && w.status !== "paused") continue;
+      const spec = parseTaskSpec(w.taskSpecJson);
+      const specWt = spec.worktreePath?.trim() ? path.resolve(spec.worktreePath.trim()) : null;
+      const specCwd = spec.cwd?.trim() ? path.resolve(spec.cwd.trim()) : null;
+      if (specWt !== targetResolved && specCwd !== targetResolved) continue;
+      try {
+        this.controlWorkSession(w.id, "cancel", reason);
+        cancelledIds.push(w.id);
+      } catch (err) {
+        // Best-effort cancellation per session so one failure does not block others.
+        void err;
+      }
+    }
+    return cancelledIds;
+  }
+
+  /**
+   * Startup reconciliation: cancels paused/stalled work sessions whose bound evolution worktree
+   * directory no longer exists on disk so users never click Resume on deleted worktree tasks.
+   */
+  public reconcileDeletedEvolutionWorktreeSessions(
+    evolutionWorktreesDir: string,
+    reason = "关联的自进化隔离工作树已被清理，旧任务已自动关闭；如需重跑请在「设置 → 自主进化记录」中点击「重试」。",
+  ): string[] {
+    const baseResolved = path.resolve(evolutionWorktreesDir);
+    const basePrefix = baseResolved.endsWith(path.sep) ? baseResolved : `${baseResolved}${path.sep}`;
+    const cancelledIds: string[] = [];
+
+    for (const w of this.db.listSessions("work")) {
+      if (w.status !== "paused" && w.status !== "active") continue;
+      if (this.isRunning(w.id) || this.activeAttempts.has(w.id)) continue;
+      const spec = parseTaskSpec(w.taskSpecJson);
+      const candidate = spec.worktreePath?.trim() || spec.cwd?.trim() || "";
+      if (!candidate) continue;
+      const resolvedCandidate = path.resolve(candidate);
+      if (!resolvedCandidate.startsWith(basePrefix)) continue;
+      if (fs.existsSync(resolvedCandidate)) continue;
+      try {
+        this.controlWorkSession(w.id, "cancel", reason);
+        cancelledIds.push(w.id);
+      } catch (err) {
+        // Fail-open on startup reconciliation.
+        void err;
+      }
+    }
+    return cancelledIds;
+  }
+
   public drainWaitingForDevice(onlineNodeId: string): string[] {
     if (this.backgroundPaused()) return [];
     const normalizedNodeId = onlineNodeId.trim();

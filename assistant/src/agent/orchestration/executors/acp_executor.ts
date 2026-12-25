@@ -2782,19 +2782,31 @@ export class AcpExecutor implements TaskExecutor {
     }
 
     const requestedCwd = request.cwd || this.config.defaultCwd || process.cwd();
+    const explicitWorktreePath = request.worktreePath?.trim() || "";
     let worktree: WorktreeHandle | null = null;
     let execCwd = requestedCwd;
 
-    if (request.worktreePath && fs.existsSync(request.worktreePath)) {
-      execCwd = request.worktreePath;
+    if (explicitWorktreePath) {
+      if (!fs.existsSync(explicitWorktreePath) || !fs.statSync(explicitWorktreePath).isDirectory()) {
+        throw new Error(
+          `隔离工作树目录已不存在（可能已在提案结束或驳回后清理）：${explicitWorktreePath}。无法原地继续，请在「自主进化记录」中点击「重试」或重新发起任务。`,
+        );
+      }
+      execCwd = explicitWorktreePath;
       starting.externallyManagedWorktree = true;
-      const reusedBaseCommit = await readWorktreeHeadCommitAsync(request.worktreePath);
-      worktree = { isolated: true, repoRoot: requestedCwd, worktreePath: request.worktreePath, baseCommit: reusedBaseCommit };
+      const reusedBaseCommit = await readWorktreeHeadCommitAsync(explicitWorktreePath);
+      worktree = { isolated: true, repoRoot: requestedCwd, worktreePath: explicitWorktreePath, baseCommit: reusedBaseCommit };
     } else if (agentConfig.worktreeIsolation) {
+      if (!fs.existsSync(requestedCwd) || !fs.statSync(requestedCwd).isDirectory()) {
+        throw new Error(`工作目录不存在，无法创建隔离工作树：${requestedCwd}。`);
+      }
       const wtBase = this.config.worktreesBaseDir ?? path.join(path.dirname(requestedCwd), "worktrees");
       const wtId = `${workSessionId}-${request.attemptId ?? crypto.randomUUID().slice(0, 8)}`;
       worktree = prepareWorktreeIsolation({ targetDir: requestedCwd, worktreesBaseDir: wtBase, label: wtId });
       execCwd = worktree.worktreePath;
+    }
+    if (!fs.existsSync(execCwd) || !fs.statSync(execCwd).isDirectory()) {
+      throw new Error(`工作目录不存在，无法启动外部代理（${agentId}）：${execCwd}。`);
     }
     starting.worktree = worktree;
 

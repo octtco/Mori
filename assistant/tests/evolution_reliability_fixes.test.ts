@@ -353,4 +353,83 @@ describe("Self-Evolution Reliability Fixes", () => {
       { round: 3, maxRevisions: 2, previousFindings: ["fix_edge_2"] },
     ]);
   });
+
+  test("rejectProposal auto-cancels lingering paused work sessions bound to the cleaned evolution worktree, startup reconciles deleted ones, and missing worktree gives clear Chinese error", async () => {
+    const repo = createRepo();
+    const dataDir = tempDir("alcor-evo-zombie-wt-");
+    const cfg = { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR };
+    const app = bootstrapAssistant(cfg, {
+      repoRoot: repo,
+      disableBackgroundTimers: true,
+      disableHttpServer: true,
+      pimBackend: new InMemoryPimBackend(),
+      secretStore: new LocalFileSecretStore(dataDir),
+    });
+    apps.push(app);
+
+    const draft = app.selfEvolution.createProposal({
+      title: "Zombie paused task cleanup",
+      summary: "Cancel bound work sessions when worktree is removed",
+      rationale: "Avoid dead resume clicks",
+      evidenceRefs: ["trace:zombie_1"],
+      implementerAgentId: "agy",
+      reviewerAgentId: "codex",
+    });
+    const prepared = app.selfEvolution.prepareWorktree(draft.id);
+    const wtPath = prepared.worktreePath!;
+
+    // Seed a paused work session bound to that evolution worktree
+    const boundWork = app.db.createSession({
+      kind: "work",
+      channel: "work",
+      title: "实现自进化提案：Zombie paused task cleanup",
+      dataClass: "personal",
+      taskSpecJson: JSON.stringify({
+        goal: "implement",
+        profile: "coding",
+        executor: "agy",
+        acpAgentId: "agy",
+        cwd: wtPath,
+        worktreePath: wtPath,
+        pauseReason: "simulated timeout",
+      }),
+    });
+    app.db.updateSessionStatus(boundWork.id, "paused");
+
+    // Rejecting proposal cleans worktree AND automatically cancels the bound paused work session!
+    app.selfEvolution.rejectProposal(draft.id, "timeout");
+    expect(fs.existsSync(wtPath)).toBe(false);
+    expect(app.db.getSession(boundWork.id)?.status).toBe("cancelled");
+
+    // Startup reconciliation also auto-cancels pre-existing zombie paused evolution work sessions whose worktree dir is already gone
+    const deletedWt = path.join(dataDir, "evolution", "worktrees", "evo_deleted_legacy");
+    const legacyZombie = app.db.createSession({
+      kind: "work",
+      channel: "work",
+      title: "遗留僵尸任务",
+      dataClass: "personal",
+      taskSpecJson: JSON.stringify({
+        goal: "legacy",
+        cwd: deletedWt,
+        worktreePath: deletedWt,
+        pauseReason: "ACP client is not alive for initialize.",
+      }),
+    });
+    app.db.updateSessionStatus(legacyZombie.id, "paused");
+    const cleaned = app.workSessions.reconcileDeletedEvolutionWorktreeSessions(path.join(dataDir, "evolution", "worktrees"));
+    expect(cleaned).toContain(legacyZombie.id);
+    expect(app.db.getSession(legacyZombie.id)?.status).toBe("cancelled");
+
+    // Direct ACP execution against a missing explicit worktreePath surfaces clear Chinese error (never cryptic initialize failure)
+    const acpRes = await app.acpExecutor.execute({
+      workSession: { ...legacyZombie, status: "active" },
+      prompt: "resume test",
+      dataClass: "personal",
+      agentId: "agy",
+      cwd: deletedWt,
+      worktreePath: deletedWt,
+    });
+    expect(acpRes.error).toContain("隔离工作树目录已不存在");
+    expect(acpRes.error).toContain("重试");
+  });
 });
