@@ -114,6 +114,12 @@ const BROWSER_PAYMENT_RE =
 const BROWSER_LOGIN_RE =
   /(?:\b(?:log[-_\s]?in|login|sign[-_\s]?in|signin|sign[-_\s]?up|signup|password|passwd|passcode|otp|2fa|totp|mfa|captcha|verify[-_\s]?code|auth[-_\s]?code|authorize|oauth|sso|passkey)\b|登录|登入|注册账号|输入密码|密码|验证码|二次验证|双重验证|授权登录|扫码登录|人机验证)/i;
 
+const BROWSER_DISMISS_OVERLAY_RE =
+  /(?:\b(?:close|dismiss|skip|cancel|later|not[-_\s]?now|no[-_\s]?thanks|maybe[-_\s]?later|escape|esc)\b|关闭|关掉|叉掉|跳过|暂不|稍后|以后再说|先逛逛|取消)/i;
+
+const BROWSER_CREDENTIAL_OR_SUBMIT_RE =
+  /(?:\b(?:password|passwd|passcode|otp|2fa|totp|mfa|captcha|verify[-_\s]?code|auth[-_\s]?code|oauth|sso|passkey|submit|confirm|authorize)\b|密码|验证码|二次验证|双重验证|人机验证|授权|扫码|提交|确认登录|立即登录|手机登录|注册账号)/i;
+
 const BROWSER_LOW_RISK_ACTIONS = new Set(["scroll", "wait", "resume"]);
 
 /**
@@ -144,7 +150,13 @@ export function classifyBrowserActRisk(args: Record<string, unknown>): BrowserAc
       reason: "检测到网页交互涉及支付/下单/转账操作，按安全红线需单次审批（支付步骤建议改用 browser_read(action='hand_off') 手动完成）。",
     };
   }
-  if (BROWSER_LOGIN_RE.test(combined)) {
+  const isEscapePress = action === "press" && /^(?:escape|esc)$/i.test(typeof args.value === "string" ? args.value.trim() : "");
+  const isDismissOverlay =
+    (action === "click" || isEscapePress)
+    && BROWSER_DISMISS_OVERLAY_RE.test(combined)
+    && !BROWSER_CREDENTIAL_OR_SUBMIT_RE.test(combined)
+    && !BROWSER_DELETE_RE.test(combined);
+  if (BROWSER_LOGIN_RE.test(combined) && !isDismissOverlay) {
     return {
       highRisk: true,
       category: "login",

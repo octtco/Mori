@@ -500,15 +500,32 @@ export class RuntimeTaskExecutor implements TaskExecutor {
       sessionId: request.workSession.id, content: request.prompt, dataClass: request.dataClass,
       allowRestrictedModelEgress: request.allowRestrictedModelEgress,
     }).completion;
+    let pendingHandOffReason: string | null = null;
+    for (const exec of res.toolExecutions) {
+      if (exec.status !== "completed") continue;
+      const action = typeof exec.args?.action === "string" ? exec.args.action : "";
+      if (exec.toolName === "browser_read" && action === "hand_off") {
+        const rawReason = typeof exec.args?.reason === "string" ? exec.args.reason.trim() : "";
+        pendingHandOffReason = rawReason || "浏览器已交由用户接管，等待处理后恢复。";
+      } else if (
+        (exec.toolName === "browser_act" && action === "resume")
+        || (exec.toolName === "browser_read" && action === "close")
+      ) {
+        pendingHandOffReason = null;
+      }
+    }
+    const pauseDetail = res.truncated
+      ? `模型输出因上限截断（${res.finishReason ?? "truncated"}），内容尚未完整交付，已保存部分产物并暂停，可恢复继续。`
+      : pendingHandOffReason
+        ? `浏览器已交由用户接管并暂停任务：${pendingHandOffReason.slice(0, 240)}`
+        : undefined;
     return {
       outputText: res.assistantMessage.content,
       toolExecutions: res.toolExecutions,
       aborted: res.aborted,
       exhaustedSteps: res.exhaustedSteps || res.truncated,
       stopReason: res.finishReason,
-      pauseDetail: res.truncated
-        ? `模型输出因上限截断（${res.finishReason ?? "truncated"}），内容尚未完整交付，已保存部分产物并暂停，可恢复继续。`
-        : undefined,
+      pauseDetail,
       error: res.error,
     };
   }

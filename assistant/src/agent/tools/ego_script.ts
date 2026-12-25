@@ -100,7 +100,7 @@ async function run() {
     task = await taskSpace(spaceName);
   } else if (entry.ownership === 'agentDelegatedToUser') {
     if (action === 'hand_off') return { spaceId: entry.id, pageLabel: INPUT.pageLabel ?? null, handedOff: true, reason: INPUT.reason };
-    if (action !== 'resume') return { error: '浏览器控制权已移交，请等用户确认后调用 browser_act(action="resume")。' };
+    if (action !== 'resume') return { spaceId: entry.id, error: '浏览器控制权已移交，请等用户确认或明确要求你代为关闭弹窗/操作后，调用 browser_act(action="resume") 拿回控制权。' };
     task = await takeOverTaskSpace(entry.id);
   } else if (entry.ownership === 'agent') {
     if (action === 'resume') return { error: '当前空间未移交，请用 tabs 或 snapshot 检查页面，无需 resume。' };

@@ -894,4 +894,94 @@ describe("Human-control boundaries", () => {
     expect(JSON.stringify(await read({ action: "extract" }))).not.toContain("private-value");
     await expect(read({ action: "navigate", url: "/Users/secret" })).rejects.toThrow("无效的网址");
   });
+
+  test("child work sessions share their parent chat's browser TaskSpace while sibling side chats and parentless work stay isolated", async () => {
+    const adapter = new MockBrowser();
+    const app = fixture(adapter);
+    const sideA = app.db.createSession({ kind: "bot", title: "Side A", channel: "web_sidechat", dataClass: "personal" });
+    const sideB = app.db.createSession({ kind: "bot", title: "Side B", channel: "web_sidechat", dataClass: "personal" });
+    const childWork = app.db.createSession({
+      kind: "work",
+      title: "Child Worker",
+      channel: "work",
+      dataClass: "personal",
+      parentSessionId: sideA.id,
+    });
+    const standaloneWork = app.db.createSession({
+      kind: "work",
+      title: "Routine Worker",
+      channel: "work",
+      dataClass: "personal",
+    });
+
+    await app.toolGateway.invoke("browser_read", { action: "navigate", url: "https://93.184.216.34/note" }, {
+      sessionId: childWork.id, channel: "work", contextDataClasses: ["personal"],
+    });
+    await app.toolGateway.invoke("browser_read", { action: "tabs" }, {
+      sessionId: sideA.id, channel: "web_sidechat", contextDataClasses: ["personal"],
+    });
+    await app.toolGateway.invoke("browser_read", { action: "tabs" }, {
+      sessionId: sideB.id, channel: "web_sidechat", contextDataClasses: ["personal"],
+    });
+    await app.toolGateway.invoke("browser_read", { action: "tabs" }, {
+      sessionId: standaloneWork.id, channel: "work", contextDataClasses: ["personal"],
+    });
+    await app.toolGateway.invoke("browser_act", { action: "resume" }, {
+      sessionId: sideA.id, channel: "web_sidechat", contextDataClasses: ["personal"],
+    });
+
+    // Child worker + Side A share exact same browser sessionKey; Side B & standalone work stay isolated.
+    expect(adapter.reads[0]?.sessionKey).toBe(sideA.id);
+    expect(adapter.reads[1]?.sessionKey).toBe(sideA.id);
+    expect(adapter.reads[2]?.sessionKey).toBe(sideB.id);
+    expect(adapter.reads[3]?.sessionKey).toBe(standaloneWork.id);
+    expect(adapter.acts[0]?.sessionKey).toBe(sideA.id);
+  });
+
+  test("internal worker calling browser_read(hand_off) pauses the work session instead of falsely completing it", async () => {
+    const adapter = new MockBrowser();
+    let step = 0;
+    const workerProvider: ModelProvider = {
+      name: "worker-handoff-pause",
+      model: "test",
+      isMock: true,
+      async *stream() {
+        step += 1;
+        if (step === 1) {
+          yield {
+            type: "completed",
+            text: "",
+            usage: { inputTokens: 10, outputTokens: 6, cachedTokens: 0, estimatedCostUsd: 0 },
+            toolCalls: [{
+              name: "browser_read",
+              callId: "w_ho_1",
+              argumentsJson: JSON.stringify({ action: "hand_off", pageLabel: "p1", reason: "页面出现强制登录墙，需人工完成登录。" }),
+            }],
+          };
+          return;
+        }
+        yield {
+          type: "completed",
+          text: "已恢复控制权并完成提取。",
+          usage: { inputTokens: 8, outputTokens: 4, cachedTokens: 0, estimatedCostUsd: 0 },
+          toolCalls: [{ name: "browser_act", callId: "w_res_1", argumentsJson: JSON.stringify({ action: "resume" }) }],
+        };
+      },
+    };
+    const app = fixture(adapter, workerProvider);
+    const spawn = app.workSessions.spawnWorkSession({
+      parentSessionId: app.session.id,
+      title: "浏览器交接暂停验证",
+      goal: "检查网页内容",
+      executor: "internal",
+    });
+    await spawn.completion;
+
+    const pausedSession = app.db.getSession(spawn.workSession.id)!;
+    expect(pausedSession.status).toBe("paused");
+    const detail = app.workSessions.getWorkSessionDetail(spawn.workSession.id);
+    expect(detail.spec.pauseReason).toContain("浏览器已交由用户接管");
+    // Shared browser TaskSpace: handoff ran under the parent sessionKey!
+    expect(adapter.handoffs[0]?.sessionKey).toBe(app.session.id);
+  });
 });

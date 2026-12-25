@@ -139,8 +139,17 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     expect(classifyBrowserActRisk({ action: "click", selector: "@8", label: "立即支付" })).toMatchObject({ highRisk: true, category: "payment" });
     expect(classifyBrowserActRisk({ action: "click", selector: "#checkout-submit", label: "提交" })).toMatchObject({ highRisk: true, category: "payment" });
     expect(classifyBrowserActRisk({ action: "click", selector: "@5", label: "登录账号" })).toMatchObject({ highRisk: true, category: "login" });
+    expect(classifyBrowserActRisk({ action: "click", selector: "@5", label: "确认登录" })).toMatchObject({ highRisk: true, category: "login" });
     expect(classifyBrowserActRisk({ action: "fill", selector: "input[name=password]", value: "abc" })).toMatchObject({ highRisk: true, category: "login" });
     expect(classifyBrowserActRisk({ action: "fill", selector: "#otp", label: "输入验证码", value: "123456" })).toMatchObject({ highRisk: true, category: "login" });
+    expect(classifyBrowserActRisk({ action: "fill", selector: ".login-modal input", label: "关闭登录弹窗", value: "13800138000" })).toMatchObject({ highRisk: true, category: "login" });
+    expect(classifyBrowserActRisk({ action: "click", selector: "button.close-account", label: "close account" })).toMatchObject({ highRisk: true, category: "delete" });
+
+    // Benign dismissal of closable login/signup overlays (clicking close/skip or pressing Escape) MUST NOT be blocked as login
+    expect(classifyBrowserActRisk({ action: "click", selector: "@2", label: "关闭登录弹窗" }).highRisk).toBe(false);
+    expect(classifyBrowserActRisk({ action: "click", selector: ".login-modal .close-btn", label: "dismiss login modal" }).highRisk).toBe(false);
+    expect(classifyBrowserActRisk({ action: "click", selector: "@7", label: "暂不登录" }).highRisk).toBe(false);
+    expect(classifyBrowserActRisk({ action: "press", value: "Escape", label: "关闭登录弹窗" }).highRisk).toBe(false);
 
     // Balanced dev shell commands (safe local build/test/lint/local-git & 2>&1 / 2>/dev/null)
     for (const safeCmd of [

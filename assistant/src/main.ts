@@ -360,7 +360,14 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   toolGateway.registerAlias("workspace_undo", "workspace_write", (a) => ({ ...a, action: "undo" }));
 
   const browserAdapter: BrowserAdapter = overrides.browserAdapter ?? new EgoLiteBrowserAdapter({ env, state: db });
-  for (const t of createBrowserTools({ adapter: browserAdapter, workspace, getTrustProfile })) toolGateway.registerTool(t);
+  const resolveBrowserSessionKey = (sessionId: string): string => {
+    const sess = db.getSession(sessionId);
+    // Child Work Sessions share their parent chat's browser TaskSpace so the parent chat can inspect/resume handed-off tabs,
+    // while Main chat, distinct Side Chats, and parentless routines stay strictly A06-isolated.
+    if (sess?.kind === "work" && sess.parentSessionId) return sess.parentSessionId;
+    return sessionId;
+  };
+  for (const t of createBrowserTools({ adapter: browserAdapter, workspace, getTrustProfile, resolveSessionKey: resolveBrowserSessionKey })) toolGateway.registerTool(t);
 
   const deviceNodeHub = new DeviceNodeHub(db, overrides.deviceNodeHubOptions);
   const pimBackend: PimBackend = overrides.pimBackend

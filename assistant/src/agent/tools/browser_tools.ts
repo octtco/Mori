@@ -250,9 +250,10 @@ const common = {
 } as const;
 const external = { egressTarget: "search_mcp", resultDataClass: "personal", untrustedOutput: true } as const;
 
-export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapshotChars = 7_000, maxExtractChars = 6_000, getTrustProfile }: {
+export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapshotChars = 7_000, maxExtractChars = 6_000, getTrustProfile, resolveSessionKey }: {
   adapter: BrowserAdapter; workspace: ReversibleWorkspace; ssrfOptions?: SsrfCheckOptions; maxSnapshotChars?: number; maxExtractChars?: number;
   getTrustProfile?: () => TrustProfile;
+  resolveSessionKey?: (sessionId: string) => string;
 }): ToolHandler[] {
   async function checkedUrl(url: string) {
     if (!URL.canParse(url)) throw new Error("无效的网址，请提供完整 HTTP(S) URL。");
@@ -315,7 +316,7 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
     {
       descriptor: {
         name: "browser_read",
-        description: "在已登录的浏览器中打开公网网页(navigate，附带正文预览与页面快照)、提取当前已加载正文/帖子(extract，支持 selector/offset/maxChars 翻页)、读取可交互快照(snapshot，subtree 时 root 必须是 @数字 引用)、截图(screenshot)、列标签(tabs)、交由用户操作(hand_off)或关闭(close)。登录/验证码/2FA/支付必须 hand_off。",
+        description: "在已登录的浏览器中打开公网网页(navigate，附带正文预览与页面快照)、提取当前已加载正文/帖子(extract，支持 selector/offset/maxChars 翻页)、读取可交互快照(snapshot，subtree 时 root 必须是 @数字 引用)、截图(screenshot)、列标签(tabs)、交由用户操作(hand_off)或关闭(close)。可关闭的登录诱导弹窗先用 browser_act 点关闭或按 Escape；仅真正强制登录/验证码/2FA/支付才 hand_off。",
         defaultPermission: "auto_allow", sideEffect: false, ...external,
         parameters: { type: "object", required: ["action"], additionalProperties: false, properties: {
           ...common, action: { type: "string", enum: readActions }, url: { type: "string" },
@@ -333,7 +334,8 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
         const { action, pageLabel, timeoutMs, url, scope, root, selector, offset, maxChars, keepPages, spaceName, reason } = args as
           Omit<BrowserReadRequest, "action" | "sessionKey"> & { action: typeof readActions[number]; reason?: string };
         if (!readActions.includes(action)) throw new Error("未知浏览器读取操作。");
-        const base = { sessionKey: ctx.sessionId, pageLabel, timeoutMs };
+        const sessionKey = resolveSessionKey ? resolveSessionKey(ctx.sessionId) : ctx.sessionId;
+        const base = { sessionKey, pageLabel, timeoutMs };
         if (action === "hand_off") {
           const result = await adapter.handOff({ ...base, reason: reason?.trim() || "需要用户在浏览器中完成登录、验证码、二次验证或支付等人工步骤。" });
           return { output: { ...await clean(result), action, handedOff: result.handedOff, reason: limited(result.reason, 500) } };
@@ -389,7 +391,7 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
     },
     {
       descriptor: {
-        name: "browser_act", description: "交互或等待（balanced 档位下常规浏览/点击/滚动/普通网页使用须知与免责确认免审批，仅删除/支付/登录将自动拦截审批）。弹窗标签请指定 pageLabel；仅原生 JS 对话框阻塞(DIALOG_BLOCKED)或登录/验证码/2FA/支付需 hand_off。用户完成人工操作或明确授权由你代点普通网页确认后，调用 resume 拿回控制权并返回当前页正文与快照。",
+        name: "browser_act", description: "交互或等待（balanced 档位下常规浏览/点击/滚动/关闭登录诱导弹窗/普通网页使用须知与免责确认免审批，仅删除/支付/提交登录与填写凭据将自动拦截审批）。弹窗标签请指定 pageLabel；可关闭的登录诱导遮罩可直接点关闭按钮或按 Escape 尝试关掉；仅原生 JS 对话框阻塞(DIALOG_BLOCKED)或真正强制登录/验证码/2FA/支付需 hand_off。用户完成人工操作，或明确要求由你关闭弹窗/代点普通确认时，立即调用 resume 拿回控制权并执行。",
         defaultPermission: "scoped", sideEffect: true, ...external,
         nonSandboxWarning: "将在你本机已登录的浏览器中执行真实网页交互操作（点击/填写/提交等），请核对目标与参数；登录、验证码、2FA 或支付步骤请改用 browser_read(action='hand_off') 交由用户手动完成。",
         parameters: { type: "object", required: ["action"], additionalProperties: false, properties: {
@@ -413,7 +415,8 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
       },
       async execute(args, ctx) {
         if (ctx.channelDataScope === "public_only") throw new Error("公开渠道禁止操作个人浏览器。");
-        const request = { ...args, sessionKey: ctx.sessionId } as BrowserActRequest;
+        const sessionKey = resolveSessionKey ? resolveSessionKey(ctx.sessionId) : ctx.sessionId;
+        const request = { ...args, sessionKey } as BrowserActRequest;
         const { action, selector, value, selectBy, waitForSelector, waitForUrl } = request;
         if (!actActions.includes(action)) throw new Error("未知浏览器交互操作。");
         if (["click", "fill", "select"].includes(action) && !selector?.trim()) throw new Error(`${action} 需要 selector。`);
