@@ -17,7 +17,8 @@ import { newSpanId, newTraceId, runWithTraceContext } from "../src/agent/observa
 import { TraceStore } from "../src/agent/observability/trace_store.ts";
 import { AcpCapabilityStore } from "../src/agent/orchestration/acp_capability_store.ts";
 import type { DeviceNodeHub } from "../src/agent/orchestration/device_node_hub.ts";
-import { AcpExecutor, type AcpTaskExecutionResult } from "../src/agent/orchestration/executors/acp_executor.ts";
+import { AcpExecutor, normalizeAcpDiffPath, type AcpTaskExecutionResult } from "../src/agent/orchestration/executors/acp_executor.ts";
+import { COMPANION_GROUNDING_PROTOCOL } from "../src/agent/identity/kernel_prompt.ts";
 import {
   clearAcpProbeCache,
   probeAgentAsync,
@@ -28,6 +29,7 @@ import { RemoteNodeExecutor } from "../src/agent/orchestration/executors/remote_
 import { RecoveryWatchdog } from "../src/agent/orchestration/recovery_watchdog.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
+import { cleanupWorktreeIsolation, inspectWorktreeChanges, prepareWorktreeIsolation } from "../src/kernel/process_control.ts";
 import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 import type { RuntimeEvent } from "../src/types.ts";
@@ -247,6 +249,69 @@ rl.on("line", async (raw) => {
         params: {
           sessionId: sid,
           update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tools_and_commit_done" } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("[READ_OUTSIDE_AND_WRITE_CN]")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_read_skill",
+            title: "Read file '/Users/lelele/.agents/skills/ego-browser/SKILL.md'",
+            kind: "read",
+            status: "completed",
+            locations: [{ path: "/Users/lelele/.agents/skills/ego-browser/SKILL.md" }],
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_search_ext",
+            title: "Search docs",
+            kind: "search",
+            status: "completed",
+            locations: [{ path: "/etc/hosts" }],
+          },
+        },
+      });
+      const outRel = "设计灵感库/配色/美式海报-6OVwi19EptZ.md";
+      const outAbs = path.join(sessionCwd, outRel);
+      fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+      fs.writeFileSync(outAbs, "# 美式海报配色\\n", "utf8");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_write_cn",
+            name: "write_file",
+            title: "Write palette note",
+            kind: "edit",
+            status: "completed",
+            locations: [{ path: outAbs }],
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "saved:" + outAbs } },
         },
       });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
@@ -867,5 +932,116 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("6. Scope guard regressions: gitignored workspace skips parent repo worktree, git status expands UTF-8 untracked paths (-uall), and read-only locations never pollute changedFiles", async () => {
+    const tmpDir = makeTempDir("mori-acp-scope-regressions-");
+    const repoDir = path.join(tmpDir, "repo");
+    const ignoredWorkspace = path.join(repoDir, "data", "assistant", "workspace");
+    const wtBase = path.join(tmpDir, "worktrees");
+    fs.mkdirSync(path.join(ignoredWorkspace, "设计灵感库", "配色"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, ".gitignore"), "data/\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# repo\n", "utf8");
+    fs.writeFileSync(path.join(ignoredWorkspace, "设计灵感库", "配色", "美式复古.md"), "# existing\n", "utf8");
+    runGit(repoDir, ["init"]);
+    runGit(repoDir, ["add", ".gitignore", "README.md"]);
+    runGit(repoDir, ["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "init"]);
+
+    // 6a. Gitignored targetDir (like data/assistant/workspace) MUST NOT isolate into enclosing code repo worktree
+    const ignoredHandle = prepareWorktreeIsolation({
+      targetDir: ignoredWorkspace,
+      worktreesBaseDir: wtBase,
+      label: "ignored-ws",
+    });
+    expect(ignoredHandle.isolated).toBe(false);
+    expect(ignoredHandle.reason).toBe("target_dir_gitignored");
+    expect(ignoredHandle.worktreePath).toBe(path.resolve(ignoredWorkspace));
+
+    // 6a-2. Untracked (not ignored) targetDir inside an unrelated enclosing git repo (like data/.git + assistant/workspace) MUST ALSO skip worktree isolation
+    const untrackedWorkspace = path.join(repoDir, "untracked_assistant", "workspace");
+    fs.mkdirSync(path.join(untrackedWorkspace, "设计灵感库", "配色"), { recursive: true });
+    fs.writeFileSync(path.join(untrackedWorkspace, "设计灵感库", "配色", "existing.md"), "# existing\n", "utf8");
+    const untrackedHandle = prepareWorktreeIsolation({
+      targetDir: untrackedWorkspace,
+      worktreesBaseDir: wtBase,
+      label: "untracked-ws",
+    });
+    expect(untrackedHandle.isolated).toBe(false);
+    expect(untrackedHandle.reason).toBe("target_dir_untracked");
+    expect(untrackedHandle.worktreePath).toBe(path.resolve(untrackedWorkspace));
+
+    // 6b. Real git repo root STILL isolates, and inspectWorktreeChanges expands nested Chinese untracked files without octal escaping
+    const isolatedHandle = prepareWorktreeIsolation({
+      targetDir: repoDir,
+      worktreesBaseDir: wtBase,
+      label: "repo-utf8-status",
+    });
+    expect(isolatedHandle.isolated).toBe(true);
+    try {
+      const nestedCnFile = path.join(isolatedHandle.worktreePath, "设计灵感库", "配色", "美式海报-6OVwi19EptZ.md");
+      fs.mkdirSync(path.dirname(nestedCnFile), { recursive: true });
+      fs.writeFileSync(nestedCnFile, "# palette\n", "utf8");
+      const summary = inspectWorktreeChanges(isolatedHandle);
+      expect(summary.hasChanges).toBe(true);
+      expect(summary.changedFiles).toContain("?? 设计灵感库/配色/美式海报-6OVwi19EptZ.md");
+      expect(summary.changedFiles.some((f) => f.includes("\\350"))).toBe(false);
+      expect(evaluateFileScopeGuard(summary.changedFiles, ["设计灵感库/配色/"])).toBeNull();
+    } finally {
+      cleanupWorktreeIsolation(isolatedHandle, { force: true });
+    }
+
+    // 6c. normalizeAcpDiffPath relativizes in-cwd paths (including not-yet-created files) while keeping external edits absolute
+    expect(normalizeAcpDiffPath(path.join(ignoredWorkspace, "设计灵感库/配色/new.md"), ignoredWorkspace)).toBe("设计灵感库/配色/new.md");
+    expect(normalizeAcpDiffPath("/tmp/outside-secret.txt", ignoredWorkspace)).toBe("/tmp/outside-secret.txt");
+    expect(evaluateFileScopeGuard([normalizeAcpDiffPath("/tmp/outside-secret.txt", ignoredWorkspace)], ["设计灵感库/配色/"])).not.toBeNull();
+
+    // 6d. End-to-end AcpExecutor: read-only locations outside cwd never pollute changedFiles; writes land directly in gitignored workspace
+    const db = new KernelDatabase({ dataDir: path.join(tmpDir, "db"), migrationsDir });
+    const binPath = createHardeningMockAcpBinary(tmpDir, "mock-acp-scope");
+    const executor = new AcpExecutor({
+      agentId: "codex",
+      binaryPath: binPath,
+      mode: "accept-edits",
+      worktreeIsolation: true,
+      worktreesBaseDir: wtBase,
+      timeoutSec: 15,
+    });
+    try {
+      const ws1 = db.createSession({ kind: "work", title: "ignored-ws-run", channel: "work", dataClass: "personal" });
+      const res1 = await executor.execute({
+        workSession: ws1,
+        prompt: "[READ_OUTSIDE_AND_WRITE_CN]",
+        dataClass: "personal",
+        cwd: ignoredWorkspace,
+      });
+      expect(res1.aborted).toBe(false);
+      expect(res1.error).toBeUndefined();
+      expect(res1.worktreePath).toBeNull();
+      expect(fs.existsSync(path.join(ignoredWorkspace, "设计灵感库", "配色", "美式海报-6OVwi19EptZ.md"))).toBe(true);
+      expect(res1.changedFiles).toEqual(["设计灵感库/配色/美式海报-6OVwi19EptZ.md"]);
+      expect(evaluateFileScopeGuard(res1.changedFiles ?? [], ["设计灵感库/配色/"])).toBeNull();
+
+      // Same scenario in a real tracked repo -> isolated worktree + exact UTF-8 changedFiles + zero read-only pollution
+      const ws2 = db.createSession({ kind: "work", title: "tracked-repo-run", channel: "work", dataClass: "personal" });
+      const res2 = await executor.execute({
+        workSession: ws2,
+        prompt: "[READ_OUTSIDE_AND_WRITE_CN]",
+        dataClass: "personal",
+        cwd: repoDir,
+      });
+      expect(res2.aborted).toBe(false);
+      expect(res2.error).toBeUndefined();
+      expect(res2.worktreePath).toBeTruthy();
+      expect(res2.changedFiles?.some((f) => f.includes("SKILL.md") || f.includes("/etc/hosts"))).toBe(false);
+      expect(evaluateFileScopeGuard(res2.changedFiles ?? [], ["设计灵感库/配色/"])).toBeNull();
+    } finally {
+      await executor.dispose();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 6e. Kernel prompt clarifies normal signed-in browser navigation is authorized browsing
+    expect(COMPANION_GROUNDING_PROTOCOL).toContain("normal authorized browsing");
+    expect(COMPANION_GROUNDING_PROTOCOL).toContain("Keep the user's normal browser session active");
   });
 });

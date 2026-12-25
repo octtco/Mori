@@ -157,11 +157,45 @@ export function prepareWorktreeIsolation(params: {
     return { isolated: false, repoRoot: null, worktreePath: resolvedTarget, baseCommit: null, reason: "not_a_git_repo" };
   }
   const repoRoot = top.stdout.trim();
+  const resolvedRepoRoot = path.resolve(repoRoot);
+  const canonicalTarget = (() => { try { return fs.realpathSync(resolvedTarget); } catch { return resolvedTarget; } })();
+  const canonicalRepoRoot = (() => { try { return fs.realpathSync(resolvedRepoRoot); } catch { return resolvedRepoRoot; } })();
+  let relPosix: string | null = null;
+  if (canonicalTarget !== canonicalRepoRoot) {
+    const relTarget = path.relative(canonicalRepoRoot, canonicalTarget);
+    if (relTarget && !relTarget.startsWith("..") && !path.isAbsolute(relTarget)) {
+      relPosix = relTarget.split(path.sep).join("/");
+      const ignored =
+        runGit(canonicalRepoRoot, ["check-ignore", "-q", "--", relPosix]).status === 0
+        || runGit(canonicalRepoRoot, ["check-ignore", "-q", "--", `${relPosix}/`]).status === 0;
+      if (ignored) {
+        return {
+          isolated: false,
+          repoRoot: null,
+          worktreePath: resolvedTarget,
+          baseCommit: null,
+          reason: "target_dir_gitignored",
+        };
+      }
+    }
+  }
   const head = runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   if (head.status !== 0 || !head.stdout.trim()) {
     return { isolated: false, repoRoot, worktreePath: resolvedTarget, baseCommit: null, reason: "no_head_commit" };
   }
   const baseCommit = head.stdout.trim();
+  if (relPosix) {
+    const inHeadTree = runGit(canonicalRepoRoot, ["ls-tree", "--name-only", baseCommit, "--", relPosix]);
+    if (inHeadTree.status === 0 && !inHeadTree.stdout.trim()) {
+      return {
+        isolated: false,
+        repoRoot: null,
+        worktreePath: resolvedTarget,
+        baseCommit: null,
+        reason: "target_dir_untracked",
+      };
+    }
+  }
   const safeLabel = params.label.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 64) || "work";
   const worktreePath = path.join(path.resolve(params.worktreesBaseDir), safeLabel);
 
@@ -187,12 +221,12 @@ export function inspectWorktreeChanges(handle: WorktreeHandle): WorktreeSummary 
   if (!handle.isolated || !fs.existsSync(handle.worktreePath)) {
     return { hasChanges: false, changedFiles: [], diffStat: "", baseCommit: handle.baseCommit ?? null, headCommit: null };
   }
-  const status = runGit(handle.worktreePath, ["status", "--short"]);
+  const status = runGit(handle.worktreePath, ["-c", "core.quotepath=false", "status", "--short", "-uall"]);
   const changedFiles = (status.stdout ?? "")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  const diff = runGit(handle.worktreePath, ["diff", "--stat"]);
+  const diff = runGit(handle.worktreePath, ["-c", "core.quotepath=false", "diff", "--stat"]);
   const head = runGit(handle.worktreePath, ["rev-parse", "--verify", "HEAD"]);
   const headCommit = head.status === 0 && head.stdout.trim() ? head.stdout.trim() : null;
   return {

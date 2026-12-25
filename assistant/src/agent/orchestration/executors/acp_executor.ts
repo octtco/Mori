@@ -1922,6 +1922,37 @@ async function readWorktreeBranchNameAsync(worktreePath: string): Promise<string
   return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
 }
 
+function canonicalizePathForCompare(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const trailingSegments: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return trailingSegments.length > 0 ? path.join(real, ...trailingSegments.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      trailingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+export function normalizeAcpDiffPath(rawPath: string, baseDir?: string | null): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  if (baseDir && path.isAbsolute(trimmed)) {
+    const canonicalBase = canonicalizePathForCompare(baseDir);
+    const canonicalTarget = canonicalizePathForCompare(trimmed);
+    const rel = path.relative(canonicalBase, canonicalTarget);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  }
+  return trimmed.replace(/\\/g, "/");
+}
+
 async function readWorktreeCommitRangeChangesAsync(
   worktreePath: string,
   baseCommit: string | null,
@@ -1931,8 +1962,8 @@ async function readWorktreeCommitRangeChangesAsync(
     return { files: [], diffStat: "" };
   }
   const [namesRes, statRes] = await Promise.all([
-    runGitCaptureAsync(["diff", "--name-only", `${baseCommit}..${headCommit}`], worktreePath, 4000),
-    runGitCaptureAsync(["diff", "--stat", `${baseCommit}..${headCommit}`], worktreePath, 4000),
+    runGitCaptureAsync(["-c", "core.quotepath=false", "diff", "--name-only", `${baseCommit}..${headCommit}`], worktreePath, 4000),
+    runGitCaptureAsync(["-c", "core.quotepath=false", "diff", "--stat", `${baseCommit}..${headCommit}`], worktreePath, 4000),
   ]);
   const files = namesRes.ok
     ? namesRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
@@ -3335,15 +3366,6 @@ export class AcpExecutor implements TaskExecutor {
         const { args, extractedCommand, toolKind } = buildStructuredAcpToolArgs(u, prev?.args, hint);
         const status = normalizeAcpToolStatus(u.status, prev?.status);
 
-        if (Array.isArray(u.locations)) {
-          for (const loc of u.locations) if (loc.path) diffPaths.add(loc.path);
-        }
-        if (Array.isArray(u.content)) {
-          for (const block of u.content) {
-            if (block.type === "diff" && block.path) diffPaths.add(block.path);
-          }
-        }
-
         const freshPreview = extractAcpResultPreview(u);
         const resultPreview = freshPreview ?? (typeof prev?.result === "string" ? prev.result : prev?.result ?? null);
         const errorText = status === "failed" || status === "rejected"
@@ -3354,6 +3376,31 @@ export class AcpExecutor implements TaskExecutor {
           || toolKind === "think"
           || (extractedCommand !== null && isSafeReadOnlyShellCommand(extractedCommand));
         const sideEffect = prev ? (prev.sideEffect && !isReadOnly) : !isReadOnly;
+
+        const prevShortName = prev?.toolName ? prev.toolName.replace(/^acp:[^:]+:/, "") : "";
+        const effectiveToolName = (u.name || hint?.name || rawLabel || prevShortName).trim().toLowerCase();
+        const isMutatingFileTool = !isReadOnly && (
+          isEditAcpRequest(toolKind, effectiveToolName)
+          || DELETE_TOOL_KINDS.has(toolKind)
+          || DELETE_TOOL_NAME_RE.test(effectiveToolName)
+        );
+        if (status !== "rejected") {
+          if (isMutatingFileTool && Array.isArray(u.locations)) {
+            for (const loc of u.locations) {
+              if (!loc.path) continue;
+              const normalized = normalizeAcpDiffPath(loc.path, pooled.cwd);
+              if (normalized) diffPaths.add(normalized);
+            }
+          }
+          if (Array.isArray(u.content)) {
+            for (const block of u.content) {
+              if (block.type === "diff" && block.path) {
+                const normalized = normalizeAcpDiffPath(block.path, pooled.cwd);
+                if (normalized) diffPaths.add(normalized);
+              }
+            }
+          }
+        }
 
         const now = new Date().toISOString();
         const draftRecord: ToolExecutionRecord = {
