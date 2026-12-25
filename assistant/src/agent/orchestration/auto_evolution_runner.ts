@@ -187,6 +187,17 @@ export interface AutoEvolutionImplementerResult {
   error?: string;
 }
 
+export interface AutoEvolutionReviewerContext {
+  round: number;
+  maxRevisions: number;
+  previousFindings?: string[];
+}
+
+export interface AutoEvolutionReviewerOptions {
+  ignoreBackgroundPause?: boolean;
+  reviewContext?: AutoEvolutionReviewerContext;
+}
+
 export interface AutoEvolutionReviewerResult {
   verdict: "approved" | "changes_requested";
   summary: string;
@@ -248,12 +259,12 @@ export interface AutoEvolutionRunnerDeps {
     reviewerAgentId: string;
   } | null;
   implementerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: AutoEvolutionImplementerOptions) => Promise<AutoEvolutionImplementerResult>;
-  reviewerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: { ignoreBackgroundPause?: boolean }) => Promise<AutoEvolutionReviewerResult>;
+  reviewerRunner: (proposal: SelfEvolutionProposal, worktreePath: string, options?: AutoEvolutionReviewerOptions) => Promise<AutoEvolutionReviewerResult>;
   decisionPointEvalHook?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionDecisionPointEvalSummary | null>;
   onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
   /** Max bounded self-repair rounds when `verifyWorktree` fails on a path-fence-valid change (default 1). */
   maxVerifyRepairs?: number;
-  /** Max bounded revision rounds when cross-review returns concrete `changes_requested` findings (default 1). */
+  /** Max bounded revision rounds when cross-review returns concrete `changes_requested` findings (default 2). */
   maxReviewRevisions?: number;
   now?: () => Date;
 }
@@ -399,7 +410,7 @@ export class AutoEvolutionRunner {
     this.decisionPointEvalHook = deps.decisionPointEvalHook;
     this.onEvolutionOutcome = deps.onEvolutionOutcome;
     this.maxVerifyRepairs = Math.max(0, Math.min(2, Math.trunc(deps.maxVerifyRepairs ?? 1)));
-    this.maxReviewRevisions = Math.max(0, Math.min(2, Math.trunc(deps.maxReviewRevisions ?? 1)));
+    this.maxReviewRevisions = Math.max(0, Math.min(3, Math.trunc(deps.maxReviewRevisions ?? 2)));
     this.now = deps.now ?? (() => new Date());
   }
 
@@ -869,7 +880,10 @@ export class AutoEvolutionRunner {
       let currentVerified = firstPass.verified;
       let dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
       let review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, sessionId, () =>
-        this.reviewerRunner(currentVerified, currentVerified.worktreePath!, { ignoreBackgroundPause: true }),
+        this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
+          ignoreBackgroundPause: true,
+          reviewContext: { round: 1, maxRevisions: this.maxReviewRevisions },
+        }),
       );
       let mergedReviewSummary = dpEval
         ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
@@ -882,9 +896,10 @@ export class AutoEvolutionRunner {
       let revisionRound = 0;
       while (this.isActionableReviewRevision(review) && revisionRound < this.maxReviewRevisions) {
         revisionRound += 1;
+        const previousFindings = [...(review.findings ?? [])];
         const reviewDetails = [
           review.summary,
-          ...(review.findings ?? []).map((f, idx) => `${idx + 1}. ${f}`),
+          ...previousFindings.map((f, idx) => `${idx + 1}. ${f}`),
         ].filter(Boolean).join("\n");
         const revPass = await this.runImplementAndVerifyWithRepair({
           proposal: reviewed,
@@ -908,7 +923,10 @@ export class AutoEvolutionRunner {
         currentVerified = revPass.verified;
         dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
         review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `review_revision_${revisionRound}`, proposal.id, sessionId, () =>
-          this.reviewerRunner(currentVerified, currentVerified.worktreePath!, { ignoreBackgroundPause: true }),
+          this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
+            ignoreBackgroundPause: true,
+            reviewContext: { round: revisionRound + 1, maxRevisions: this.maxReviewRevisions, previousFindings },
+          }),
         );
         mergedReviewSummary = dpEval
           ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
@@ -1111,7 +1129,9 @@ export class AutoEvolutionRunner {
       let currentVerified = firstPass.verified;
       let dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
       let review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, primarySessionId, () =>
-        this.reviewerRunner(currentVerified, currentVerified.worktreePath!),
+        this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
+          reviewContext: { round: 1, maxRevisions: this.maxReviewRevisions },
+        }),
       );
       let mergedReviewSummary = dpEval
         ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
@@ -1127,9 +1147,10 @@ export class AutoEvolutionRunner {
       let revisionRound = 0;
       while (this.isActionableReviewRevision(review) && revisionRound < this.maxReviewRevisions) {
         revisionRound += 1;
+        const previousFindings = [...(review.findings ?? [])];
         const reviewDetails = [
           review.summary,
-          ...(review.findings ?? []).map((f, idx) => `${idx + 1}. ${f}`),
+          ...previousFindings.map((f, idx) => `${idx + 1}. ${f}`),
         ].filter(Boolean).join("\n");
         const revPass = await this.runImplementAndVerifyWithRepair({
           proposal: reviewed,
@@ -1163,7 +1184,9 @@ export class AutoEvolutionRunner {
         currentVerified = revPass.verified;
         dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
         review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `review_revision_${revisionRound}`, proposal.id, primarySessionId, () =>
-          this.reviewerRunner(currentVerified, currentVerified.worktreePath!),
+          this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
+            reviewContext: { round: revisionRound + 1, maxRevisions: this.maxReviewRevisions, previousFindings },
+          }),
         );
         mergedReviewSummary = dpEval
           ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`

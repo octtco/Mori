@@ -306,4 +306,51 @@ describe("Self-Evolution Reliability Fixes", () => {
     expect(broken.verdict).toBe("changes_requested");
     expect(broken.findings).toEqual(["malformed_review_output"]);
   });
+
+  test("AutoEvolutionRunner defaults to maxReviewRevisions=2 and passes round & previousFindings to re-review", async () => {
+    const repo = createRepo();
+    const dataDir = tempDir("alcor-evo-2rounds-");
+    const cfg = { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR };
+
+    const seenReviewContexts: Array<{ round: number; maxRevisions: number; previousFindings?: string[] } | undefined> = [];
+    let reviewCalls = 0;
+
+    const app = bootstrapAssistant(cfg, {
+      repoRoot: repo,
+      disableBackgroundTimers: true,
+      disableHttpServer: true,
+      pimBackend: new InMemoryPimBackend(),
+      secretStore: new LocalFileSecretStore(dataDir),
+      selfEvolutionVerifyRunner: async () => ({ ok: true, exitCode: 0, output: "ok", durationMs: 2 }),
+      autoEvolutionSelectAgentPair: () => ({ implementerAgentId: "agy", reviewerAgentId: "codex" }),
+      autoEvolutionImplementerRunner: async (_proposal, worktreePath, options) => {
+        const round = options?.feedback?.round ?? 0;
+        fs.writeFileSync(path.join(worktreePath, "assistant/src/agent/feature.ts"), `export const v = ${round + 10};\n`);
+        return { ok: true, summary: `round ${round}` };
+      },
+      autoEvolutionReviewerRunner: async (_proposal, _wt, options) => {
+        reviewCalls += 1;
+        seenReviewContexts.push(options?.reviewContext);
+        if (reviewCalls === 1) {
+          return { verdict: "changes_requested", summary: "第1轮待修", findings: ["fix_issue_1"] };
+        }
+        if (reviewCalls === 2) {
+          return { verdict: "changes_requested", summary: "第2轮边界待修", findings: ["fix_edge_2"] };
+        }
+        return { verdict: "approved", summary: "第3轮复审全部收敛通过", findings: [] };
+      },
+    });
+    apps.push(app);
+
+    const res = await app.autoEvolutionRunner.processDreamReport(makeDreamReport("two_revision_rounds"));
+    expect(res.processed).toBe(true);
+    const prop = app.selfEvolution.listProposals()[0]!;
+    expect(prop.status).toBe("awaiting_approval");
+    expect(reviewCalls).toBe(3);
+    expect(seenReviewContexts).toEqual([
+      { round: 1, maxRevisions: 2 },
+      { round: 2, maxRevisions: 2, previousFindings: ["fix_issue_1"] },
+      { round: 3, maxRevisions: 2, previousFindings: ["fix_edge_2"] },
+    ]);
+  });
 });

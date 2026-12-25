@@ -25,6 +25,7 @@ import {
   type AutoEvolutionImplementerOptions,
   type AutoEvolutionImplementerResult,
   type AutoEvolutionOutcomeEvent,
+  type AutoEvolutionReviewerOptions,
   type AutoEvolutionReviewerResult,
 } from "./agent/orchestration/auto_evolution_runner.ts";
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "./agent/orchestration/evolution_reload.ts";
@@ -189,7 +190,7 @@ export interface BootstrapOverrides {
   selfEvolutionVerifyRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   selfEvolutionPostMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
   autoEvolutionImplementerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string, options?: AutoEvolutionImplementerOptions) => Promise<AutoEvolutionImplementerResult>;
-  autoEvolutionReviewerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string) => Promise<AutoEvolutionReviewerResult>;
+  autoEvolutionReviewerRunner?: (proposal: SelfEvolutionProposal, worktreePath: string, options?: AutoEvolutionReviewerOptions) => Promise<AutoEvolutionReviewerResult>;
   autoEvolutionSelectAgentPair?: (draft: { category: string; title: string; summary: string; rationale: string; evidenceRefs: string[]; suggestedFiles: string[] }, roster: unknown) => { implementerAgentId: string; reviewerAgentId: string } | null;
   onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
   disableAutoEvolution?: boolean;
@@ -967,12 +968,20 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   };
-  const defaultAutoEvolutionReviewerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: { ignoreBackgroundPause?: boolean }): Promise<AutoEvolutionReviewerResult> => {
+  const defaultAutoEvolutionReviewerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: AutoEvolutionReviewerOptions): Promise<AutoEvolutionReviewerResult> => {
     try {
+      const ctx = runOptions?.reviewContext;
+      const isRereview = Boolean(ctx && ctx.round > 1);
+      const prevFindingsBlock = isRereview && ctx?.previousFindings?.length
+        ? `\n上一轮已提出待修订问题：\n${ctx.previousFindings.map((f, i) => `${i + 1}. ${f}`).join("\n")}`
+        : "";
+      const reviewDiscipline = isRereview
+        ? `当前为第 ${ctx!.round} 轮复审（最多 ${ctx!.maxRevisions} 轮修订）。请严格聚焦核验：1）上一轮提出的问题是否已完整修复且补齐测试；2）本次修订是否引入新的阻塞性 bug、回归或红线违规。若均已解决，请果断返回 approved；不要不断扩圈挑剔无关风格或与提案无关的吹毛求疵项。${prevFindingsBlock}`
+        : "当前为首轮独立评审。请一次性全面列齐所有真正的阻塞性 bug、安全/红线风险或缺失的关键回归测试（避免挤牙膏式分轮提出；纯代码风格或非阻塞建议不要打回）。";
       const spawned = workSessions.spawnWorkSession({
         parentSessionId: null,
-        title: `独立评审自进化提案：${proposal.title}`,
-        goal: `只读评审 ${worktreePath}。检查 git diff ${proposal.baseCommitSha}..HEAD 是否符合提案「${proposal.title}」、红线路径与测试质量要求。禁止修改文件、禁止提交。最后必须输出严格 JSON（建议只输出 JSON 或以 \`\`\`json 块包裹）：{"verdict":"approved"|"changes_requested","summary":"简明评审结论","findings":["若为 changes_requested 列出具体可行动问题，approved 则为空数组"]}。`,
+        title: isRereview ? `独立复审（第 ${ctx!.round} 轮）：${proposal.title}` : `独立评审自进化提案：${proposal.title}`,
+        goal: `只读评审 ${worktreePath}。检查 git diff ${proposal.baseCommitSha}..HEAD 是否符合提案「${proposal.title}」、红线路径与测试质量要求。禁止修改文件、禁止提交。\n${reviewDiscipline}\n最后必须输出严格 JSON（建议只输出 JSON 或以 \`\`\`json 块包裹）：{"verdict":"approved"|"changes_requested","summary":"简明评审结论","findings":["若为 changes_requested 列出具体可行动阻塞项，approved 则为空数组"]}。`,
         dataClass: "personal",
         profile: "coding",
         executor: proposal.reviewerAgentId as WorkExecutorChoice,
