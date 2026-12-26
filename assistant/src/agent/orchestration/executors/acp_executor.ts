@@ -1961,9 +1961,10 @@ function choosePermissionResponse(
       ? { outcome: { outcome: "selected", optionId: picked.optionId } }
       : { outcome: { outcome: "cancelled" } };
   }
+  // B10-a: Reject branch strictly matches `reject_once` / `reject_always` kind only — never match
+  // by optionId text so `{ optionId: "reject_once", kind: "allow_always" }` returns `cancelled`.
   const rejected = options.find((o) => o.kind === "reject_once")
-    ?? options.find((o) => o.kind === "reject_always")
-    ?? options.find((o) => /reject|deny/i.test(o.kind) || /reject|deny/i.test(o.optionId));
+    ?? options.find((o) => o.kind === "reject_always");
   return rejected
     ? { outcome: { outcome: "selected", optionId: rejected.optionId } }
     : { outcome: { outcome: "cancelled" } };

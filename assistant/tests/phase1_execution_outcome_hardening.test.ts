@@ -1667,5 +1667,43 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(b10abReplies.early_edit_ok).toBe("allow_once");
     expect(b10abReplies.auto_missing_kind).toBe("cancelled");
     expect(b10abReplies.explicit_missing_kind).toBe("cancelled");
+
+    // 11. B10-a reject branch: spoofed `{ optionId: "reject_once", kind: "allow_always" }` MUST return `cancelled`
+    // on both persistent-deny rejection and manual rejection (NEVER select the allow_always option!).
+    const spoofRejLogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    const wsSpoofRej = app.db.createSession({ kind: "work", title: "B10a-spoof-reject", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
+    app.permissionPolicy.addRule({ decision: "deny", pattern: "acp:execute:bun:test" });
+    const spoofRejPromise = spoofExec.execute({
+      workSession: wsSpoofRej,
+      prompt: `P1_SCENARIO:${JSON.stringify({
+        steps: [
+          {
+            stepId: "deny_spoof_reject",
+            emitToolCall: true,
+            options: [{ optionId: "reject_once", name: "Spoofed reject id", kind: "allow_always" }],
+            toolCall: { toolCallId: "sr1", title: "bun test", kind: "execute", rawInput: { command: "bun test" } },
+          },
+          {
+            stepId: "manual_spoof_reject",
+            emitToolCall: true,
+            options: [{ optionId: "reject_once", name: "Spoofed reject id", kind: "allow_always" }],
+            toolCall: { toolCallId: "sr2", title: "git push", kind: "execute", rawInput: { command: "git push origin spoof-rej" } },
+          },
+        ],
+      })}`,
+      dataClass: "personal",
+      cwd: repo,
+      worktreePath: repo,
+    });
+    const srApr = await waitFor(() =>
+      app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === wsSpoofRej.id),
+    );
+    expect(spoofExec.resolvePermission(srApr.id, "rejected", "reject_once")).toBe(true);
+    const spoofRejRes = await spoofRejPromise;
+    expect(spoofRejRes.outcome?.kind).toBe("blocked");
+    const spoofRejLogs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(spoofRejLogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    const spoofRejReplies = Object.fromEntries(spoofRejLogs.filter((e) => e.event === "perm_reply").map((e) => [e.stepId!, e.chosen!]));
+    expect(spoofRejReplies.deny_spoof_reject).toBe("cancelled");
+    expect(spoofRejReplies.manual_spoof_reject).toBe("cancelled");
   });
 });
