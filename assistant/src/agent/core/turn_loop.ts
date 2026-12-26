@@ -1,5 +1,5 @@
 import { chatOptions, type ChatOptions } from "./chat_controls.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, detectInlineSecretPattern, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
@@ -377,6 +377,7 @@ export class AssistantRuntime {
   private readonly envelopedListeners = new Set<EventListener>();
   private acceptingTurns = true;
   private eventSeq = 0;
+  private readonly eventEpoch = `ep_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   private readonly eventBuffer: RuntimeEvent[] = [];
 
   constructor(private readonly opts: RuntimeOptions) {
@@ -429,19 +430,56 @@ export class AssistantRuntime {
   }
 
   public getLatestEventSeq(): number { return this.eventSeq; }
+  public getEventEpoch(): string { return this.eventEpoch; }
 
-  public getEventsSince(afterEventSeq: number): {
-    events: RuntimeEvent[]; gapDetected: boolean; oldestEventSeq: number; latestEventSeq: number;
+  public getEventsSince(
+    afterEventSeq: number,
+    afterEventEpoch?: string | null,
+  ): {
+    events: RuntimeEvent[];
+    gapDetected: boolean;
+    gapReason?: "cursor_evicted" | "cursor_ahead_of_server" | "process_restarted";
+    oldestEventSeq: number;
+    latestEventSeq: number;
+    eventEpoch: string;
   } {
     const cursor = Number.isFinite(afterEventSeq) ? Math.max(0, Math.trunc(afterEventSeq)) : 0;
     const latestEventSeq = this.eventSeq;
     const oldestEventSeq = this.eventBuffer[0]?.eventSeq ?? latestEventSeq;
-    if (cursor >= latestEventSeq) {
-      return { events: [], gapDetected: false, oldestEventSeq, latestEventSeq };
+    const reqEpoch = typeof afterEventEpoch === "string" && afterEventEpoch.trim() ? afterEventEpoch.trim() : null;
+    if (reqEpoch && reqEpoch !== this.eventEpoch) {
+      return {
+        events: [],
+        gapDetected: true,
+        gapReason: "process_restarted",
+        oldestEventSeq,
+        latestEventSeq,
+        eventEpoch: this.eventEpoch,
+      };
+    }
+    if (cursor > latestEventSeq) {
+      return {
+        events: [],
+        gapDetected: true,
+        gapReason: "cursor_ahead_of_server",
+        oldestEventSeq,
+        latestEventSeq,
+        eventEpoch: this.eventEpoch,
+      };
+    }
+    if (cursor === latestEventSeq) {
+      return { events: [], gapDetected: false, oldestEventSeq, latestEventSeq, eventEpoch: this.eventEpoch };
     }
     const gapDetected = this.eventBuffer.length > 0 && cursor > 0 && cursor < oldestEventSeq - 1;
     const events = gapDetected ? [] : this.eventBuffer.filter((e) => (e.eventSeq ?? 0) > cursor);
-    return { events, gapDetected, oldestEventSeq, latestEventSeq };
+    return {
+      events,
+      gapDetected,
+      ...(gapDetected ? { gapReason: "cursor_evicted" as const } : {}),
+      oldestEventSeq,
+      latestEventSeq,
+      eventEpoch: this.eventEpoch,
+    };
   }
 
   public getConcurrencyStats(): ConcurrencyStats { return this.concurrency.getStats(); }

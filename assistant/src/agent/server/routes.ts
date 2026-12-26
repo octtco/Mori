@@ -2754,6 +2754,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       device: deps.db.getLocalDeviceIdentity(),
       latestSyncClock: deps.db.getLatestSyncClock(),
       latestEventSeq: deps.runtime.getLatestEventSeq(),
+      eventEpoch: deps.runtime.getEventEpoch(),
       connectedDevices: deps.getConnectedDevices?.() ?? [],
       peerCursors: deps.multiDeviceSync?.listPeerCursors() ?? deps.db.listSyncCursors(),
       transport: deps.multiDeviceSync?.getTransportName() ?? null,
@@ -2762,7 +2763,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (p === "/api/sync/events" && m === "GET") {
     const afterEventSeq = Number(url.searchParams.get("afterEventSeq") ?? "0");
-    return json(deps.runtime.getEventsSince(Number.isFinite(afterEventSeq) ? afterEventSeq : 0));
+    const eventEpoch = url.searchParams.get("eventEpoch")?.trim() || null;
+    return json(deps.runtime.getEventsSince(Number.isFinite(afterEventSeq) ? afterEventSeq : 0, eventEpoch));
   }
   if (deps.multiDeviceSync && p === "/api/sync/delta" && m === "GET") {
     const sinceClock = url.searchParams.get("sinceClock")?.trim() || null;

@@ -16,6 +16,7 @@ export interface WsUiClientData {
   focused: boolean;
   activeSessionId?: string;
   afterEventSeq?: number;
+  afterEventEpoch?: string;
 }
 
 export interface WsDeviceNodeData {
@@ -147,6 +148,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         const device = extractDeviceContext(req, url) ?? { deviceId: "legacy_client", platform: "unknown" };
         const rawAfter = url.searchParams.get("afterEventSeq");
         const parsedAfter = rawAfter !== null && rawAfter.trim() !== "" ? Number(rawAfter) : undefined;
+        const rawEpoch = url.searchParams.get("eventEpoch")?.trim() || undefined;
         const data: WsUiClientData = {
           kind: "client",
           connectionId: `ws_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
@@ -155,6 +157,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
           lastSeenAt: now,
           focused: false,
           ...(parsedAfter !== undefined && Number.isFinite(parsedAfter) ? { afterEventSeq: Math.max(0, Math.trunc(parsedAfter)) } : {}),
+          ...(rawEpoch ? { afterEventEpoch: rawEpoch } : {}),
         };
         return bunServer.upgrade(req, { data }) ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
       }
@@ -191,17 +194,24 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         sockets.add(clientWs);
         const localDevice = options.deps.db.getLocalDeviceIdentity();
         let latestEventSeq = options.deps.runtime.getLatestEventSeq();
+        const eventEpoch = options.deps.runtime.getEventEpoch();
         let gapDetected = false;
-        if (clientWs.data.afterEventSeq !== undefined) {
-          const replay = options.deps.runtime.getEventsSince(clientWs.data.afterEventSeq);
+        let gapReason = "cursor_evicted";
+        if (clientWs.data.afterEventSeq !== undefined || clientWs.data.afterEventEpoch !== undefined) {
+          const replay = options.deps.runtime.getEventsSince(
+            clientWs.data.afterEventSeq ?? 0,
+            clientWs.data.afterEventEpoch,
+          );
           gapDetected = replay.gapDetected;
+          gapReason = replay.gapReason ?? "cursor_evicted";
           latestEventSeq = replay.latestEventSeq;
           if (replay.gapDetected) {
             clientWs.send(JSON.stringify({
               type: "sync.resync_required",
-              reason: "cursor_evicted",
+              reason: gapReason,
               oldestEventSeq: replay.oldestEventSeq,
               latestEventSeq: replay.latestEventSeq,
+              eventEpoch: replay.eventEpoch,
               emittedAt: new Date().toISOString(),
               originDeviceId: localDevice.deviceId,
             }));
@@ -220,6 +230,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             online: true,
             deviceId: localDevice.deviceId,
             latestEventSeq,
+            eventEpoch,
             provider: options.deps.gateway.getProviderInfo(),
           },
         }));
@@ -237,7 +248,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             status: "error",
             startedAt: at,
             endedAt: at,
-            errorCode: "ws.cursor_evicted",
+            errorCode: `ws.${gapReason}`,
             summary: {
               connectionId: clientWs.data.connectionId,
               deviceId: clientWs.data.device.deviceId,

@@ -151,6 +151,7 @@ export const COMPANION_ONLY_TOOLS = new Set([
   "rule_revoke",
   "self_evolution_manage",
   "acp_agent_manage",
+  "work_session",
   "compress_context",
   "working_state_update",
   "context_outline",

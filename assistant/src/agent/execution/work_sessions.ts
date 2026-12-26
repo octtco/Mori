@@ -906,6 +906,13 @@ export class WorkSessionManager {
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
     if (this.db.getState("pause_all_background") === "true" && params.ignoreBackgroundPause !== true) throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
+    const requestedParentId = params.parentSessionId?.trim() || null;
+    if (requestedParentId) {
+      const parentSession = this.db.getSession(requestedParentId);
+      if (parentSession?.kind === "work") {
+        throw new Error(`单层派发限制：后台 Worker（${requestedParentId}）禁止继续派发子 Work Session；请直接完成当前任务或向主对话汇报。`);
+      }
+    }
     if (params.nodePolicy !== undefined && !VALID_NODE_POLICIES.has(params.nodePolicy)) {
       throw new Error(`Invalid nodePolicy: ${String(params.nodePolicy)}`);
     }
@@ -3023,6 +3030,10 @@ export class WorkSessionManager {
             return { output: { count: workers.length, workers }, dataClass: "personal" };
           }
           if (action === "spawn") {
+            const callerSession = this.db.getSession(ctx.sessionId);
+            if (callerSession?.kind === "work") {
+              throw new Error(`单层派发限制：后台 Worker（${ctx.sessionId}）禁止调用 work_session(action='spawn') 派发嵌套子任务。`);
+            }
             const title = String(args.title ?? "").trim(), goal = String(args.goal ?? "").trim();
             if (!title || !goal) throw new Error("`title` and `goal` are required for action=spawn.");
             const temporaryOverrides = typeof args.temporaryOverride === "string" && args.temporaryOverride.trim()
@@ -3053,8 +3064,37 @@ export class WorkSessionManager {
               ? (args.executor as WorkExecutorChoice)
               : undefined;
             const acpAgentId = typeof args.acpAgentId === "string" ? args.acpAgentId : undefined;
+            const incomingProjectId = typeof args.projectId === "string" && args.projectId.trim()
+              ? args.projectId.trim().toLowerCase()
+              : "";
+            const incomingDomain = typeof args.domain === "string" && args.domain.trim()
+              ? args.domain.trim().toLowerCase()
+              : "";
+            const incomingTaskKind = typeof args.taskKind === "string" && args.taskKind.trim()
+              ? args.taskKind.trim().toLowerCase()
+              : "";
+            const rawIncomingCwd = evolutionWorktreePath ?? (typeof args.cwd === "string" ? args.cwd.trim() : "");
+            const normalizeDedupCwd = (raw: string | null | undefined): string => {
+              const trimmed = typeof raw === "string" ? raw.trim() : "";
+              return trimmed ? path.resolve(trimmed) : "";
+            };
+            const incomingCwd = normalizeDedupCwd(rawIncomingCwd);
+            const incomingNodeId = evolutionWorktreePath ? "local" : normalizeWorkNodeId(nodeId);
+            const incomingNodePolicy: NodeExecutionPolicy = evolutionWorktreePath
+              ? "local"
+              : (nodePolicy ?? (incomingNodeId !== "local" ? "pinned_node" : "local"));
+            const explicitAllowed = sanitizeScopePaths(args.allowedPaths);
+            const explicitForbidden = sanitizeScopePaths(args.forbiddenPaths);
+            const inferredScope = (!explicitAllowed || !explicitForbidden)
+              ? extractScopeConstraintsFromGoal(goal)
+              : {};
+            const normalizeScopeKey = (paths: readonly string[] | undefined): string =>
+              Array.from(new Set((paths ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean))).sort().join("|");
+            const incomingAllowedKey = normalizeScopeKey(explicitAllowed ?? inferredScope.allowedPaths);
+            const incomingForbiddenKey = normalizeScopeKey(explicitForbidden ?? inferredScope.forbiddenPaths);
 
-            // Prevent duplicate parallel spawns when a main-chat turn retries shortly after spawning a running worker.
+            // Prevent duplicate parallel spawns when a main-chat turn retries shortly after spawning a running worker,
+            // while NEVER swallowing distinct tasks across different projects, cwds, nodes, or file scopes.
             const RETRY_DEDUP_WINDOW_MS = 180_000;
             const normText = (s: string) => s.toLowerCase().replace(/[\s\p{P}]+/gu, "");
             const bigrams = (s: string): Set<string> => {
@@ -3085,6 +3125,14 @@ export class WorkSessionManager {
                 if (executor && spec.executor && spec.executor !== executor) return false;
                 if (acpAgentId && spec.acpAgentId && spec.acpAgentId !== acpAgentId) return false;
                 if (evolutionWorktreePath && spec.worktreePath === evolutionWorktreePath) return true;
+                if ((spec.projectId ?? "") !== incomingProjectId) return false;
+                if ((spec.domain ?? "") !== incomingDomain) return false;
+                if ((spec.taskKind ?? "") !== incomingTaskKind) return false;
+                if (normalizeDedupCwd(spec.cwd) !== incomingCwd) return false;
+                if ((spec.nodeId ?? "local") !== incomingNodeId) return false;
+                if ((spec.nodePolicy ?? "local") !== incomingNodePolicy) return false;
+                if (normalizeScopeKey(spec.allowedPaths) !== incomingAllowedKey) return false;
+                if (normalizeScopeKey(spec.forbiddenPaths) !== incomingForbiddenKey) return false;
                 return normText(w.title) === normText(title)
                   || normText(spec.goal) === normText(goal)
                   || similarity(`${w.title} ${spec.goal}`, `${title} ${goal}`) >= 0.55;
