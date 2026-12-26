@@ -203,6 +203,20 @@ rl.on("line", async (raw) => {
       }
     }
 
+    for (const trailing of (scenario.trailingToolUpdates || [])) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            ...trailing,
+          },
+        },
+      });
+    }
+
     if (scenario.finalText !== undefined) {
       if (scenario.finalText) {
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: scenario.finalText } } } });
@@ -1595,5 +1609,63 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     const b10Replies = Object.fromEntries(b10Logs.filter((e) => e.event === "perm_reply").map((e) => [e.stepId!, e.chosen!]));
     expect(b10Replies.missing_kind_always).toBe("cancelled");
     expect(b10Replies.later_approved_but_failed).toBe("allow_once");
+
+    // 10. B10-a & B10-b: (a) explicit optionId with missing `kind` AND auto-approve without `allow_once` both refuse escalation;
+    // (b) late metadata-only update on an earlier completed tool MUST NOT falsely set recoveredAfterFailure!
+    const b10abLogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    const wsB10ab = app.db.createSession({ kind: "work", title: "B10ab-explicit-and-late-meta", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
+    const b10abPromise = spoofExec.execute({
+      workSession: wsB10ab,
+      prompt: `P1_SCENARIO:${JSON.stringify({
+        steps: [
+          // Step 0: Early non-readonly edit completes BEFORE the failure
+          {
+            stepId: "early_edit_ok",
+            emitToolCall: true,
+            toolCall: { toolCallId: "hist_ed", title: "edit sample.ts", name: "edit_file", kind: "edit", locations: [{ path: path.join(repo, "assistant/src/agent/core/sample.ts") }] },
+          },
+          // Step 1: Auto-approvable read-only cmd, but ACP omits `kind` on `allow_always` -> MUST return cancelled!
+          {
+            stepId: "auto_missing_kind",
+            emitToolCall: true,
+            options: [
+              { optionId: "allow_always", name: "Allow always missing kind" },
+              { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+            ],
+            toolCall: { toolCallId: "auto_mk", title: "git status", kind: "execute", rawInput: { command: "git status --short" } },
+          },
+          // Step 2: Manual prompt where caller passes explicit optionId="allow_always" whose kind is missing (`unknown`) -> MUST return cancelled!
+          {
+            stepId: "explicit_missing_kind",
+            emitToolCall: true,
+            options: [
+              { optionId: "allow_always", name: "Allow always missing kind" },
+              { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+            ],
+            toolCall: { toolCallId: "exp_mk", title: "git push", kind: "execute", rawInput: { command: "git push origin exp-mk" } },
+          },
+        ],
+        // Trailing metadata-only update on already-completed `hist_ed` (NO status field) MUST NOT flip recoveredAfterFailure!
+        trailingToolUpdates: [{ toolCallId: "hist_ed", rawOutput: "late metadata flush" }],
+        finalText: "后续操作失败",
+      })}`,
+      dataClass: "personal",
+      cwd: repo,
+      worktreePath: repo,
+    });
+    const expMkApr = await waitFor(() =>
+      app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === wsB10ab.id),
+    );
+    expect(spoofExec.resolvePermission(expMkApr.id, "approved", "allow_always")).toBe(true);
+    const b10abRes = await b10abPromise;
+    expect(b10abRes.outcome?.kind).toBe("blocked");
+    if (b10abRes.outcome?.kind === "blocked") {
+      expect(b10abRes.outcome.reason).toBe("permission_denied");
+    }
+    const b10abLogs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(b10abLogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    const b10abReplies = Object.fromEntries(b10abLogs.filter((e) => e.event === "perm_reply").map((e) => [e.stepId!, e.chosen!]));
+    expect(b10abReplies.early_edit_ok).toBe("allow_once");
+    expect(b10abReplies.auto_missing_kind).toBe("cancelled");
+    expect(b10abReplies.explicit_missing_kind).toBe("cancelled");
   });
 });

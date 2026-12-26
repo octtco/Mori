@@ -1936,28 +1936,27 @@ function choosePermissionResponse(
   }
   if (preferredOptionId && options.some((o) => o.optionId === preferredOptionId)) {
     const explicit = options.find((o) => o.optionId === preferredOptionId)!;
-    if (!(disallowAllowAlways && explicit.kind === "allow_always")) {
+    // B10-a: Explicit optionId MUST strictly satisfy kind safety (never select `unknown` or escalate).
+    const explicitAllowed = decision === "approved"
+      ? (disallowAllowAlways
+          ? explicit.kind === "allow_once"
+          : (explicit.kind === "allow_once" || explicit.kind === "allow_always"))
+      : (explicit.kind === "reject_once" || explicit.kind === "reject_always");
+    if (explicitAllowed) {
       return { outcome: { outcome: "selected", optionId: preferredOptionId } };
     }
   }
   if (decision === "approved") {
-    if (disallowAllowAlways) {
-      // B4: Strictly match `kind === "allow_once"` only — never match by optionId text
-      // so `{ optionId: "allow_once", kind: "allow_always" }` can never escalate scope.
+    if (disallowAllowAlways || !preferAllowAlways) {
+      // B4 / B10-a: Strictly match `kind === "allow_once"` only — never match by optionId text,
+      // `unknown`, `allow_always`, or fallback `options[0]` on auto or single approvals.
       const once = options.find((o) => o.kind === "allow_once");
       return once
         ? { outcome: { outcome: "selected", optionId: once.optionId } }
         : { outcome: { outcome: "cancelled" } };
     }
-    const picked = preferAllowAlways
-      ? (options.find((o) => o.kind === "allow_always")
-        ?? options.find((o) => o.kind === "allow_once")
-        ?? options.find((o) => /allow/i.test(o.kind) || /allow/i.test(o.optionId))
-        ?? options[0])
-      : (options.find((o) => o.kind === "allow_once")
-        ?? options.find((o) => o.kind === "allow_always")
-        ?? options.find((o) => /allow/i.test(o.kind) || /allow/i.test(o.optionId))
-        ?? options[0]);
+    const picked = options.find((o) => o.kind === "allow_always")
+      ?? options.find((o) => o.kind === "allow_once");
     return picked
       ? { outcome: { outcome: "selected", optionId: picked.optionId } }
       : { outcome: { outcome: "cancelled" } };
@@ -2844,6 +2843,25 @@ export class AcpExecutor implements TaskExecutor {
     // On un-isolated host, unknown syntax stays gated; only explicit hard red-lines block verified isolation.
     const isRedLine = isHardRedLine || isUnknownShellSyntax;
 
+    const approveOnce = (decisionSource: AcpPermissionDecisionSource, permLabel: string): AcpPermissionResponse => {
+      const resp = choosePermissionResponse(req.options, "approved", undefined, false, true);
+      if (resp.outcome.outcome === "selected") {
+        recordDecisionSource(decisionSource);
+        recordImmediatePerm(permLabel, "approved");
+        return resp;
+      }
+      // B10-a: ACP server offered no `kind: "allow_once"` option; refuse silent escalation and track denial.
+      recordDecisionSource("host_policy");
+      if (tracker) {
+        tracker.deniedCount += 1;
+        tracker.recoveredAfterFailure = false;
+        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
+        tracker.lastFailure = { kind: "denied", toolTitle };
+      }
+      recordImmediatePerm(`${permLabel}_no_allow_once`, "cancelled");
+      return resp;
+    };
+
     // B2: Path/redirection boundary checks MUST run BEFORE dangerouslySkipPermissions.
     if (
       dangerouslySkipPermissions
@@ -2852,9 +2870,7 @@ export class AcpExecutor implements TaskExecutor {
       && !hasUnsafeTargetPath
       && boundary?.environment !== "readonly"
     ) {
-      recordDecisionSource("host_policy");
-      recordImmediatePerm("dangerously_skip", "approved");
-      return choosePermissionResponse(req.options, "approved");
+      return approveOnce("host_policy", "dangerously_skip");
     }
 
     // 1.5 One-shot exact-action grant from an explicit prior single human approval (B4):
@@ -2884,9 +2900,7 @@ export class AcpExecutor implements TaskExecutor {
     if (!forcedAsk) {
       // 2a. Strict read-only baseline (non-secret read/search + provably read-only shell diagnostics)
       if (policy.autoApproved) {
-        recordDecisionSource("host_policy");
-        recordImmediatePerm("auto_approved", "approved");
-        return choosePermissionResponse(req.options, "approved");
+        return approveOnce("host_policy", "auto_approved");
       }
 
       // 2b. Persistent user `allow` rule (never bypasses hard red-lines or unparsed/multi-segment injections)
@@ -2902,9 +2916,7 @@ export class AcpExecutor implements TaskExecutor {
             )
           : persistentVerdict?.decision === "allow";
         if (allowedByPersistent) {
-          recordDecisionSource("host_policy");
-          recordImmediatePerm("persistent_allow", "approved");
-          return choosePermissionResponse(req.options, "approved");
+          return approveOnce("host_policy", "persistent_allow");
         }
       }
 
@@ -2915,9 +2927,7 @@ export class AcpExecutor implements TaskExecutor {
           ? isCommandAllowedBySessionKeys(policy.extractedCommand, sessionSet)
           : (permissionFamilyKey !== null && sessionSet.has(permissionFamilyKey));
         if (allowedBySession) {
-          recordDecisionSource("explicit_approval");
-          recordImmediatePerm("session_allowed", "approved");
-          return choosePermissionResponse(req.options, "approved");
+          return approveOnce("explicit_approval", "session_allowed");
         }
       }
 
@@ -2938,9 +2948,7 @@ export class AcpExecutor implements TaskExecutor {
         const pathsSafe = allPaths.length === 0
           || allPaths.every((p) => !hasSensitivePathArg(p) && isTempOrInsideCwd(p, execCwd));
         if (pathsSafe) {
-          recordDecisionSource("isolated_execution");
-          recordImmediatePerm("isolated_execution", "approved");
-          return choosePermissionResponse(req.options, "approved");
+          return approveOnce("isolated_execution", "isolated_execution");
         }
       }
 
@@ -2948,23 +2956,17 @@ export class AcpExecutor implements TaskExecutor {
       if (!isRedLine && trustProfile !== "strict" && effectiveMode !== "plan") {
         // Workspace/worktree file edits & creations (never deletes, never secrets, never outside cwd)
         if (isEditAcpRequest(toolKind, toolName) && isBalancedSafeEditRequest(req, execCwd, worktreeIsolated)) {
-          recordDecisionSource(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy");
-          recordImmediatePerm("balanced_edit_auto", "approved");
-          return choosePermissionResponse(req.options, "approved");
+          return approveOnce(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy", "balanced_edit_auto");
         }
         // Safe local dev/test/build/local-git shell commands (and read-only diagnostics with 2>&1 / 2>/dev/null)
         if (isShell && policy.extractedCommand && isSafeBalancedDevShellCommand(policy.extractedCommand)) {
-          recordDecisionSource(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy");
-          recordImmediatePerm("balanced_dev_auto", "approved");
-          return choosePermissionResponse(req.options, "approved");
+          return approveOnce(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy", "balanced_dev_auto");
         }
         // Autonomous profile: auto-approve remaining non-red-line local tools/commands
         if (trustProfile === "autonomous") {
           const pathsSafe = requestPaths.length === 0 || requestPaths.every((p) => isPathInsideBaseDir(p, execCwd));
           if (pathsSafe) {
-            recordDecisionSource(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy");
-            recordImmediatePerm("autonomous_auto", "approved");
-            return choosePermissionResponse(req.options, "approved");
+            return approveOnce(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy", "autonomous_auto");
           }
         }
       }
@@ -3929,7 +3931,8 @@ export class AcpExecutor implements TaskExecutor {
           }
           for (const p of observedMutatingPaths) diffPaths.add(p);
           if (
-            (turnTracker.deniedCount > 0 || turnTracker.expiredCount > 0)
+            prev?.status !== "completed"
+            && (turnTracker.deniedCount > 0 || turnTracker.expiredCount > 0)
             && !turnTracker.deniedToolCallIds.has(tcId)
             && !isReadOnly
           ) {
