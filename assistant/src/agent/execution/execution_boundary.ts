@@ -188,7 +188,10 @@ export function extractUnparsedCommandFamilyKeys(command: string): string[] {
   const rawSegments = command.replace(/\$\(/g, ";").replace(/`/g, ";").split(/(?:\r?\n|&&|\|\||[;|()])/);
   const wrapperBins = new Set(["env", "command", "nice", "time", "nohup"]);
   for (const rawSeg of rawSegments) {
-    const cleaned = rawSeg.replace(/(?:^|[\s;|&(])(?:[0-9]*&?>>?|[0-9]*>\|)\s*(?:&\d+|\S+)/g, " ").trim();
+    // Strip both spaced (`bun test > /tmp/a`) and compact (`bun test>/tmp/a`) redirections.
+    const cleaned = rawSeg
+      .replace(/(?<![=<-])(?:[0-9]*&?>>?|[0-9]*>\|)\s*(?:&\d+|"[^"]*"|'[^']*'|\S+)/g, " ")
+      .trim();
     if (!cleaned) continue;
     const tokens = cleaned.split(/\s+/).filter(Boolean);
     let idx = 0;

@@ -2328,21 +2328,15 @@ export class WorkSessionManager {
             && (cur!.taskRevision ?? 1) === taskRevision
             && this.activeAttempts.get(workSessionId) === attempt.id
             && this.ownerGeneration === ownerGeneration;
-          const nextAttemptStatus = !cur
-            ? "failed"
-            : cur.status === "cancelled"
-              ? "cancelled"
-              : sameAttemptFence
-                ? "paused"
-                : "superseded";
-          const exceptionOutcome: ExecutionOutcome = nextAttemptStatus === "cancelled"
+          const exceptionOutcome: ExecutionOutcome = cur?.status === "cancelled"
             ? { kind: "cancelled", taskId: workSessionId, attemptId: attempt.id, taskRevision, reason: "user", detail: clippedError }
-            : nextAttemptStatus === "superseded"
+            : (cur && !sameAttemptFence)
               ? { kind: "cancelled", taskId: workSessionId, attemptId: attempt.id, taskRevision, reason: "superseded", detail: clippedError }
               : { kind: "failed", taskId: workSessionId, attemptId: attempt.id, taskRevision, reason: clippedError, errorCode: "work_attempt_exception", retryable: true };
+          const reducedException = reduceExecutionOutcome(exceptionOutcome);
           if (this.db.getWorkAttempt(attempt.id)) {
             this.db.updateWorkAttempt(attempt.id, {
-              status: nextAttemptStatus,
+              status: reducedException.attemptStatus,
               errorText: clippedError,
               finishedAt,
             });
@@ -2353,7 +2347,7 @@ export class WorkSessionManager {
               workSessionId,
               JSON.stringify({ ...curSpec, pauseReason: clippedError, lastOutcome: exceptionOutcome }),
             );
-            this.db.updateSessionStatus(workSessionId, "paused");
+            this.db.updateSessionStatus(workSessionId, reducedException.sessionStatus);
             transitionedToPaused = true;
           }
         }).immediate();
@@ -2663,9 +2657,6 @@ export class WorkSessionManager {
     const initialOutcome = resolveEffectiveOutcome(reason, state);
     const initialReduced = reduceExecutionOutcome(initialOutcome);
     const initialPauseReason = reason || initialReduced.pauseReason || "";
-    const attemptFinalStatus = initialReduced.attemptStatus === "cancelled" || initialReduced.attemptStatus === "superseded"
-      ? "paused"
-      : initialReduced.attemptStatus;
     const isHardFailureAttempt = initialOutcome.kind === "failed"
       || (initialOutcome.kind === "blocked" && (
         initialOutcome.reason === "approval_expired"
@@ -2673,8 +2664,17 @@ export class WorkSessionManager {
         || initialOutcome.reason === "isolation_unavailable"
         || initialOutcome.reason === "scope_violation"
       ));
+    // B1: Deliverable artifact commits are strictly governed by reducer outcome — NEVER commit
+    // a deliverable for failed, cancelled, or hard-blocked (permission_denied/expired/scope) runs.
+    const allowDeliverableCommit = initialOutcome.kind === "succeeded"
+      || initialOutcome.kind === "unknown"
+      || (initialOutcome.kind === "blocked" && (
+        initialOutcome.reason === "exhausted_steps"
+        || initialOutcome.reason === "background_paused"
+        || initialOutcome.reason === "clarification_required"
+      ));
     let savedArtifact: ArtifactRecord | null = null;
-    if (!result.aborted && !result.error && result.outputText.trim()) {
+    if (allowDeliverableCommit && !result.aborted && !result.error && result.outputText.trim()) {
       const deliverableStatus: "completed" | "paused" = (initialReduced.attemptStatus === "completed" && !initialPauseReason)
         ? "completed"
         : "paused";
@@ -2690,7 +2690,7 @@ export class WorkSessionManager {
       savedArtifact = commit.artifact ?? null;
     } else {
       this.db.updateWorkAttempt(attempt.id, {
-        status: (initialReduced.attemptStatus === "completed" && !initialPauseReason) ? "completed" : attemptFinalStatus,
+        status: initialReduced.attemptStatus,
         errorText: result.error ?? scopeViolation?.reason ?? (isHardFailureAttempt ? initialReduced.errorText : null),
         finishedAt: new Date().toISOString(),
       });
@@ -2749,11 +2749,15 @@ export class WorkSessionManager {
         if (this.activeAttempts.get(workSessionId) === attempt.id) {
           this.activeAttempts.delete(workSessionId);
         }
-        finishAttemptTrace("ok", {
-          continuedAfterEarlyApproval: true,
-          approvalId: blockedApprovalId,
-          stopReason: result.stopReason ?? null,
-        });
+        finishAttemptTrace(
+          "aborted",
+          {
+            continuedAfterEarlyApproval: true,
+            approvalId: blockedApprovalId,
+            stopReason: result.stopReason ?? null,
+          },
+          "work_blocked_approval_required",
+        );
         return this.runWorkPass(workSessionId, token);
       }
       if (liveApproval?.status === "rejected") {
@@ -2771,20 +2775,29 @@ export class WorkSessionManager {
     }
     const finalReduced = reduceExecutionOutcome(finalOutcome);
     const effectivePauseReason = reason || finalReduced.pauseReason || "";
-    if (effectivePauseReason) {
+    // B1: Both attempt and session terminal statuses strictly follow `reduceExecutionOutcome`.
+    const sessionStatus = finalReduced.sessionStatus === "completed" && effectivePauseReason
+      ? "paused"
+      : finalReduced.sessionStatus;
+    if (finalReduced.attemptStatus !== initialReduced.attemptStatus) {
+      this.db.updateWorkAttempt(attempt.id, {
+        status: finalReduced.attemptStatus,
+        errorText: result.error ?? scopeViolation?.reason ?? finalReduced.errorText,
+        finishedAt: new Date().toISOString(),
+      });
+    }
+    if (effectivePauseReason || sessionStatus !== "completed") {
       digested = {
         text: scopeViolation
           ? `「${latest.title}」因文件修改越界已暂停（未标记完成）：${scopeViolation.reason}`
-          : `「${latest.title}」已暂停：${effectivePauseReason}`,
+          : sessionStatus === "cancelled"
+            ? `「${latest.title}」已取消${effectivePauseReason ? `：${effectivePauseReason}` : "。"}`
+            : `「${latest.title}」已暂停：${effectivePauseReason || "任务未完成"}`,
         digestedByCompanion: false,
         handoffTraceId: null,
         handoffSpanId: null,
       };
     }
-    // B1: Session status is strictly governed by reducer (`succeeded` only -> `completed`).
-    const sessionStatus = finalReduced.sessionStatus === "completed" && !effectivePauseReason
-      ? "completed"
-      : "paused";
     const finalStatus = state.unknownCount ? "unknown" : sessionStatus;
     const updated: SessionRecord = { ...latest, status: sessionStatus, dataClass: effectiveDataClass };
     const factCard = this.buildWorkFactCard(updated, state, this.listArtifacts(workSessionId));

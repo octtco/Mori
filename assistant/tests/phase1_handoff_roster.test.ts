@@ -1002,10 +1002,10 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
 
       await expect(completion).rejects.toThrow("adapter crashed before returning result");
 
-      // work_attempts must be cleanly closed (not left in 'running')
+      // work_attempts must be cleanly closed via ExecutionOutcome reducer (failed, not left running)
       const attempts = app.db.listWorkAttempts(workSession.id);
       expect(attempts).toHaveLength(1);
-      expect(attempts[0]!.status).toBe("paused");
+      expect(attempts[0]!.status).toBe("failed");
       expect(attempts[0]!.finishedAt).toBeTruthy();
       expect(attempts[0]!.errorText).toContain("adapter crashed before returning result");
 

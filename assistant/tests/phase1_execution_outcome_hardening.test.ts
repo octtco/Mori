@@ -163,7 +163,7 @@ rl.on("line", async (raw) => {
         sessionId: sid,
         title: step.title,
         toolCall: step.toolCall,
-        options: [
+        options: step.options || [
           { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
           { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
           { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
@@ -183,7 +183,7 @@ rl.on("line", async (raw) => {
               sessionUpdate: "tool_call_update",
               toolCallId: step.toolCall.toolCallId,
               status: ok ? "completed" : "failed",
-              locations: step.toolCall.locations,
+              ...(step.omitUpdateLocations ? {} : { locations: step.toolCall.locations }),
               rawOutput: ok ? "ok" : "permission denied or expired",
             },
           },
@@ -1184,5 +1184,286 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       "SELECT name, status, error_code FROM trace_spans WHERE task_id = ?",
     ).all(startA1.proposal!.id);
     expect(a1Spans.some((s) => s.name === "evolution.review" && s.status === "error" && s.error_code === "evolution_review_invalid_approval")).toBe(true);
+  });
+
+  test("Re-audit B1/B2/B3/B4/B5/B9/A1 regressions: reducer-governed DB statuses, compact redirects under skip, readonly strict whitelist, allow_once-only & cwd-bound fingerprints, auto-managed worktree pause_and_release, and pending->completed locations merge", async () => {
+    const root = makeTempDir("pa-reaudit-");
+    const repo = createTempGitRepo("pa-reaudit-repo-");
+    const repoB = createTempGitRepo("pa-reaudit-repo-b-");
+    const logFile = path.join(root, "acp-reaudit.log");
+    const modesFile = path.join(root, "modes.json");
+    const mockBin = createPhase1MockAcpBinary(root, logFile, modesFile);
+
+    // 1. B2 compact redirect (`bun test>/tmp/report.log`) + out-of-boundary redirects under `dangerouslySkipPermissions: true`
+    const db = new KernelDatabase({ dataDir: path.join(root, "data-iso"), migrationsDir: MIGRATIONS_DIR });
+    cleanups.push(() => db.close());
+    const ledger = new SideEffectLedger(db);
+    const policy = new PermissionPolicyManager(db, "balanced");
+    policy.addRule({ decision: "deny", pattern: "acp:execute:bun:test" });
+    policy.addRule({ decision: "allow", pattern: "acp:move:move_file" });
+
+    fs.writeFileSync(modesFile, JSON.stringify({
+      modes: { currentModeId: "workspace-write", availableModes: [{ id: "read-only" }, { id: "workspace-write" }] },
+    }));
+    const skipExec = new AcpExecutor(
+      { agentId: "codex", binaryPath: mockBin, mode: "accept-edits", worktreeIsolation: false, dangerouslySkipPermissions: true },
+      { ledger, approvalTtlMs: 70 },
+      undefined,
+      policy,
+    );
+    cleanups.push(() => skipExec.dispose());
+
+    await skipExec.execute({
+      workSession: db.createSession({ kind: "work", title: "B2-compact-skip", channel: "work", dataClass: "personal", taskSpecJson: "{}" }),
+      prompt: `P1_SCENARIO:${JSON.stringify({
+        steps: [
+          { stepId: "compact_deny", emitToolCall: true, toolCall: { toolCallId: "c1", title: "compact deny", kind: "execute", rawInput: { command: "bun test>/tmp/report.log" } } },
+          { stepId: "skip_etc", emitToolCall: true, toolCall: { toolCallId: "c2", title: "etc redir", kind: "execute", rawInput: { command: "echo hi > /etc/evil-skip" } } },
+          { stepId: "skip_compact_etc", emitToolCall: true, toolCall: { toolCallId: "c3", title: "compact etc", kind: "execute", rawInput: { command: "echo hi>/etc/evil-skip" } } },
+          { stepId: "skip_var_home", emitToolCall: true, toolCall: { toolCallId: "c4", title: "home var", kind: "execute", rawInput: { command: "echo hi > $HOME/.zshrc" } } },
+        ],
+      })}`,
+      dataClass: "personal",
+      cwd: repo,
+      worktreePath: repo,
+      executionModeIntent: "workspace_write",
+    });
+    const b2Logs = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    const b2Replies = Object.fromEntries(b2Logs.filter((e) => e.event === "perm_reply").map((e) => [e.stepId!, e.chosen!]));
+    expect(b2Replies.compact_deny).toBe("reject_once");
+    expect(b2Replies.skip_etc).toBe("cancelled");
+    expect(b2Replies.skip_compact_etc).toBe("cancelled");
+    expect(b2Replies.skip_var_home).toBe("cancelled");
+
+    // 2. B3 strict readonly whitelist blocks `move_file` (even with persistent allow) and `other:send_message` (even with session grant)
+    const wsRoStrict = db.createSession({ kind: "work", title: "B3-ro-strict", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
+    skipExec.grantSessionApprovalKey(wsRoStrict.id, "other:send_message");
+    const roLogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    await skipExec.execute({
+      workSession: wsRoStrict,
+      prompt: `P1_SCENARIO:${JSON.stringify({
+        steps: [
+          { stepId: "ro_move", emitToolCall: true, toolCall: { toolCallId: "m1", title: "move_file", name: "move_file", kind: "move" } },
+          { stepId: "ro_send", emitToolCall: true, toolCall: { toolCallId: "m2", title: "send_message", name: "send_message", kind: "other" } },
+        ],
+      })}`,
+      dataClass: "personal",
+      cwd: repo,
+      worktreePath: repo,
+      executionModeIntent: "readonly",
+      requireVerifiedBoundary: true,
+    });
+    const roStrictLogs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(roLogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    const roStrictReplies = Object.fromEntries(roStrictLogs.filter((e) => e.event === "perm_reply").map((e) => [e.stepId!, e.chosen!]));
+    expect(roStrictReplies.ro_move).toBe("reject_once");
+    expect(roStrictReplies.ro_send).toBe("reject_once");
+
+    // 3. B4: One-shot approval NEVER selects `allow_always` when ACP omits `allow_once`, AND changing `rawInput.cwd` does NOT consume prior grant!
+    const dataDir = path.join(root, "data-app");
+    const app = bootstrapAssistant(
+      { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR },
+      { secretStore: new LocalFileSecretStore(dataDir), disableBackgroundTimers: true, env: { ...process.env, AGY_BIN: mockBin } },
+    );
+    cleanups.push(async () => { await app.workSessions.quiesce().catch(() => undefined); app.shutdown(); });
+    const base = app.server!.url.replace(/\/+$/, "");
+    app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpMode: "accept-edits", acpWorktreeIsolation: false });
+    app.permissionPolicy.setProfile("balanced");
+
+    // 3a. Change rawInput.cwd from repo -> repoB on retry: MUST NOT consume repo's one-shot grant!
+    const cwdLogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    const wsCwd = app.workSessions.spawnWorkSession({
+      title: "B4 CWD Fingerprint",
+      goal: `P1_SCENARIO:${JSON.stringify({
+        exitEmptyOnCancel: true,
+        steps: [
+          { stepId: "push_repoA", emitToolCall: true, toolCall: { toolCallId: "ca1", title: "git push", kind: "execute", rawInput: { command: "git push origin feat-x", cwd: repo } } },
+          { stepId: "push_repoB", emitToolCall: true, toolCall: { toolCallId: "cb1", title: "git push", kind: "execute", rawInput: { command: "git push origin feat-x", cwd: repoB } } },
+        ],
+      })}`,
+      profile: "coding",
+      executor: "agy",
+      acpAgentId: "agy",
+      cwd: repo,
+      worktreePath: repo,
+      backgroundApprovalPolicy: "pause_and_release",
+    });
+    await wsCwd.completion;
+    const cwdApproval1 = app.workSessions.getWorkSessionDetail(wsCwd.workSession.id).spec.pendingApprovalId!;
+    const aprCwd1 = await fetch(`${base}/api/inbox/${cwdApproval1}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(aprCwd1.status).toBe(200);
+    const pausedForRepoB = await waitFor(() => {
+      const d = app.workSessions.getWorkSessionDetail(wsCwd.workSession.id);
+      return d.session.status === "paused" && d.spec.pendingApprovalId && d.spec.pendingApprovalId !== cwdApproval1 ? d : null;
+    });
+    expect(pausedForRepoB.spec.pendingApprovalId).not.toBe(cwdApproval1);
+    const cwdLogs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(cwdLogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    expect(cwdLogs.some((e) => e.event === "perm_reply" && e.stepId === "push_repoA" && e.chosen === "allow_once")).toBe(true);
+    expect(cwdLogs.filter((e) => e.event === "perm_reply" && e.stepId === "push_repoB").every((e) => e.chosen === "cancelled")).toBe(true);
+
+    // 3b. When ACP ONLY offers `[allow_always, reject_once]`, one-shot approval MUST NOT select `allow_always`!
+    const noOnceLogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    const wsNoOnce = app.workSessions.spawnWorkSession({
+      title: "B4 No AllowAlways Escalation",
+      goal: `P1_SCENARIO:${JSON.stringify({
+        exitEmptyOnCancel: true,
+        steps: [
+          {
+            stepId: "only_always",
+            emitToolCall: true,
+            options: [
+              { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+              { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+            ],
+            toolCall: { toolCallId: "oa1", title: "git push", kind: "execute", rawInput: { command: "git push origin strict-once" } },
+          },
+        ],
+      })}`,
+      profile: "coding",
+      executor: "agy",
+      acpAgentId: "agy",
+      cwd: repo,
+      worktreePath: repo,
+      backgroundApprovalPolicy: "pause_and_release",
+    });
+    await wsNoOnce.completion;
+    const noOnceApr1 = app.workSessions.getWorkSessionDetail(wsNoOnce.workSession.id).spec.pendingApprovalId!;
+    await fetch(`${base}/api/inbox/${noOnceApr1}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    await waitFor(() => {
+      const d = app.workSessions.getWorkSessionDetail(wsNoOnce.workSession.id);
+      return d.session.status === "paused" && d.spec.pendingApprovalId && d.spec.pendingApprovalId !== noOnceApr1 ? d : null;
+    });
+    const noOnceLogs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(noOnceLogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    expect(noOnceLogs.some((e) => e.event === "perm_reply" && e.stepId === "only_always" && e.chosen === "allow_always")).toBe(false);
+
+    // 4. B5: Auto-managed `worktreeIsolation: true` preserves clean worktree across `pause_and_release`,
+    // and both normal resume + early approval succeed cleanly (and A1: first paused attempt span is `aborted`)!
+    app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpMode: "accept-edits", acpWorktreeIsolation: true });
+    const wsAutoWt = app.workSessions.spawnWorkSession({
+      title: "B5 Auto-Managed Clean Worktree",
+      goal: `P1_SCENARIO:${JSON.stringify({
+        exitEmptyOnCancel: true,
+        steps: [
+          { stepId: "wt_push", emitToolCall: true, toolCall: { toolCallId: "wt1", title: "git push", kind: "execute", rawInput: { command: "git push origin wt-test" } } },
+        ],
+        finalText: "auto-worktree-resumed-ok",
+      })}`,
+      profile: "coding",
+      executor: "agy",
+      acpAgentId: "agy",
+      cwd: repo,
+      backgroundApprovalPolicy: "pause_and_release",
+    });
+    await wsAutoWt.completion;
+    const autoWtPaused = app.workSessions.getWorkSessionDetail(wsAutoWt.workSession.id);
+    expect(autoWtPaused.session.status).toBe("paused");
+    expect(autoWtPaused.spec.worktreePath && fs.existsSync(autoWtPaused.spec.worktreePath)).toBe(true);
+    const autoWtAprRes = await fetch(`${base}/api/inbox/${autoWtPaused.spec.pendingApprovalId!}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(autoWtAprRes.status).toBe(200);
+    const autoWtAprJson = await autoWtAprRes.json() as { resumedWorkSessionId?: string; resumeBlockedReason?: string };
+    expect(autoWtAprJson.resumedWorkSessionId).toBe(wsAutoWt.workSession.id);
+    expect(autoWtAprJson.resumeBlockedReason).toBeUndefined();
+    const autoWtDone = await waitFor(() => {
+      const d = app.workSessions.getWorkSessionDetail(wsAutoWt.workSession.id);
+      return d.session.status === "completed" ? d : null;
+    });
+    expect(autoWtDone.spec.lastFinalMessageText).toBe("auto-worktree-resumed-ok");
+
+    // 5. B9: `tool_call` (pending) carries forbidden edit `locations`, `tool_call_update` (completed) omits `locations` ->
+    // `changedFiles` MUST still include the edited path and trigger `scope_violation`!
+    app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpMode: "accept-edits", acpWorktreeIsolation: false });
+    const forbiddenRel = "assistant/src/agent/core/sample.ts";
+    const wsB9 = app.workSessions.spawnWorkSession({
+      title: "B9 Staged Pending Locations",
+      goal: `P1_SCENARIO:${JSON.stringify({
+        steps: [
+          {
+            stepId: "edit_forbidden",
+            emitToolCall: true,
+            omitUpdateLocations: true,
+            toolCall: {
+              toolCallId: "b9_ed1",
+              title: "edit sample.ts",
+              name: "edit_file",
+              kind: "edit",
+              locations: [{ path: path.join(repo, forbiddenRel) }],
+            },
+          },
+        ],
+        finalText: "edited forbidden file",
+      })}`,
+      profile: "coding",
+      executor: "agy",
+      acpAgentId: "agy",
+      cwd: repo,
+      worktreePath: repo,
+      forbiddenPaths: [forbiddenRel],
+    });
+    await wsB9.completion;
+    const b9Detail = app.workSessions.getWorkSessionDetail(wsB9.workSession.id);
+    expect(b9Detail.session.status).toBe("paused");
+    expect(b9Detail.spec.scopeViolation?.violatedFiles).toContain(forbiddenRel);
+    expect(b9Detail.spec.lastOutcome?.kind).toBe("blocked");
+    if (b9Detail.spec.lastOutcome?.kind === "blocked") {
+      expect(b9Detail.spec.lastOutcome.reason).toBe("scope_violation");
+    }
+
+    // 6. B1 reducer-only terminal consistency on WorkSessionManager: `failed` (with output, no error) & `cancelled` & `permission_denied`!
+    app.workSessions.setTaskExecutor({
+      name: "mock_reducer_executor",
+      execute: async (req) => {
+        if (req.prompt.includes("CASE_FAILED")) {
+          return {
+            outputText: "partial failure prose without error field",
+            toolExecutions: [],
+            aborted: false,
+            outcome: { kind: "failed", reason: "synthetic_failed", retryable: false },
+          };
+        }
+        if (req.prompt.includes("CASE_CANCELLED")) {
+          return {
+            outputText: "cancelled output",
+            toolExecutions: [],
+            aborted: false,
+            outcome: { kind: "cancelled", reason: "user", detail: "cancelled by user" },
+          };
+        }
+        return {
+          outputText: "没有权限，没能执行",
+          toolExecutions: [],
+          aborted: false,
+          outcome: { kind: "blocked", reason: "permission_denied", detail: "权限被拒绝" },
+        };
+      },
+    });
+
+    const wsFailed = app.workSessions.spawnWorkSession({ title: "B1 Failed Reducer", goal: "CASE_FAILED", profile: "general" });
+    await wsFailed.completion;
+    expect(app.db.getSession(wsFailed.workSession.id)?.status).toBe("paused");
+    expect(app.db.listWorkAttempts(wsFailed.workSession.id, 1)[0]?.status).toBe("failed");
+    expect(app.workSessions.listArtifacts(wsFailed.workSession.id)).toHaveLength(0);
+
+    const wsCancelled = app.workSessions.spawnWorkSession({ title: "B1 Cancelled Reducer", goal: "CASE_CANCELLED", profile: "general" });
+    await wsCancelled.completion;
+    expect(app.db.getSession(wsCancelled.workSession.id)?.status).toBe("cancelled");
+    expect(app.db.listWorkAttempts(wsCancelled.workSession.id, 1)[0]?.status).toBe("cancelled");
+    expect(app.workSessions.listArtifacts(wsCancelled.workSession.id)).toHaveLength(0);
+
+    const wsDenied = app.workSessions.spawnWorkSession({ title: "B1 Denied Reducer", goal: "CASE_DENIED", profile: "general" });
+    await wsDenied.completion;
+    expect(app.db.getSession(wsDenied.workSession.id)?.status).toBe("paused");
+    expect(app.db.listWorkAttempts(wsDenied.workSession.id, 1)[0]?.status).toBe("paused");
+    expect(app.workSessions.listArtifacts(wsDenied.workSession.id)).toHaveLength(0);
   });
 });
