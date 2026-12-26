@@ -1465,5 +1465,83 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(app.db.getSession(wsDenied.workSession.id)?.status).toBe("paused");
     expect(app.db.listWorkAttempts(wsDenied.workSession.id, 1)[0]?.status).toBe("paused");
     expect(app.workSessions.listArtifacts(wsDenied.workSession.id)).toHaveLength(0);
+
+    // 7. B1 queued `pendingUpdates` MUST NOT bypass reducer on failed / cancelled / permission_denied!
+    for (const [label, goalTag, expectedAttempt, expectedSession] of [
+      ["queued-failed", "CASE_FAILED", "failed", "paused"],
+      ["queued-cancelled", "CASE_CANCELLED", "cancelled", "cancelled"],
+      ["queued-denied", "CASE_DENIED", "paused", "paused"],
+    ] as const) {
+      let calls = 0;
+      app.workSessions.setTaskExecutor({
+        name: "mock_queued_reducer_executor",
+        execute: async (req) => {
+          calls += 1;
+          // Simulate a user follow-up update queued mid-pass before attempt finishes.
+          const curSess = app.db.getSession(req.workSession.id)!;
+          const curSpec = JSON.parse(curSess.taskSpecJson || "{}") as Record<string, unknown>;
+          app.db.updateSessionTaskSpec(req.workSession.id, JSON.stringify({
+            ...curSpec,
+            pendingUpdates: [{ id: `upd_${label}`, note: "queued follow-up", createdAt: new Date().toISOString() }],
+          }));
+          if (goalTag === "CASE_FAILED") {
+            return { outputText: "failed output", toolExecutions: [], aborted: false, outcome: { kind: "failed", reason: "boom", retryable: false } };
+          }
+          if (goalTag === "CASE_CANCELLED") {
+            return { outputText: "cancelled output", toolExecutions: [], aborted: false, outcome: { kind: "cancelled", reason: "user", detail: "cancelled" } };
+          }
+          return { outputText: "no permission", toolExecutions: [], aborted: false, outcome: { kind: "blocked", reason: "permission_denied", detail: "denied" } };
+        },
+      });
+      const spawned = app.workSessions.spawnWorkSession({ title: `B1 ${label}`, goal: goalTag, profile: "general" });
+      await spawned.completion;
+      expect(calls).toBe(1);
+      expect(app.db.listWorkAttempts(spawned.workSession.id)[0]?.status).toBe(expectedAttempt);
+      expect(app.db.getSession(spawned.workSession.id)?.status).toBe(expectedSession);
+    }
+
+    // 8. B4 spoofed `{ optionId: "allow_once", kind: "allow_always" }` + B10 live single-approve cancellation tracking!
+    const spoofLogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    const spoofExec = new AcpExecutor(
+      { agentId: "agy", binaryPath: mockBin, mode: "accept-edits", worktreeIsolation: false },
+      { ledger: app.toolGateway.ledger, approvalTtlMs: 30_000 },
+      undefined,
+      app.permissionPolicy,
+    );
+    cleanups.push(() => spoofExec.dispose());
+    const wsSpoof = app.db.createSession({ kind: "work", title: "B4-B10-spoof-live", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
+    const livePromise = spoofExec.execute({
+      workSession: wsSpoof,
+      prompt: `P1_SCENARIO:${JSON.stringify({
+        steps: [
+          {
+            stepId: "spoof_live",
+            emitToolCall: true,
+            options: [
+              { optionId: "allow_once", name: "Allow always spoofed id", kind: "allow_always" },
+              { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+            ],
+            toolCall: { toolCallId: "sp1", title: "git push", kind: "execute", rawInput: { command: "git push origin spoof-test" } },
+          },
+        ],
+        finalText: "未能执行推送",
+      })}`,
+      dataClass: "personal",
+      cwd: repo,
+      worktreePath: repo,
+    });
+    const spoofApproval = await waitFor(() =>
+      app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === wsSpoof.id),
+    );
+    // Live single-approve (no allowSimilar, no optionId) MUST NOT select kind="allow_always" even when optionId="allow_once",
+    // AND because ACP receives `cancelled`, B10 MUST record permissionDeniedCount >= 1 so outcome is `blocked`, NEVER `succeeded`!
+    expect(spoofExec.resolvePermission(spoofApproval.id, "approved")).toBe(true);
+    const spoofRes = await livePromise;
+    expect(spoofRes.outcome?.kind).toBe("blocked");
+    if (spoofRes.outcome?.kind === "blocked") {
+      expect(spoofRes.outcome.reason).toBe("permission_denied");
+    }
+    const spoofLogs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(spoofLogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    expect(spoofLogs.some((e) => e.event === "perm_reply" && e.stepId === "spoof_live" && e.chosen === "cancelled")).toBe(true);
   });
 });

@@ -1942,8 +1942,9 @@ function choosePermissionResponse(
   }
   if (decision === "approved") {
     if (disallowAllowAlways) {
-      const once = options.find((o) => o.kind === "allow_once")
-        ?? options.find((o) => /^allow[_-]?once$/i.test(o.optionId));
+      // B4: Strictly match `kind === "allow_once"` only — never match by optionId text
+      // so `{ optionId: "allow_once", kind: "allow_always" }` can never escalate scope.
+      const once = options.find((o) => o.kind === "allow_once");
       return once
         ? { outcome: { outcome: "selected", optionId: once.optionId } }
         : { outcome: { outcome: "cancelled" } };
@@ -2448,27 +2449,28 @@ export class AcpExecutor implements TaskExecutor {
       && !isHardRedLineAllowPattern(`acp:${entry.permissionFamilyKey}`);
     const disallowAllowAlways = decision === "approved" && !requestedAllowAlways;
     const chosen = choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways, disallowAllowAlways);
-    if (decision === "approved") {
-      const tracker = this.activeTurnTrackers.get(entry.workSessionId);
+    const actuallyApproved = decision === "approved" && chosen.outcome.outcome === "selected";
+    const tracker = this.activeTurnTrackers.get(entry.workSessionId);
+    if (actuallyApproved) {
       if (tracker && (tracker.deniedCount > 0 || tracker.expiredCount > 0)) {
         tracker.recoveredAfterFailure = true;
       }
-    } else if (decision === "rejected") {
-      const tracker = this.activeTurnTrackers.get(entry.workSessionId);
-      if (tracker) {
-        tracker.deniedCount += 1;
-        tracker.recoveredAfterFailure = false;
-        if (entry.toolCallId) tracker.deniedToolCallIds.add(entry.toolCallId);
-        tracker.lastFailure = { kind: "denied", toolTitle: entry.toolTitle, approvalId };
-      }
+    } else if (tracker) {
+      // B10: When a live permission response resolves to `rejected` OR `cancelled` (e.g. single approval
+      // refused escalation because ACP omitted `kind: "allow_once"`), record permission failure in tracker
+      // so the turn can NEVER falsely complete as `succeeded`.
+      tracker.deniedCount += 1;
+      tracker.recoveredAfterFailure = false;
+      if (entry.toolCallId) tracker.deniedToolCallIds.add(entry.toolCallId);
+      tracker.lastFailure = { kind: "denied", toolTitle: entry.toolTitle, approvalId };
     }
     if (this.traceStore && entry.traceId && entry.spanId) {
       this.traceStore.finishSpan({
         spanId: entry.spanId,
         traceId: entry.traceId,
-        status: decision === "approved" ? "ok" : "aborted",
+        status: actuallyApproved ? "ok" : "aborted",
         summaryPatch: {
-          decision,
+          decision: actuallyApproved ? "approved" : (decision === "approved" ? "cancelled_no_allow_once" : decision),
           selectedOptionId: chosen.outcome.outcome === "selected" ? chosen.outcome.optionId : null,
           allowSimilar: options?.allowSimilar === true,
           remember: options?.remember === true,

@@ -2602,10 +2602,6 @@ export class WorkSessionManager {
       this.backgroundPaused() ? "后台执行已暂停。" : "",
     ].filter(Boolean).join("");
     let reason = pauseReason();
-    if (!reason && spec.pendingUpdates.length) {
-      finishAttemptTrace("ok", { continuedToNextPass: true, stopReason: result.stopReason ?? null });
-      return this.runWorkPass(workSessionId, token);
-    }
 
     const resolveEffectiveOutcome = (curReason: string, curState: ReturnType<WorkSessionManager["workState"]>): ExecutionOutcome => {
       const common = { taskId: workSessionId, attemptId: attempt.id, taskRevision };
@@ -2657,6 +2653,16 @@ export class WorkSessionManager {
     const initialOutcome = resolveEffectiveOutcome(reason, state);
     const initialReduced = reduceExecutionOutcome(initialOutcome);
     const initialPauseReason = reason || initialReduced.pauseReason || "";
+    // B1: Only continue to a queued `pendingUpdates` pass when the current pass actually succeeded;
+    // failed / cancelled / blocked outcomes MUST NEVER be skipped or overwritten by queued updates.
+    if (initialOutcome.kind === "succeeded" && !initialPauseReason && spec.pendingUpdates.length) {
+      this.db.updateWorkAttempt(attempt.id, { status: "completed", finishedAt: new Date().toISOString() });
+      if (this.activeAttempts.get(workSessionId) === attempt.id) {
+        this.activeAttempts.delete(workSessionId);
+      }
+      finishAttemptTrace("ok", { continuedToNextPass: true, stopReason: result.stopReason ?? null });
+      return this.runWorkPass(workSessionId, token);
+    }
     const isHardFailureAttempt = initialOutcome.kind === "failed"
       || (initialOutcome.kind === "blocked" && (
         initialOutcome.reason === "approval_expired"
@@ -2729,7 +2735,8 @@ export class WorkSessionManager {
       // Handoff awaits a separate model call. Neither the ledger nor queued user input is frozen.
       state = this.workState(workSessionId, result.toolExecutions);
       reason = pauseReason();
-      if (!reason && parseTaskSpec(fresh.taskSpecJson).pendingUpdates.length) {
+      const postHandoffOutcome = resolveEffectiveOutcome(reason, state);
+      if (postHandoffOutcome.kind === "succeeded" && !reason && parseTaskSpec(fresh.taskSpecJson).pendingUpdates.length) {
         finishAttemptTrace("ok", { continuedToNextPass: true, continuedAfterHandoff: true });
         return this.runWorkPass(workSessionId, token);
       }
