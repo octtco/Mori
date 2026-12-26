@@ -927,6 +927,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     disableBackgroundTimers: overrides.disableBackgroundTimers,
   });
   const defaultAutoEvolutionImplementerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: AutoEvolutionImplementerOptions): Promise<AutoEvolutionImplementerResult> => {
+    let workSessionId: string | undefined;
     try {
       const fb = runOptions?.feedback;
       const targetHint = proposal.targetFiles.length > 0
@@ -948,18 +949,27 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         acpAgentId: proposal.implementerAgentId,
         cwd: worktreePath,
         worktreePath,
+        executionModeIntent: "workspace_write",
+        backgroundApprovalPolicy: "pause_and_release",
         ignoreBackgroundPause: runOptions?.ignoreBackgroundPause === true,
         nodeId: "local",
         nodePolicy: "local",
         allowRestrictedModelEgress: false,
       });
+      workSessionId = spawned.workSession.id;
       await spawned.completion;
-      const detail = workSessions.getWorkSessionDetail(spawned.workSession.id);
-      const output = [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
+      const detail = workSessions.getWorkSessionDetail(workSessionId);
+      const output = detail.spec.lastFinalMessageText
+        ?? [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
         ?? detail.artifacts[0]?.content
         ?? "";
-      const ok = detail.session.status === "completed";
-      const latestAttempt = ok ? null : (db.listWorkAttempts(spawned.workSession.id, 1)[0] ?? null);
+      const latestAttempt = db.listWorkAttempts(workSessionId, 1)[0] ?? null;
+      const outcomeKind = detail.spec.lastOutcome?.kind;
+      const ok = detail.session.status === "completed"
+        && (!outcomeKind || outcomeKind === "succeeded")
+        && latestAttempt?.status !== "cancelled"
+        && latestAttempt?.status !== "superseded"
+        && latestAttempt?.status !== "failed";
       const error = ok
         ? undefined
         : describeWorkSessionNonCompletedReason({
@@ -971,12 +981,33 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
             scopeViolationReason: detail.spec.scopeViolation?.reason ?? null,
             waitingForDeviceReason: detail.spec.waitingForDeviceReason ?? null,
           });
-      return { ok, workSessionId: spawned.workSession.id, summary: output.slice(-1000), error };
+      return {
+        ok,
+        workSessionId,
+        summary: output.slice(-1000),
+        error,
+        outcomeKind,
+        workSessionStatus: detail.session.status,
+        attemptStatus: latestAttempt?.status ?? null,
+      };
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      const latestSession = workSessionId ? db.getSession(workSessionId) : null;
+      const latestAttempt = workSessionId ? (db.listWorkAttempts(workSessionId, 1)[0] ?? null) : null;
+      const outcomeKind = latestSession?.status === "cancelled" || latestAttempt?.status === "cancelled" || latestAttempt?.status === "superseded"
+        ? "cancelled"
+        : "failed";
+      return {
+        ok: false,
+        workSessionId,
+        error: error instanceof Error ? error.message : String(error),
+        outcomeKind,
+        workSessionStatus: latestSession?.status ?? null,
+        attemptStatus: latestAttempt?.status ?? null,
+      };
     }
   };
   const defaultAutoEvolutionReviewerRunner = async (proposal: SelfEvolutionProposal, worktreePath: string, runOptions?: AutoEvolutionReviewerOptions): Promise<AutoEvolutionReviewerResult> => {
+    let workSessionId: string | undefined;
     try {
       const ctx = runOptions?.reviewContext;
       const isRereview = Boolean(ctx && ctx.round > 1);
@@ -996,15 +1027,25 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         acpAgentId: proposal.reviewerAgentId,
         cwd: worktreePath,
         worktreePath,
+        executionModeIntent: "readonly",
+        requireVerifiedBoundary: true,
+        backgroundApprovalPolicy: "pause_and_release",
         ignoreBackgroundPause: runOptions?.ignoreBackgroundPause === true,
         nodeId: "local",
         nodePolicy: "local",
         allowRestrictedModelEgress: false,
       });
+      workSessionId = spawned.workSession.id;
       await spawned.completion;
-      const detail = workSessions.getWorkSessionDetail(spawned.workSession.id);
-      if (detail.session.status !== "completed") {
-        const latestAttempt = db.listWorkAttempts(spawned.workSession.id, 1)[0] ?? null;
+      const detail = workSessions.getWorkSessionDetail(workSessionId);
+      const latestAttempt = db.listWorkAttempts(workSessionId, 1)[0] ?? null;
+      const outcomeKind = detail.spec.lastOutcome?.kind;
+      const sessionCompleted = detail.session.status === "completed"
+        && (!outcomeKind || outcomeKind === "succeeded")
+        && latestAttempt?.status !== "cancelled"
+        && latestAttempt?.status !== "superseded"
+        && latestAttempt?.status !== "failed";
+      if (!sessionCompleted) {
         const summary = describeWorkSessionNonCompletedReason({
           role: "reviewer",
           status: detail.session.status,
@@ -1014,20 +1055,48 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           scopeViolationReason: detail.spec.scopeViolation?.reason ?? null,
           waitingForDeviceReason: detail.spec.waitingForDeviceReason ?? null,
         });
-        return { verdict: "changes_requested", summary, findings: ["review_session_not_completed"], workSessionId: spawned.workSession.id };
+        return {
+          ok: false,
+          verdict: "changes_requested",
+          summary,
+          findings: ["review_session_not_completed"],
+          workSessionId,
+          outcomeKind: outcomeKind ?? "failed",
+          workSessionStatus: detail.session.status,
+          attemptStatus: latestAttempt?.status ?? null,
+        };
       }
-      const text = [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
+      const text = detail.spec.lastFinalMessageText
+        ?? [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
         ?? detail.artifacts[0]?.content
         ?? "";
       const parsedReview = parseEvolutionReviewerOutput(text);
       return {
+        ok: parsedReview.ok,
         verdict: parsedReview.verdict,
         summary: parsedReview.summary,
         findings: parsedReview.findings,
-        workSessionId: spawned.workSession.id,
+        workSessionId,
+        outcomeKind: "succeeded",
+        workSessionStatus: detail.session.status,
+        attemptStatus: latestAttempt?.status ?? null,
       };
     } catch (error) {
-      return { verdict: "changes_requested", summary: "独立评审运行失败。", findings: [error instanceof Error ? error.message : String(error)] };
+      const latestSession = workSessionId ? db.getSession(workSessionId) : null;
+      const latestAttempt = workSessionId ? (db.listWorkAttempts(workSessionId, 1)[0] ?? null) : null;
+      const outcomeKind = latestSession?.status === "cancelled" || latestAttempt?.status === "cancelled" || latestAttempt?.status === "superseded"
+        ? "cancelled"
+        : "failed";
+      return {
+        ok: false,
+        verdict: "changes_requested",
+        summary: "独立评审运行失败。",
+        findings: [error instanceof Error ? error.message : String(error)],
+        workSessionId,
+        outcomeKind,
+        workSessionStatus: latestSession?.status ?? null,
+        attemptStatus: latestAttempt?.status ?? null,
+      };
     }
   };
   const selfEvolution = new SelfEvolutionService({

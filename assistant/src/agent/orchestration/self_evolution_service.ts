@@ -1574,6 +1574,42 @@ export class SelfEvolutionService {
     }
   }
 
+  /**
+   * Computes the current committed patch identity (`baseSha`, `headSha`, `patchSha256`) and
+   * working-tree cleanliness for a proposal's isolated worktree without modifying proposal state.
+   * Used by `AutoEvolutionRunner` to short-circuit no-op revision rounds before wasting verify/review.
+   */
+  public getWorktreePatchIdentity(proposalId: string): {
+    baseSha: string;
+    headSha: string;
+    patchSha256: string;
+    hasUncommittedChanges: boolean;
+  } | null {
+    const proposal = this.getProposal(proposalId);
+    if (!proposal?.worktreePath || !proposal.baseCommitSha) return null;
+    if (!fs.existsSync(proposal.worktreePath) || !fs.statSync(proposal.worktreePath).isDirectory()) {
+      return null;
+    }
+    const headRes = runGitText(proposal.worktreePath, ["rev-parse", "HEAD"]);
+    if (!headRes.ok) return null;
+    const headSha = headRes.stdout.trim();
+    if (!headSha) return null;
+    const statusRes = runGitText(proposal.worktreePath, ["status", "--porcelain"]);
+    const hasUncommittedChanges = statusRes.ok && statusRes.stdout.trim().length > 0;
+    try {
+      const patchSha256 = computePatchSha256(proposal.worktreePath, proposal.baseCommitSha, headSha);
+      return {
+        baseSha: proposal.baseCommitSha,
+        headSha,
+        patchSha256,
+        hasUncommittedChanges,
+      };
+    } catch (err) {
+      void err;
+      return null;
+    }
+  }
+
   public recordCrossReview(proposalId: string, review: RecordCrossReviewInput): SelfEvolutionProposal {
     const proposal = this.requireProposal(proposalId);
     if (proposal.status !== "reviewing") {
@@ -2171,7 +2207,11 @@ export class SelfEvolutionService {
     }
   }
 
-  public rejectProposal(proposalId: string, reason?: string): SelfEvolutionProposal {
+  public rejectProposal(
+    proposalId: string,
+    reason?: string,
+    options: { actor?: "user" | "system" } = {},
+  ): SelfEvolutionProposal {
     const proposal = this.requireProposal(proposalId);
     if (proposal.status === "applied") {
       throw new Error(`Cannot reject proposal '${proposalId}' because it has already been applied.`);
@@ -2181,6 +2221,7 @@ export class SelfEvolutionService {
     }
 
     const note = typeof reason === "string" && reason.trim() ? reason.trim() : "Rejected";
+    const actor = options.actor === "system" ? "system" : "user";
 
     if (proposal.approvalId) {
       const linkedApproval = this.ledger.getApproval(proposal.approvalId);
@@ -2189,11 +2230,11 @@ export class SelfEvolutionService {
           this.ledger.resolveApproval(proposal.approvalId, "rejected", note);
           try {
             this.onInboxUpdated?.(proposal.approvalId);
-          } catch {
-            // Observer notification is fail-open.
+          } catch (notifyErr) {
+            void notifyErr;
           }
-        } catch {
-          // Approval already resolved concurrently.
+        } catch (resolveErr) {
+          void resolveErr;
         }
       }
     }
@@ -2214,7 +2255,7 @@ export class SelfEvolutionService {
         proposalId: proposal.id,
         approvalId: proposal.approvalId,
         reason: note,
-      }, proposal.sessionId, "user");
+      }, proposal.sessionId, actor);
     }
 
     return cloneProposal(proposal);

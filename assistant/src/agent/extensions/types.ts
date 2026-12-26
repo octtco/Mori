@@ -3,6 +3,8 @@ import type {
   BudgetCapMode, ChannelDataScope, CognitiveVisibility, ContextContributionDiagnostics, DevicePlatform, ExecutorCapabilities, MessageRecord, NodeExecutionPolicy, SessionRecord,
   StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord,
 } from "../../types.ts";
+import type { ExecutionBoundary, ExecutionModeIntent } from "../execution/execution_boundary.ts";
+import type { ExecutionOutcome } from "../execution/outcome.ts";
 
 // 1. MemoryModule — swappable cognitive memory layer
 export type MemoryKind = "fact" | "preference" | "hypothesis" | "task_lesson";
@@ -70,6 +72,12 @@ export interface TaskExecutionRequest {
   worktreePath?: string | null;
   attemptId?: string;
   requireHardBudgetCap?: boolean;
+  /** Desired execution boundary mode intent (`readonly` for independent reviews, `workspace_write` for isolated edits). */
+  executionModeIntent?: ExecutionModeIntent;
+  /** When true, fail closed with `isolation_unavailable` if requested mode/boundary negotiation fails. */
+  requireVerifiedBoundary?: boolean;
+  /** Background unattended sessions can release live child processes immediately on approval instead of waiting 30m. */
+  backgroundApprovalPolicy?: "wait" | "pause_and_release";
   /** Host-owned AGENTS.md contract injected on fresh external ACP sessions to override repo defaults when conflicting. */
   agentsContract?: string;
   /** Synchronous authorization check (taskRevision + attemptId + active status) invoked before dispatching external prompts. */
@@ -84,9 +92,18 @@ export interface ExternalExecutorUsage {
   totalTokens: number;
 }
 export interface TaskExecutionResult {
-  outputText: string; toolExecutions: ToolExecutionRecord[]; aborted: boolean; exhaustedSteps?: boolean; error?: string;
+  outputText: string;
+  /** Text emitted in the agent's final response segment after the last tool call (unpolluted by pre-tool narration). */
+  finalMessageText?: string;
+  toolExecutions: ToolExecutionRecord[]; aborted: boolean; exhaustedSteps?: boolean; error?: string;
   pauseDetail?: string;
   stopReason?: string;
+  /** Authoritative structured execution outcome (Phase 1 single source of truth). */
+  outcome?: ExecutionOutcome;
+  /** Verified execution boundary negotiated for this attempt (mode, sandbox, read/write roots). */
+  executionBoundary?: ExecutionBoundary;
+  /** Persisted resumable Inbox approval ID when paused/released for background approval. */
+  pendingApprovalId?: string | null;
   externalConversationId?: string | null;
   worktreePath?: string | null;
   changedFiles?: string[];

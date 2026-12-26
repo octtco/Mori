@@ -14,6 +14,8 @@ import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
+import type { ExecutionModeIntent } from "./execution_boundary.ts";
+import { reduceExecutionOutcome, type ExecutionOutcome } from "./outcome.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
 import {
   buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext,
@@ -109,6 +111,12 @@ export interface WorkTaskSpec {
   allowedPaths?: string[];
   forbiddenPaths?: string[];
   scopeViolation?: WorkScopeViolation | null;
+  executionModeIntent?: ExecutionModeIntent;
+  requireVerifiedBoundary?: boolean;
+  backgroundApprovalPolicy?: "wait" | "pause_and_release";
+  pendingApprovalId?: string | null;
+  lastOutcome?: ExecutionOutcome | null;
+  lastFinalMessageText?: string | null;
 }
 
 const MAX_SCOPE_PATHS = 40;
@@ -449,6 +457,20 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
             violatedFiles: p.scopeViolation.violatedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0).slice(0, MAX_SCOPE_PATHS),
             reason: p.scopeViolation.reason.slice(0, 600),
           }
+        : null,
+      executionModeIntent: p.executionModeIntent === "readonly" || p.executionModeIntent === "workspace_write" || p.executionModeIntent === "host_default"
+        ? p.executionModeIntent
+        : undefined,
+      requireVerifiedBoundary: p.requireVerifiedBoundary === true ? true : undefined,
+      backgroundApprovalPolicy: p.backgroundApprovalPolicy === "pause_and_release" || p.backgroundApprovalPolicy === "wait"
+        ? p.backgroundApprovalPolicy
+        : undefined,
+      pendingApprovalId: typeof p.pendingApprovalId === "string" && p.pendingApprovalId.trim() ? p.pendingApprovalId.trim() : null,
+      lastOutcome: p.lastOutcome && typeof p.lastOutcome === "object" && typeof (p.lastOutcome as { kind?: unknown }).kind === "string"
+        ? p.lastOutcome
+        : null,
+      lastFinalMessageText: typeof p.lastFinalMessageText === "string" && p.lastFinalMessageText.trim()
+        ? p.lastFinalMessageText
         : null,
     };
   } catch { return { goal: "", parentSessionId: null, pendingUpdates: [], nodeId: "local", nodePolicy: "local" }; }
@@ -875,6 +897,9 @@ export class WorkSessionManager {
     worktreePath?: string | null;
     allowedPaths?: string[];
     forbiddenPaths?: string[];
+    executionModeIntent?: ExecutionModeIntent;
+    requireVerifiedBoundary?: boolean;
+    backgroundApprovalPolicy?: "wait" | "pause_and_release";
     ignoreBackgroundPause?: boolean;
     callerScope?: ChannelDataScope;
     fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
@@ -975,6 +1000,9 @@ export class WorkSessionManager {
       ...(handoff ? { handoffFromWorkSessionId: handoff.context.sourceWorkSessionId, handoffContext: handoff.context } : {}),
       ...(finalAllowedPaths ? { allowedPaths: finalAllowedPaths } : {}),
       ...(finalForbiddenPaths ? { forbiddenPaths: finalForbiddenPaths } : {}),
+      ...(params.executionModeIntent ? { executionModeIntent: params.executionModeIntent } : {}),
+      ...(params.requireVerifiedBoundary === true ? { requireVerifiedBoundary: true } : {}),
+      ...(params.backgroundApprovalPolicy ? { backgroundApprovalPolicy: params.backgroundApprovalPolicy } : {}),
     };
     const workSession = this.db.createSession({
       kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec),
@@ -1660,6 +1688,8 @@ export class WorkSessionManager {
       spec.waitingForDeviceReason = null;
       if (action === "resume") {
         spec.scopeViolation = null;
+        spec.pendingApprovalId = null;
+        spec.lastOutcome = null;
       }
     }
     if (options?.temporaryOverride) {
@@ -2225,6 +2255,9 @@ export class WorkSessionManager {
           worktreePath: initSpec.worktreePath ?? null,
           attemptId: attempt.id,
           requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
+          ...(initSpec.executionModeIntent ? { executionModeIntent: initSpec.executionModeIntent } : {}),
+          ...(initSpec.requireVerifiedBoundary === true ? { requireVerifiedBoundary: true } : {}),
+          ...(initSpec.backgroundApprovalPolicy ? { backgroundApprovalPolicy: initSpec.backgroundApprovalPolicy } : {}),
           isAuthorized: () => {
             try {
               const cur = this.db.getSession(workSessionId);
@@ -2291,6 +2324,11 @@ export class WorkSessionManager {
               : sameAttemptFence
                 ? "paused"
                 : "superseded";
+          const exceptionOutcome: ExecutionOutcome = nextAttemptStatus === "cancelled"
+            ? { kind: "cancelled", taskId: workSessionId, attemptId: attempt.id, taskRevision, reason: "user", detail: clippedError }
+            : nextAttemptStatus === "superseded"
+              ? { kind: "cancelled", taskId: workSessionId, attemptId: attempt.id, taskRevision, reason: "superseded", detail: clippedError }
+              : { kind: "failed", taskId: workSessionId, attemptId: attempt.id, taskRevision, reason: clippedError, errorCode: "work_attempt_exception", retryable: true };
           if (this.db.getWorkAttempt(attempt.id)) {
             this.db.updateWorkAttempt(attempt.id, {
               status: nextAttemptStatus,
@@ -2300,7 +2338,10 @@ export class WorkSessionManager {
           }
           if (cur && cur.status === "active" && sameAttemptFence) {
             const curSpec = parseTaskSpec(cur.taskSpecJson);
-            this.db.updateSessionTaskSpec(workSessionId, JSON.stringify({ ...curSpec, pauseReason: clippedError }));
+            this.db.updateSessionTaskSpec(
+              workSessionId,
+              JSON.stringify({ ...curSpec, pauseReason: clippedError, lastOutcome: exceptionOutcome }),
+            );
             this.db.updateSessionStatus(workSessionId, "paused");
             transitionedToPaused = true;
           }
@@ -2561,12 +2602,72 @@ export class WorkSessionManager {
       return this.runWorkPass(workSessionId, token);
     }
 
+    const resolveEffectiveOutcome = (curReason: string, curState: ReturnType<WorkSessionManager["workState"]>): ExecutionOutcome => {
+      const common = { taskId: workSessionId, attemptId: attempt.id, taskRevision };
+      if (scopeViolation) {
+        return { ...common, kind: "blocked", reason: "scope_violation", detail: scopeViolation.reason };
+      }
+      if (curState.unknownCount > 0) {
+        return {
+          ...common,
+          kind: "unknown",
+          detail: curState.blocker || "外部操作结果未知，须先核实外部结果。",
+          operationIds: curState.executions.filter((e) => e.status === "unknown").map((e) => e.id),
+        };
+      }
+      if (result.outcome && result.outcome.kind !== "succeeded") {
+        return { ...result.outcome, ...common };
+      }
+      if (result.error) {
+        return { ...common, kind: "failed", reason: result.error, retryable: false };
+      }
+      if (result.aborted) {
+        return { ...common, kind: "cancelled", reason: "user", detail: curReason || "执行已中断。" };
+      }
+      if (curReason) {
+        return {
+          ...common,
+          kind: "blocked",
+          reason: this.backgroundPaused()
+            ? "background_paused"
+            : curState.blocker
+              ? "approval_required"
+              : "exhausted_steps",
+          detail: curReason,
+          approvalId: result.pendingApprovalId ?? null,
+        };
+      }
+      return result.outcome
+        ? { ...result.outcome, ...common }
+        : {
+            ...common,
+            kind: "succeeded",
+            evidence: {
+              finalMessageText: result.finalMessageText ?? result.outputText,
+              changedFiles: effectiveChangedFiles,
+            },
+          };
+    };
+
+    const initialOutcome = resolveEffectiveOutcome(reason, state);
+    const initialReduced = reduceExecutionOutcome(initialOutcome);
+    const attemptFinalStatus = initialReduced.attemptStatus === "cancelled" || initialReduced.attemptStatus === "superseded"
+      ? "paused"
+      : initialReduced.attemptStatus;
+    const isHardFailureAttempt = initialOutcome.kind === "failed"
+      || (initialOutcome.kind === "blocked" && (
+        initialOutcome.reason === "approval_expired"
+        || initialOutcome.reason === "permission_denied"
+        || initialOutcome.reason === "isolation_unavailable"
+        || initialOutcome.reason === "scope_violation"
+      ));
     let savedArtifact: ArtifactRecord | null = null;
     if (!result.aborted && !result.error && result.outputText.trim()) {
+      const deliverableStatus: "completed" | "paused" = reason ? "paused" : "completed";
       const commit = this.commitAttemptDeliverable({
         taskId: workSessionId, attemptId: attempt.id, expectedTaskRevision: taskRevision,
         expectedOwnerGeneration: ownerGeneration, title: `${latest.title} · 产出报告`,
-        content: result.outputText, dataClass: effectiveDataClass, finalStatus: reason ? "paused" : "completed",
+        content: result.outputText, dataClass: effectiveDataClass, finalStatus: deliverableStatus,
       });
       if (!commit.committed) {
         finishAttemptTrace("aborted", { staleFence: true, reason: commit.reason ?? null }, "work_attempt_superseded");
@@ -2575,8 +2676,8 @@ export class WorkSessionManager {
       savedArtifact = commit.artifact ?? null;
     } else {
       this.db.updateWorkAttempt(attempt.id, {
-        status: reason ? "paused" : "completed",
-        errorText: result.error ?? scopeViolation?.reason ?? null,
+        status: reason ? attemptFinalStatus : "completed",
+        errorText: result.error ?? scopeViolation?.reason ?? (isHardFailureAttempt ? initialReduced.errorText : null),
         finishedAt: new Date().toISOString(),
       });
     }
@@ -2619,6 +2720,8 @@ export class WorkSessionManager {
         return this.runWorkPass(workSessionId, token);
       }
     }
+    const finalOutcome = resolveEffectiveOutcome(reason, state);
+    const finalReduced = reduceExecutionOutcome(finalOutcome);
     if (reason) {
       digested = {
         text: scopeViolation
@@ -2633,17 +2736,23 @@ export class WorkSessionManager {
     const finalStatus = state.unknownCount ? "unknown" : sessionStatus;
     const updated: SessionRecord = { ...latest, status: sessionStatus, dataClass: effectiveDataClass };
     const factCard = this.buildWorkFactCard(updated, state, this.listArtifacts(workSessionId));
-    if (reason) {
-      const currentSpec = parseTaskSpec(this.db.getSession(workSessionId)!.taskSpecJson);
-      this.db.updateSessionTaskSpec(
-        workSessionId,
-        JSON.stringify({
-          ...currentSpec,
-          pauseReason: reason,
-          ...(scopeViolation ? { scopeViolation } : {}),
-        }),
-      );
-    }
+    const currentSpec = parseTaskSpec(this.db.getSession(workSessionId)!.taskSpecJson);
+    const nextFinalMessageText = typeof result.finalMessageText === "string" && result.finalMessageText.trim()
+      ? result.finalMessageText
+      : (result.outputText.trim() || null);
+    this.db.updateSessionTaskSpec(
+      workSessionId,
+      JSON.stringify({
+        ...currentSpec,
+        ...(reason ? { pauseReason: reason } : { pauseReason: undefined }),
+        ...(scopeViolation ? { scopeViolation } : {}),
+        lastOutcome: finalOutcome,
+        lastFinalMessageText: nextFinalMessageText,
+        pendingApprovalId: finalOutcome.kind === "blocked" && finalOutcome.reason === "approval_required"
+          ? (finalOutcome.approvalId ?? result.pendingApprovalId ?? null)
+          : null,
+      }),
+    );
     this.db.updateSessionStatus(workSessionId, sessionStatus);
     if (this.activeAttempts.get(workSessionId) === attempt.id) {
       this.activeAttempts.delete(workSessionId);
@@ -2679,20 +2788,32 @@ export class WorkSessionManager {
       ?? (typeof result.handoffMetadata?.nodeId === "string" && result.handoffMetadata.nodeId.trim() ? result.handoffMetadata.nodeId.trim() : null)
       ?? spec.nodeId
       ?? nodeId;
+    const notifyFailed = finalOutcome.kind === "failed"
+      || (finalOutcome.kind === "blocked" && (
+        finalOutcome.reason === "approval_expired"
+        || finalOutcome.reason === "permission_denied"
+        || finalOutcome.reason === "isolation_unavailable"
+      ));
     this.notifyWorkCompleted({
       workSessionId,
-      status: result.error ? "failed" : sessionStatus,
+      status: notifyFailed ? "failed" : sessionStatus,
       executor: target.executorName,
       agentId: resolvedAgentId,
       nodeId: resolvedNodeId,
       taskKind: spec.taskKind ?? current.taskKind ?? null,
       durationMs: Math.max(0, Date.now() - attemptStartedAtMs),
-      errorText: result.error ?? scopeViolation?.reason ?? null,
+      errorText: result.error ?? scopeViolation?.reason ?? (notifyFailed ? finalReduced.errorText : null),
     });
+    const attemptTraceStatus = finalReduced.traceStatus === "error"
+      ? "error"
+      : finalReduced.traceStatus === "aborted"
+        ? "aborted"
+        : "ok";
     finishAttemptTrace(
-      result.error || scopeViolation ? "error" : result.aborted ? "aborted" : "ok",
+      attemptTraceStatus,
       {
         finalStatus,
+        outcomeKind: finalOutcome.kind,
         stopReason: result.stopReason ?? null,
         artifactId: savedArtifact?.id ?? null,
         toolCount: result.toolExecutions.length,
@@ -2700,7 +2821,9 @@ export class WorkSessionManager {
         ...(scopeViolation ? { scopeViolation: scopeViolation.violatedFiles } : {}),
         ...(digested?.handoffTraceId ? { handoffTraceId: digested.handoffTraceId } : {}),
       },
-      scopeViolation ? "work_scope_violation" : (result.error ? "work_attempt_failed" : null),
+      scopeViolation
+        ? "work_scope_violation"
+        : (finalReduced.traceStatus === "error" ? (finalReduced.traceErrorCode ?? "work_attempt_failed") : null),
     );
   }
 

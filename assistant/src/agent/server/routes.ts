@@ -1,5 +1,6 @@
 import { cancelReminder, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type { CredentialBroker, ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
@@ -8,7 +9,7 @@ import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/t
 import type { ApprovalRequestRecord, MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
 import {
-  VALID_RULE_DECISIONS, VALID_TRUST_PROFILES,
+  isHardRedLineAllowPattern, VALID_RULE_DECISIONS, VALID_TRUST_PROFILES,
   type PermissionPolicyManager, type PermissionRuleDecision, type TrustProfile,
 } from "../core/permission_policy.ts";
 import { resolveContextWindow } from "../core/rolling_context.ts";
@@ -1610,12 +1611,77 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           applyPath: `/api/evolution/proposals/${encodeURIComponent(evoProposalId)}/apply`,
         });
       }
-      const acpDelivered = pending.details?.acpPermission
+      const acpMeta = pending.details?.acpPermission as {
+        workSessionId?: string;
+        agentId?: string;
+        permissionFamilyKey?: string | null;
+        rememberablePattern?: string | null;
+        resumableBackground?: boolean;
+        cwd?: string | null;
+        worktreePath?: string | null;
+        toolTitle?: string;
+      } | undefined;
+      const acpDelivered = acpMeta
         ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", optionId, { allowSimilar, remember }) ?? false)
         : undefined;
+      let resumedWorkSessionId: string | null = null;
+      let resumeBlockedReason: string | null = null;
+      if (acpMeta && acpDelivered === false && acpMeta.resumableBackground === true && acpMeta.workSessionId) {
+        const ws = deps.db.getSession(acpMeta.workSessionId);
+        const targetDir = acpMeta.worktreePath?.trim() || acpMeta.cwd?.trim() || "";
+        const revisionMatches = pending.taskRevision == null || (ws?.taskRevision ?? 1) === pending.taskRevision;
+        const dirExists = !targetDir || (fs.existsSync(targetDir) && fs.statSync(targetDir).isDirectory());
+        if (!ws || ws.status !== "paused") {
+          resumeBlockedReason = ws ? `工作会话当前状态为 ${ws.status}，无法自动恢复。` : "关联工作会话已不存在。";
+        } else if (!revisionMatches) {
+          resumeBlockedReason = "任务版本已变化，旧审批授权无法自动恢复。";
+        } else if (!dirExists) {
+          resumeBlockedReason = `原执行目录已不存在（${targetDir}），无法自动恢复。`;
+        } else {
+          if (acpMeta.permissionFamilyKey) {
+            deps.executorRouter?.acpExecutor.grantSessionApprovalKey(acpMeta.workSessionId, acpMeta.permissionFamilyKey);
+          }
+          if (remember && acpMeta.rememberablePattern && !isHardRedLineAllowPattern(acpMeta.rememberablePattern)) {
+            try {
+              deps.permissionPolicy?.addRule({
+                decision: "allow",
+                pattern: acpMeta.rememberablePattern,
+                source: "approval_remember",
+                note: `来自后台 ACP (${acpMeta.agentId ?? "acp"}) 审批卡永久记住同类`,
+              });
+            } catch (ruleErr) {
+              void ruleErr;
+            }
+          }
+          try {
+            deps.workSessions.controlWorkSession(
+              acpMeta.workSessionId,
+              "resume",
+              `用户已批准操作「${acpMeta.toolTitle ?? id}」，请继续完成原任务。`,
+            );
+            resumedWorkSessionId = acpMeta.workSessionId;
+          } catch (resumeErr) {
+            resumeBlockedReason = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+          }
+        }
+      }
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
-      finalizeApprovalTrace("ok", { resolvedStatus: approval.status, acpDelivered: acpDelivered ?? null });
-      return json(acpDelivered === undefined ? { approval } : { approval, acpDelivered });
+      finalizeApprovalTrace("ok", {
+        resolvedStatus: approval.status,
+        acpDelivered: acpDelivered ?? null,
+        resumedWorkSessionId,
+        ...(resumeBlockedReason ? { resumeBlockedReason } : {}),
+      });
+      return json(
+        acpDelivered === undefined
+          ? { approval }
+          : {
+              approval,
+              acpDelivered,
+              ...(resumedWorkSessionId ? { resumedWorkSessionId } : {}),
+              ...(resumeBlockedReason ? { resumeBlockedReason } : {}),
+            },
+      );
     }
     const outcome = await deps.toolGateway.approveAndExecute(id, b.note);
     deps.runtime.emit({ type: "inbox.updated", approvalId: id });
