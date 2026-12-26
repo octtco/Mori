@@ -2248,7 +2248,7 @@ export class AcpExecutor implements TaskExecutor {
     const textParts: string[] = [];
     const finalTurnTextParts: string[] = [];
     const diffPaths = new Set<string>();
-    const scopeBase = request.verifyFileScope && fs.existsSync(path.join(pooled.cwd, ".git"))
+    const scopeBase = (request.verifyFileScope || pooled.worktree?.isolated) && fs.existsSync(path.join(pooled.cwd, ".git"))
       ? await readWorktreeHeadCommitAsync(pooled.cwd) : null;
     const cleanStart = scopeBase ? await runGitCaptureAsync(["status", "--porcelain", "-uall", "-z"], pooled.cwd) : null;
     const pendingMutatingPathsByToolCall = new Map<string, Set<string>>();
@@ -2578,9 +2578,10 @@ export class AcpExecutor implements TaskExecutor {
     let stopReason = "unknown";
     let usage: ExternalExecutorUsage | undefined;
 
+    const projectedPrompt = request.prompt + (request.sourceContext?.(true) ?? "");
     const acpPrompt = isNewSession
-      ? prependAcpAgentsContract(request.prompt, request.agentsContract)
-      : { prompt: request.prompt, injected: false, contractHash: null };
+      ? prependAcpAgentsContract(projectedPrompt, request.agentsContract)
+      : { prompt: projectedPrompt, injected: false, contractHash: null };
     acpAgentsContractInjected = acpPrompt.injected;
     acpAgentsContractHash = acpPrompt.contractHash;
     if (acpPrompt.injected) {
@@ -2593,6 +2594,7 @@ export class AcpExecutor implements TaskExecutor {
     }
 
     try {
+      if (request.isAuthorized && !request.isAuthorized()) throw new Error("Superseded ACP attempt");
       const promptRes = await pooled.client.prompt(
         pooled.acpSessionId,
         [{ type: "text", text: acpPrompt.prompt }],
@@ -2775,6 +2777,8 @@ export class AcpExecutor implements TaskExecutor {
       worktreePath: resolvedWorktreePath,
       changedFiles: changedFiles.length ? changedFiles : undefined,
       gitChangedFiles,
+      ...(scopeBase && resolvedHeadSha && gitChangedFiles && pooled.worktree?.isolated
+        ? { localBaseline: { root: pooled.cwd, baseSha: scopeBase, headSha: resolvedHeadSha } } : {}),
       locationHints: [...diffPaths],
       diffSummary,
       handoffMetadata,
@@ -2877,7 +2881,9 @@ export class AcpExecutor implements TaskExecutor {
         ...commonMeta,
         outputText: finalText,
         aborted: false,
-        exhaustedSteps: outcome.reason === "exhausted_steps",
+        ...(outcome.reason === "exhausted_steps" && ["length", "max_tokens", "max_output_tokens"].includes(stopReason)
+          && !turnTracker.deniedCount && !turnTracker.expiredCount
+          ? { truncatedReason: stopReason } : { exhaustedSteps: outcome.reason === "exhausted_steps" }),
         pauseDetail,
       };
     }

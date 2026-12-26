@@ -29,7 +29,7 @@
   - **保留**：结构化已知凭证/密钥硬拦（`sk-`、`gh[pousr]_`、`AKIA`、私钥 PEM 头、`Bearer ` 长令牌、Keychain 托管密钥值）+ SSRF 硬拦 + 工具权限矩阵 + 副作用审批；收紧 `tool_gateway.ts` 的 `明文口令赋值` 正则，确保讨论「如何设计密码输入框」绝不误拦；
   - **移除**：`RESTRICTED_PATTERNS`（`病历`/`体检报告`/`银行卡号` 等自然语言关键词拦截）、`routes.ts` 的 `needsRestrictedConfirm` 拦截、`file_memory.ts` 写入时自动升级 `restricted` 与按内容切模型的出站矩阵；
   - **字段预留（零逻辑、保兼容）**：既有 SQLite 表与 Swift DTO（含非空 `RoutineDTO.dataClass`）原样保留 `data_class`/`dataClass` 默认值 `"personal"`；新 Markdown frontmatter 与 `cognitive_index` 保留可选预留字段 `classification?: null`（首版省略/`null`，零读写判定，不新增分级设置页）。
-- **四条非内容硬防线**：① `Visibility`（未共享旁聊/项目隔离）与 `Scope`（适用范围）；② 绝不静默切换模型服务商（`learning_outbox` 锁定原任务 `(provider, model, roleSlot)`，不可用则跳过归纳保留本地记录，`V03`）；③ Bark 仅发固定状态文案与本机深链（`V04`），外部执行器只拿约定正文不拿原话摘录与其他记忆（`V06`）；④ 存量旧 `restricted` 记录保守留在本地，不因迁移自动开放（`V05`）。
+- **四条非内容硬防线**：① `Visibility`（未共享旁聊/项目隔离）与 `Scope`（适用范围）；② 绝不静默切换模型服务商（`learning_outbox` 锁定原任务 `(provider, model, roleSlot)`，不可用则跳过归纳保留本地记录，`V03`）；③ Bark 仅发固定状态文案与本机深链（`V04`），外部执行器可拿经密钥脱敏的宿主绑定的主聊当轮非 restricted 任务原话、约定正文与授权工作材料，绝不透传无关历史纠错对话、未共享旁聊、`restricted` 内容与其他记忆（`V06.1`）；④ 存量旧 `restricted` 记录保守留在本地，不因迁移自动开放（`V05`）。
 
 ---
 
@@ -183,7 +183,7 @@ evidence:
 | `ownerGeneration` | `work_attempts.owner_generation` | 服务重启或所有权转移时递增 |
 | `operationId` | `approvals_executions.operation_id` | 同一外部业务动作重试沿用；用户明确再做一次才新生成 |
 
-- 派单写入 `work_attempts` 与版本化 **Task Brief**（目标、交付标准、有效规则正文、临时覆盖、授权材料、已完成/未核实动作；绝不向外部执行器透传纠错原话或未共享旁聊）。执行器显式声明 `budgetCapMode: "hard_cap" | "observable" | "unknown"`，硬预算任务拒选后两类（`C08`）。产物先写独立不可覆盖文件 `work_artifacts/<artId>.v<N>.md`，提交当前产物指针、完成态与学习事件前在事务内三联校验 `taskRevision + activeAttemptId + ownerGeneration`（`R10`）；取消任务 B 只递增 B 的 `taskRevision`，不影响同对话 A/C（`R05`）。
+- 派单写入 `work_attempts` 与版本化 **Task Brief**（目标、交付标准、有效规则正文、临时覆盖、授权材料、已完成/未核实动作；V06.1 原话仅临时注入，按主聊当轮触发、已吸收插话和明确更新/恢复绑定消息，派发时重验权限、撤销与密钥脱敏。外部禁止未共享旁聊、restricted、历史纠错和无关记忆，public_only 仅限 public）。执行器显式声明 `budgetCapMode: "hard_cap" | "observable" | "unknown"`，硬预算任务拒选后两类（`C08`）。产物先写独立不可覆盖文件 `work_artifacts/<artId>.v<N>.md`，提交当前产物指针、完成态与学习事件前在事务内校验 `runToken + taskRevision + activeAttemptId + ownerGeneration + status=active`（`R10`）；取消任务 B 只递增 B 的 `taskRevision`，不影响同对话 A/C（`R05`）。
 
 ---
 

@@ -19,6 +19,7 @@ export type ExecutionBlockReason =
   | "device_offline"
   | "background_paused"
   | "clarification_required"
+  | "needs_human"
   | "exhausted_steps";
 
 export interface ExecutionEvidence {

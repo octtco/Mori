@@ -12,7 +12,7 @@ import type {
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
-import { toolTaskContext } from "./permission_policy.ts";
+import { toolTaskContext, type ToolTurnSource } from "./permission_policy.ts";
 import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
 export const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
@@ -266,6 +266,7 @@ interface ToolBatchResult {
 }
 
 export async function executeToolBatch(params: {
+  turnSource?: ToolTurnSource;
   interactive?: boolean;
   db: KernelDatabase; toolGateway: KernelToolGateway; rwLock: ToolRwLock; session: SessionRecord;
   assistantMessageId: string; userDataClass: StoredDataClass; contextDataClasses: readonly StoredDataClass[];
@@ -405,10 +406,11 @@ export async function executeToolBatch(params: {
         }
         emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
         const isInteractive = params.interactive ?? (session.kind === "bot");
-        const outcome = await toolTaskContext.run({
+        const outcome = await toolTaskContext.run(Object.freeze({
+          ...params.turnSource,
           sessionId: session.id, interaction: isInteractive ? "foreground" : "background",
           authorization: scope === "full_trust" && (isInteractive || session.parentSessionId) ? "task" : "none",
-        }, () => toolGateway.invoke(call.name, parsedArgs, {
+        }), () => toolGateway.invoke(call.name, parsedArgs, {
           sessionId: session.id, messageId: assistantMessageId, channel: session.channel,
           contextDataClasses: [params.userDataClass, ...params.contextDataClasses], channelDataScope: scope,
         }));

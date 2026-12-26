@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { TraceBlobSourceRef } from "../../types.ts";
+import { stripTaskSourceBlock } from "../execution/work_sources.ts";
 import { redactUnknown } from "./redaction.ts";
 import { isValidTraceId } from "./trace_context.ts";
 import type { TraceStore } from "./trace_store.ts";
@@ -282,7 +283,11 @@ export class AcpFrameRecorder {
   }
 
   private buildLine(ev: AcpRawFrameEvent): { line: string; frame: AcpPersistedFrame } {
-    const safePayload = this.redactPayload(ev.payload);
+    const payload = ev.direction === "outbound" && ev.method === "session/prompt"
+      ? JSON.parse(JSON.stringify(ev.payload, (_key, value) =>
+          typeof value === "string" ? stripTaskSourceBlock(value) : value))
+      : ev.payload;
+    const safePayload = this.redactPayload(payload);
     const frame: AcpPersistedFrame = {
       seq: ++this.seq,
       at: ev.at ?? new Date().toISOString(),

@@ -841,6 +841,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const workSessions = new WorkSessionManager(
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger, traceStore,
     {
+      worktreesBaseDir,
       onWorkCompleted: (outcome) => {
         acpCapabilityStore.recordWorkOutcome(outcome);
       },
@@ -948,6 +949,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           : `在现有隔离工作树 ${worktreePath} 中按独立评审意见修订自进化提案「${proposal.title}」（第 ${fb.round} 轮修订）。请逐条落实合理意见、补齐回归测试并通过验证，再用单行 \`git commit -m "..."\` 提交。\n${guardRules}\n独立评审意见：\n${fb.details.slice(0, 2500)}`
         : `在隔离工作树 ${worktreePath} 中实现自进化提案「${proposal.title}」。${targetHint}${guardRules}\n提案摘要：${proposal.summary}\n依据：${proposal.rationale}`;
       const spawned = workSessions.spawnWorkSession({
+        sourceKind: "evolution",
         parentSessionId: null,
         title: fb ? `修复/修订自进化提案：${proposal.title}` : `实现自进化提案：${proposal.title}`,
         goal,
@@ -1049,6 +1051,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       }
       selfEvolution.assertVerifiedPatchCurrent(proposal);
       const spawned = workSessions.spawnWorkSession({
+        sourceKind: "evolution",
         parentSessionId: null,
         title: ctx?.protocolRetry
           ? `独立评审协议重提（第 ${ctx.round} 轮）：${proposal.title}`
@@ -1399,7 +1402,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         ...Array.from(revokedMessageIds).map((id) => `message:${id}`),
       ],
     });
-  }, traceStore, decisionPointStore);
+  }, traceStore, decisionPointStore, workSessions);
   forgetAndBackupRef = forgetAndBackup;
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   const objectRegistry = new ObjectRegistryService(db);

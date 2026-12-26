@@ -134,6 +134,7 @@ export interface RuntimeOptions {
 export type AssistantRuntimeOptions = RuntimeOptions;
 
 export interface SendMessageInput {
+  transientWorkContext?: () => string;
   chat?: ChatOptions;
   sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string; untrustedToolResult?: boolean;
   systemContinuation?: boolean; userAuthored?: boolean;
@@ -655,7 +656,7 @@ export class AssistantRuntime {
       session,
       userMessage,
       traceId,
-      completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: input.clientRequestId }),
+      completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: input.clientRequestId, transientWorkContext: input.transientWorkContext }),
     };
   }
 
@@ -706,7 +707,7 @@ export class AssistantRuntime {
     session: SessionRecord,
     userMessage: MessageRecord,
     allowRestrictedModelEgress?: boolean,
-    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string },
+    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string; transientWorkContext?: () => string },
   ): Promise<TurnResult> {
     return this.concurrency
       .runInSession(session.id, session.kind === "bot" ? "foreground" : "background", () => this.executeTurn(session, userMessage, allowRestrictedModelEgress, traceInit))
@@ -717,13 +718,13 @@ export class AssistantRuntime {
     session: SessionRecord,
     userMessage: MessageRecord,
     initialRestrictedOptIn?: boolean,
-    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string },
+    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string; transientWorkContext?: () => string },
   ): Promise<TurnResult> {
     const traceId = traceInit?.traceId
       ?? (typeof userMessage.metadata.traceId === "string" && isValidTraceId(userMessage.metadata.traceId) ? userMessage.metadata.traceId : newTraceId());
     const turnSpanId = traceInit?.turnSpanId ?? newSpanId();
     const ctx = { traceId, spanId: turnSpanId, rootKind: "user_turn" as const, clientRequestId: traceInit?.clientRequestId };
-    return runWithTraceContext(ctx, () => this.executeTurnWithTrace(session, userMessage, initialRestrictedOptIn, traceId, turnSpanId));
+    return runWithTraceContext(ctx, () => this.executeTurnWithTrace(session, userMessage, initialRestrictedOptIn, traceId, turnSpanId, traceInit?.transientWorkContext));
   }
 
   private async executeTurnWithTrace(
@@ -732,7 +733,16 @@ export class AssistantRuntime {
     initialRestrictedOptIn: boolean | undefined,
     traceId: string,
     turnSpanId: string,
+    transientWorkContext?: () => string,
   ): Promise<TurnResult> {
+    // Project only at the model boundary, after snapshots, compaction and trace manifests.
+    const withWorkContext = (request: ModelStreamRequest): ModelStreamRequest => {
+      const source = session.kind === "work" && transientWorkContext?.();
+      if (!source) return request;
+      const items = request.items?.map((item) => item.type === "message" && item.messageId === userMessage.id
+        ? { ...item, content: item.content + source } : item);
+      return { ...request, items, messages: modelMessagesFromItems(items ?? []) };
+    };
     const fresh = this.db.getSession(session.id);
     if (!this.acceptingTurns || !fresh || (fresh.kind === "work" && (fresh.status !== "active" || this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true"))) {
       this.opts.traceStore?.finishRun(traceId, "aborted");
@@ -1264,7 +1274,7 @@ export class AssistantRuntime {
             });
           }
           try {
-            for await (const chunk of this.gateway.streamModel(request)) {
+            for await (const chunk of this.gateway.streamModel(withWorkContext(request))) {
               emittedOutput ||= chunk.type === "tool_call" || chunk.type === "completed" || Boolean(chunk.text);
               if (chunk.type === "reasoning_delta") {
                 if (!chunk.text) continue;
@@ -1400,7 +1410,14 @@ export class AssistantRuntime {
           break;
         }
         const beforeTools = executedTools.length;
+        const isTrigger = session.kind === "bot" && !isSystemSyntheticMessage(userMessage)
+          && userMessage.metadata.userAuthored !== false && !userMessage.metadata.untrustedToolResult;
         await executeToolBatch({
+          turnSource: Object.freeze({
+            triggerUserMessageId: isTrigger ? userMessage.id : null,
+            steeredUserMessageIds: Object.freeze(drainedSteerMessages.filter((m) => !isSystemSyntheticMessage(m)).map((m) => m.id)),
+            callerScope: scope,
+          }),
           db: this.db, toolGateway: opts.toolGateway, rwLock, session, assistantMessageId: assistantMessage.id,
           userDataClass: userMessage.dataClass, contextDataClasses, responseDataClass, scope, pendingCalls, usedCallIds,
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
@@ -1500,7 +1517,7 @@ export class AssistantRuntime {
             signal: controller.signal,
           };
           let synthText = "";
-          for await (const chunk of this.gateway.streamModel(synthRequest)) {
+          for await (const chunk of this.gateway.streamModel(withWorkContext(synthRequest))) {
             if (chunk.type === "delta" && chunk.text) {
               const sep = needsStepTextSeparator ? stepTextSeparator(accumulated, chunk.text) : "";
               needsStepTextSeparator = false;

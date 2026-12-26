@@ -206,7 +206,7 @@ export class RoutineManager {
       try {
         this.replace(claimed);
         const { workSession, completion } = workSessions.spawnWorkSession({
-          parentSessionId: db.getOrCreatePrimaryBotSession().id, title: r.title, goal: r.goal, dataClass: r.dataClass, fromCompanionTool: true,
+          sourceKind: "routine", parentSessionId: db.getOrCreatePrimaryBotSession().id, title: r.title, goal: r.goal, dataClass: r.dataClass, fromCompanionTool: true,
         });
         claimed = { ...claimed, lastWorkSessionId: workSession.id };
         const routine = this.replace(claimed);

@@ -1,7 +1,7 @@
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type {
   BudgetCapMode, ChannelDataScope, CognitiveVisibility, ContextContributionDiagnostics, DevicePlatform, ExecutorCapabilities, MessageRecord, NodeExecutionPolicy, SessionRecord,
-  StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord,
+  StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord, WorkHandoffContext,
 } from "../../types.ts";
 import type { ExecutionBoundary, ExecutionModeIntent } from "../execution/execution_boundary.ts";
 import type { ExecutionOutcome } from "../execution/outcome.ts";
@@ -83,6 +83,9 @@ export interface TaskExecutionRequest {
   agentsContract?: string;
   /** Synchronous authorization check (taskRevision + attemptId + active status) invoked before dispatching external prompts. */
   isAuthorized?: () => boolean;
+  /** Re-resolve at dispatch, never serialize the projection in a task brief. */
+  sourceContext?: (external: boolean) => string;
+  handoffContext?: WorkHandoffContext | null;
   onProgress?: (event: { textDelta?: string; thoughtDelta?: string; toolName?: string; stepState?: string; conversationId?: string }) => void;
 }
 export interface ExternalExecutorUsage {
@@ -99,6 +102,9 @@ export interface TaskExecutionResult {
   toolExecutions: ToolExecutionRecord[]; aborted: boolean; exhaustedSteps?: boolean; error?: string;
   pauseDetail?: string;
   stopReason?: string;
+  truncatedReason?: string;
+  /** Clean, host-observed Git baseline, never populated from remote metadata. */
+  localBaseline?: { root: string; baseSha: string; headSha: string };
   /** Authoritative structured execution outcome (Phase 1 single source of truth). */
   outcome?: ExecutionOutcome;
   /** Verified execution boundary negotiated for this attempt (mode, sandbox, read/write roots). */

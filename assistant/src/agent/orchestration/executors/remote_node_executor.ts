@@ -246,9 +246,11 @@ export class RemoteNodeExecutor implements TaskExecutor {
 
     try {
       const existingExtConvId = request.externalConversationId ?? spec.externalConversationId ?? null;
+      if (request.isAuthorized && !request.isAuthorized()) throw new Error("Superseded remote attempt");
+      const projectedPrompt = request.prompt + (request.sourceContext?.(true) ?? "");
       const remotePrompt = !existingExtConvId
-        ? prependAcpAgentsContract(request.prompt, request.agentsContract)
-        : { prompt: request.prompt, injected: false, contractHash: null };
+        ? prependAcpAgentsContract(projectedPrompt, request.agentsContract)
+        : { prompt: projectedPrompt, injected: false, contractHash: null };
       const outcome = await this.hub.dispatchTask(
         route.targetNodeId,
         {
@@ -322,6 +324,8 @@ export class RemoteNodeExecutor implements TaskExecutor {
         aborted: outcome.aborted,
         ...(outcome.error !== undefined ? { error: outcome.error } : {}),
         ...(outcome.stopReason !== undefined ? { stopReason: outcome.stopReason } : {}),
+        ...(["length", "max_tokens", "max_output_tokens", "content_filter", "model_context_window_exceeded"].includes(outcome.stopReason ?? "")
+          ? { truncatedReason: outcome.stopReason } : {}),
         nodeId: outcome.nodeId,
         agentId: outcome.agentId ?? resolvedAgentId ?? null,
         ...(outcome.externalConversationId !== undefined ? { externalConversationId: outcome.externalConversationId } : {}),

@@ -20,6 +20,7 @@ import type {
   TraceLinkRelation,
   TraceRootKind,
 } from "../../types.ts";
+import { stripTaskSourceBlock } from "../execution/work_sources.ts";
 import { computeRuntimeFingerprint, type RuntimeFingerprintInput, type RuntimeFingerprintRecord } from "./fingerprint.ts";
 import { compactNdjsonForArchive, MAX_STORED_NDJSON_BYTES } from "./acp_frame_recorder.ts";
 import { extractWhitelistedHeaders, REDACTION_VERSION, redactNdjsonLines, redactSecretString, redactUnknown } from "./redaction.ts";
@@ -626,7 +627,7 @@ export class TraceStore {
           messageId: m.messageId ?? null,
           role: m.role,
           dataClass: m.dataClass,
-          content: m.content.slice(0, 1500),
+          content: stripTaskSourceBlock(m.content).slice(0, 1500),
         },
         sourceRefs: msgSourceId
           ? [{ sourceKind: "message", sourceId: msgSourceId, sensitive: true }]

@@ -1799,7 +1799,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       return err("parentSessionId is required when handoffFromWorkSessionId is specified.", 400);
     }
     const { workSession, completion } = deps.workSessions.spawnWorkSession({
-      parentSessionId, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
+      sourceKind: "api", parentSessionId, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
       profile: b.profile === "coding" ? "coding" : "general",
       executor: validExec ? (b.executor as WorkExecutorChoice) : undefined,
       acpAgentId: validAgentId ? b.acpAgentId : undefined,

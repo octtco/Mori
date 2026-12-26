@@ -306,7 +306,8 @@ export function resolveConstraints(
 
 /**
  * Formats resolved constraints for either Companion turn context or Worker/External Task Brief.
- * For workers/external_executors: emits ONLY clean rule bodies & temporary overrides — NEVER raw chat transcripts or sourceRefs (A01 / V06).
+ * For workers/external_executors: emits ONLY clean rule bodies & temporary overrides — never transcripts or sourceRefs.
+ * V06.1: the host projects authorized, redacted task-turn messages separately at dispatch (A01).
  */
 export function formatConstraintsForPrompt(resolution: ConstraintResolution): string {
   const sections: string[] = [];

@@ -5,6 +5,8 @@ import type {
   ChannelDataScope, DataClass, DeliveryFeedbackRecord, MessageRecord, SessionRecord, StoredDataClass, WorkAttemptRecord,
 } from "../../types.ts";
 import { isTruncatedFinishReason } from "../core/rolling_context.ts";
+import { MarkdownVault } from "../cognition/markdown_vault.ts";
+import { resolveAuthorizedSourceContext } from "../execution/work_sources.ts";
 import type { ArtifactRecord, WorkSessionManager, WorkTaskSpec } from "../execution/work_sessions.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import type { TraceQueryService, TraceRunRow, TraceSpanRow, TraceTimelineResult } from "../observability/trace_queries.ts";
@@ -59,6 +61,8 @@ export interface WorkDistillationResult {
 }
 
 interface ParsedSpecSlice {
+  sourceKind?: WorkTaskSpec["sourceKind"];
+  sourceMessageIds?: string[];
   goal: string;
   parentSessionId: string | null;
   executor: string | null;
@@ -81,7 +85,7 @@ interface ParsedSpecSlice {
 interface AssembledWorkEvidence {
   session: SessionRecord;
   spec: ParsedSpecSlice;
-  sourceUserMessage: MessageRecord | null;
+  sourceUserMessages: MessageRecord[];
   workerMessages: MessageRecord[];
   attempts: WorkAttemptRecord[];
   artifacts: ArtifactRecord[];
@@ -164,6 +168,8 @@ function parseSpec(raw: string | null): ParsedSpecSlice {
         ? p.branch.trim()
         : null;
     return {
+      sourceKind: p.sourceKind,
+      sourceMessageIds: Array.isArray(p.sourceMessageIds) ? p.sourceMessageIds.filter((id) => typeof id === "string") : undefined,
       goal: typeof p.goal === "string" ? p.goal.trim() : "",
       parentSessionId: typeof p.parentSessionId === "string" && p.parentSessionId.trim() ? p.parentSessionId.trim() : null,
       executor: typeof p.executor === "string" && p.executor.trim() ? p.executor.trim() : null,
@@ -395,7 +401,10 @@ export class WorkDistillationService {
   private readonly traceQueries?: TraceQueryService;
   private readonly gateway?: KernelGateway;
 
+  private readonly vault: MarkdownVault;
+
   constructor(deps: WorkDistillationDeps) {
+    this.vault = new MarkdownVault(deps.db.dataDir);
     this.db = deps.db;
     this.workSessions = deps.workSessions;
     this.traceQueries = deps.traceQueries;
@@ -688,24 +697,10 @@ export class WorkDistillationService {
     allowRestricted: boolean,
   ): MessageRecord | null {
     if (!ownerId) return null;
-    const messages = this.db.listMessages(ownerId);
-    const createdAt = workSession.createdAt;
-    let candidate: MessageRecord | null = null;
-    for (const m of messages) {
-      if (m.role !== "user") continue;
-      if (m.status !== "committed" && m.status !== "interrupted") continue;
-      if (m.metadata.superseded === true) continue;
-      if (m.metadata.systemContinuation === true) continue;
-      if (!this.isRecordDataClassAllowed(m.dataClass, scope, allowRestricted)) continue;
-      if (m.createdAt <= createdAt) {
-        candidate = m;
-      } else if (!candidate) {
-        // Fallback when parent message was recorded right around work session creation.
-        candidate = m;
-        break;
-      }
-    }
-    return candidate;
+    const messages = this.db.listMessages(ownerId).filter((m) =>
+      m.role === "user" && m.status === "committed" && !m.metadata.superseded
+      && !m.metadata.systemContinuation && this.isRecordDataClassAllowed(m.dataClass, scope, allowRestricted));
+    return messages.findLast((m) => m.createdAt <= workSession.createdAt) ?? messages[0] ?? null;
   }
 
   private assembleWorkSessionEvidence(
@@ -720,8 +715,13 @@ export class WorkDistillationService {
     let hasRestricted = workSession.dataClass === "restricted";
     const dataClasses: DataClass[] = [workSession.dataClass];
 
-    const sourceUserMessage = this.findSourceUserMessage(workSession, ownerId, scope, allowRestricted);
-    if (sourceUserMessage) {
+    const legacySource = spec.sourceKind === undefined && spec.sourceMessageIds === undefined
+      ? this.findSourceUserMessage(workSession, ownerId, scope, allowRestricted) : null;
+    const ids = spec.sourceMessageIds ?? (legacySource ? [legacySource.id] : []);
+    const sourceUserMessages = resolveAuthorizedSourceContext(this.db, this.vault, {
+      parentSessionId: ownerId, sourceMessageIds: ids, callerScope: scope, external: false, allowRestricted,
+    });
+    for (const sourceUserMessage of sourceUserMessages) {
       dataClasses.push(sourceUserMessage.dataClass);
       if (sourceUserMessage.dataClass === "restricted") hasRestricted = true;
     }
@@ -781,7 +781,7 @@ export class WorkDistillationService {
     return {
       session: workSession,
       spec,
-      sourceUserMessage,
+      sourceUserMessages,
       workerMessages,
       attempts,
       artifacts,
@@ -851,11 +851,11 @@ export class WorkDistillationService {
       if (ev.spec.handoffFromWorkSessionId) {
         evidenceRefs.push(`handoff:${sanitizeLine(ev.spec.handoffFromWorkSessionId, 80)}`);
       }
-      if (ev.sourceUserMessage) {
-        evidenceRefs.push(`message:${ev.sourceUserMessage.id}`);
-        const reqSnippet = sanitizeDistillText(ev.sourceUserMessage.content, 400);
+      for (const sourceUserMessage of ev.sourceUserMessages) {
+        evidenceRefs.push(`message:${sourceUserMessage.id}`);
+        const reqSnippet = sanitizeDistillText(sourceUserMessage.content, 400);
         if (reqSnippet) {
-          excerpts.push({ label: `源请求 (${ev.sourceUserMessage.id})`, content: reqSnippet });
+          excerpts.push({ label: `源请求 (${sourceUserMessage.id})`, content: reqSnippet });
         }
       }
 

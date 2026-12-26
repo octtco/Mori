@@ -4,6 +4,8 @@ import path from "node:path";
 import { type KernelDatabase, runVacuumBackup, verifyBackupFile } from "../../kernel/db.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { DecisionPointStore } from "../eval/decision_point_store.ts";
+import type { WorkSessionManager, WorkTaskSpec } from "../execution/work_sessions.ts";
+import { isWorkSourceRevoked } from "../execution/work_sources.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 
 const MAX_MANIFEST_ENTRY_BYTES = 512 * 1024 * 1024;
@@ -109,13 +111,42 @@ export class ForgetAndBackupService {
     private readonly onArtifactsRestored?: (context?: ArtifactsRestoredContext) => void,
     private readonly traceStore?: TraceStore,
     private readonly decisionPointStore?: DecisionPointStore,
+    private readonly workSessions?: WorkSessionManager,
   ) {}
+
+  private scrubWorkReviews(tokens: string[] = []): void {
+    this.db.raw.transaction(() => {
+      const revokedItems = new Set(this.cognitiveIndex.vault.readRevocations()
+        .filter((t) => t.scopeKind !== "source" && !t.itemId.startsWith("source:")).map((t) => t.itemId));
+      const affectedTasks = new Set<string>();
+      if (revokedItems.size) {
+        const rows = this.db.raw.query<{ task_id: string; rule: string }, []>(
+          "SELECT task_id, value AS rule FROM work_attempts, json_each(brief_json, '$.appliedRuleIds')",
+        ).iterate();
+        for (const row of rows) if (revokedItems.has(row.rule.replace(/@\d+$/, ""))) affectedTasks.add(row.task_id);
+      }
+      for (const session of this.db.listSessions("work")) {
+        if (!session.taskSpecJson) continue;
+        const spec = JSON.parse(session.taskSpecJson) as WorkTaskSpec;
+        if (!spec.lastAcceptance && !spec.shadowReview && !spec.internalReworkInstruction) continue;
+        const review = JSON.stringify([spec.lastAcceptance, spec.shadowReview, spec.internalReworkInstruction]);
+        if (!affectedTasks.has(session.id) && !isWorkSourceRevoked(this.cognitiveIndex.vault, session.id, [])
+          && !isWorkSourceRevoked(this.cognitiveIndex.vault, session.parentSessionId ?? "", spec.sourceMessageIds ?? [])
+          && !tokens.some((token) => review.includes(token))) continue;
+        delete spec.lastAcceptance;
+        delete spec.shadowReview;
+        delete spec.internalReworkInstruction;
+        this.db.updateSessionTaskSpec(session.id, JSON.stringify(spec));
+      }
+    }).immediate();
+  }
 
   /**
    * T5 Full Forget (reverse order: fsync tombstone FIRST, then scrub MD, snapshots, derived index,
    * learning_outbox, session compactions, work_attempts Task Briefs, and linked tool_spills/).
    */
   public forget(params: { itemId?: string; sourceRef?: string; matchText?: string; extraMatchTokens?: string[]; reason?: string }): ForgetReport {
+    this.workSessions?.bumpOwnerGeneration();
     const reason = params.reason ?? "user_forgotten";
     const deletedCognitiveIds: string[] = [];
     const rewrittenCognitiveIds: string[] = [];
@@ -168,6 +199,7 @@ export class ForgetAndBackupService {
     let clearedCompactions = 0;
     let scrubbedTaskBriefs = 0;
     const tokensArr = Array.from(matchTokens).filter((t) => t.length >= 3);
+    this.scrubWorkReviews(tokensArr);
     if (tokensArr.length > 0) {
       this.db.raw.transaction(() => {
         for (const row of this.db.raw.query<{ id: string; compaction_json: string | null }, []>("SELECT id, compaction_json FROM sessions WHERE compaction_json IS NOT NULL").all()) {
@@ -329,6 +361,7 @@ export class ForgetAndBackupService {
   public restoreFromManifestBackup(snapshotDir: string): ManifestRestoreResult {
     const resolved = path.resolve(snapshotDir);
     const manifestPath = path.join(resolved, "manifest.json");
+    this.workSessions?.bumpOwnerGeneration();
     // Always engage restore pause immediately before touching live data.
     this.db.setState("restore_paused", "true");
 
@@ -452,6 +485,7 @@ export class ForgetAndBackupService {
     // CRITICAL (R11 / A10 / V1.1 §4.2): Apply union of external revocations.jsonl + trace tombstones.jsonl BEFORE rebuilding index!
     const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
     const revocations = this.cognitiveIndex.vault.readRevocations();
+    this.scrubWorkReviews(revocations.map((t) => t.itemId));
     const auditScrubTokens = new Set<string>();
     for (const tomb of revocations) {
       const kind = tomb.scopeKind ?? (tomb.itemId.startsWith("source:") ? "source" : "item");
@@ -586,9 +620,12 @@ export class ForgetAndBackupService {
     scrubbedFiles: number; scrubbedSnapshots: number; rebuiltIndexCount: number;
     scrubbedAuditEvents: number; tombstonedTraceBlobs: number; orphanedTracesAfterRestore: number;
   } {
+    this.workSessions?.bumpOwnerGeneration();
     this.db.reloadStateFromDisk({ preserveLocalDeviceIdentity: true });
+    this.db.setState("restore_paused", "true");
     const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
     const revocations = this.cognitiveIndex.vault.readRevocations();
+    this.scrubWorkReviews(revocations.map((t) => t.itemId));
     const auditTokens = new Set<string>();
     for (const tomb of revocations) {
       if (tomb.itemId && !tomb.itemId.startsWith("source:")) auditTokens.add(tomb.itemId);

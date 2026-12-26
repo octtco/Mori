@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { computeApprovalBindingHash, KernelToolGateway, PermissionPolicyStore, type PermissionRuleRecord, type ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { ToolDescriptor } from "../../types.ts";
+import type { ChannelDataScope, ToolDescriptor } from "../../types.ts";
 import { isInsideRoot, isSensitiveLocalPath } from "../tools/local_paths.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -28,13 +28,21 @@ export interface PolicyDecision {
   ruleId?: string;
 }
 
-export const toolTaskContext = new AsyncLocalStorage<Pick<ActionIntent, "authorization" | "interaction"> & { sessionId?: string }>();
+export interface ToolTurnSource {
+  readonly triggerUserMessageId?: string | null;
+  readonly steeredUserMessageIds?: readonly string[];
+  readonly callerScope?: ChannelDataScope;
+}
+
+export const toolTaskContext = new AsyncLocalStorage<Pick<ActionIntent, "authorization" | "interaction"> & ToolTurnSource & { sessionId?: string }>();
 
 // Kernel scope/version hooks only receive arguments. Keep the trusted session out of model input.
 export class AgentToolGateway extends KernelToolGateway {
   override invoke(...params: Parameters<KernelToolGateway["invoke"]>) {
     const context = toolTaskContext.getStore() ?? { interaction: "foreground", authorization: "none" };
-    return toolTaskContext.run({ ...context, sessionId: params[2].sessionId }, () => super.invoke(...params));
+    const sessionId = params[2].sessionId;
+    if (context.sessionId && context.sessionId !== sessionId) throw new Error("Tool context session mismatch");
+    return toolTaskContext.run(Object.freeze({ ...context, sessionId }), () => super.invoke(...params));
   }
 
   override approveAndExecute(...params: Parameters<KernelToolGateway["approveAndExecute"]>) {

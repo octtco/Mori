@@ -181,6 +181,10 @@ export class RecoveryWatchdog {
   }
 
   public async runSweep(nowDate = new Date()): Promise<WatchdogSweepReport> {
+    if (this.db.getState("restore_paused") === "true") return {
+      vaultSynced: 0, expiredLeasesRecovered: 0, expiredApprovalsCleaned: 0, orphanedAcpPermissionsCleaned: 0,
+      stalledActiveWorkPaused: 0, unknownExecutionsChecked: 0, staleWorktreesCleaned: 0,
+    };
     const sync = this.cognitiveIndex.syncFromVault();
     if (!this.cognitiveIndex.isMessageIndexComplete()) {
       this.cognitiveIndex.backfillMessages({ batchSize: 500 });

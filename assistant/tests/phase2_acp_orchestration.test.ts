@@ -727,3 +727,49 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
     }
   });
 });
+
+test("V06.1 ACP dispatch, live steer and resume revalidate the bound turn without forwarding history", async () => {
+  const root = makeTempDir("alcor-v061-");
+  const log = path.join(root, "acp.jsonl");
+  const mock = createMockAcpBinary(root, log, path.join(root, "child.pid"));
+  const app = bootstrapAssistant({ ...loadConfig([], {}), dataDir: path.join(root, "data"), providerMode: "mock" },
+    { disableHttpServer: true, disableBackgroundTimers: true, env: { ...process.env, AGY_BIN: mock } });
+  try {
+    app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpWorktreeIsolation: false });
+    const parentSessionId = app.db.getOrCreatePrimaryBotSession().id;
+    const message = (content: string) => app.db.insertMessage({
+      sessionId: parentSessionId, role: "user", content, status: "committed", dataClass: "personal",
+    });
+    message("unrelated-history");
+    const first = message("trigger-body sk-abcdefghijklmnopqrst");
+    const { workSession, completion } = app.workSessions.spawnWorkSession({
+      parentSessionId, title: "V06.1", goal: "[WAIT_FOR_STEER] Draft plan", profile: "coding",
+      sourceKind: "user_turn", sourceMessageIds: [first.id], callerScope: "full_trust",
+    });
+    const prompts = () => readLogEntries(log).filter((e) => e.event === "session/prompt").map((e) => String(e.promptText));
+    const initial = await waitFor(() => prompts()[0]);
+    expect(initial).toContain("trigger-body");
+    expect(initial).not.toContain("sk-abcdefghijklmnopqrst");
+    expect(initial).not.toContain("unrelated-history");
+    const update = message("steer-body");
+    app.workSessions.controlWorkSession(workSession.id, "update", "Include tests", {
+      callerScope: "full_trust", sourceMessageIds: [update.id],
+    });
+    await completion;
+    expect(prompts()[1]).toContain("steer-body");
+    expect(prompts()[1]).not.toContain("trigger-body");
+    app.db.updateMessage(first.id, { metadata: { superseded: true } });
+    const resume = message("resume-body");
+    app.workSessions.controlWorkSession(workSession.id, "resume", "Follow up", {
+      callerScope: "full_trust", sourceMessageIds: [resume.id],
+    });
+    const resumed = await waitFor(() => prompts()[2]);
+    expect(resumed).toContain("resume-body");
+    expect(resumed).toContain("steer-body");
+    expect(resumed).not.toContain("trigger-body");
+    expect(app.workSessions.getWorkSessionDetail(workSession.id).spec.sourceRevision).toBe(3);
+  } finally {
+    await app.shutdownGracefully();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 15000);
