@@ -330,7 +330,9 @@ case "create_event":
     if useDefault {
         targetCal = store.defaultCalendarForNewEvents ?? writableCalendars.first
     } else {
-        targetCal = writableCalendars.first { $0.title == requestedName }
+        let matches = writableCalendars.filter { $0.title == requestedName }
+        if matches.count > 1 { fail("Ambiguous calendar name.", code: "ambiguous_calendar", outPath: outPath) }
+        targetCal = matches.first
         if targetCal == nil {
             let names = writableCalendars.map { $0.title }.sorted().joined(separator: ", ")
             fail(
@@ -369,7 +371,9 @@ case "create_event":
 case "list_reminders":
     ensureReminderFullAccess(store: store, outPath: outPath)
     let listName = argValue("--list", in: args) ?? "Agent Inbox"
-    guard let targetCal = store.calendars(for: .reminder).first(where: { $0.title == listName }) else {
+    let matches = store.calendars(for: .reminder).filter { $0.title == listName }
+    if matches.count > 1 { fail("Ambiguous reminder list.", code: "ambiguous_list", outPath: outPath) }
+    guard let targetCal = matches.first else {
         emit(HelperResponse(ok: true, data: [ReminderDTO](), error: nil, errorCode: nil, authStatus: "full_access"), outPath: outPath)
     }
     let items = fetchIncompleteReminders(store: store, calendar: targetCal, outPath: outPath)
@@ -380,8 +384,10 @@ case "list_reminders":
 case "upsert_reminder":
     ensureReminderFullAccess(store: store, outPath: outPath)
     let listName = argValue("--list", in: args) ?? "Agent Inbox"
+    let matches = store.calendars(for: .reminder).filter { $0.title == listName }
+    if matches.count > 1 { fail("Ambiguous reminder list.", code: "ambiguous_list", outPath: outPath) }
     let input = readInputJSON(UpsertReminderInput.self, path: inputPath, outPath: outPath)
-    var targetCal = store.calendars(for: .reminder).first(where: { $0.title == listName })
+    var targetCal = matches.first
     if targetCal == nil {
         let newCal = EKCalendar(for: .reminder, eventStore: store)
         newCal.title = listName
@@ -431,10 +437,12 @@ case "upsert_reminder":
 case "complete_reminder":
     ensureReminderFullAccess(store: store, outPath: outPath)
     let listName = argValue("--list", in: args) ?? "Agent Inbox"
+    let matches = store.calendars(for: .reminder).filter { $0.title == listName }
+    if matches.count > 1 { fail("Ambiguous reminder list.", code: "ambiguous_list", outPath: outPath) }
     guard let tag = argValue("--tag", in: args), !tag.isEmpty else {
         fail("Missing --tag argument.", code: "invalid_input", outPath: outPath)
     }
-    guard let targetCal = store.calendars(for: .reminder).first(where: { $0.title == listName }) else {
+    guard let targetCal = matches.first else {
         emit(HelperResponse(ok: true, data: CompleteReminderResultDTO(updated: false), error: nil, errorCode: nil, authStatus: "full_access"), outPath: outPath)
     }
     let items = fetchIncompleteReminders(store: store, calendar: targetCal, outPath: outPath)

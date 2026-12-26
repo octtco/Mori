@@ -512,7 +512,7 @@ describe("Phase 1 — Multi-ACP Orchestration Pool & Capability Registry", () =>
       expect(resClaude.nodeId).toBe("local");
       expect(resClaude.outputText).toContain("DONE:claude_worker");
       expect(resClaude.outputText).toContain("args=--claude-only-flag");
-      expect(resClaude.outputText).toContain("mode=accept-edits");
+      expect(resClaude.outputText).toContain("mode=workspace-write");
       expect(resClaude.outputText).toContain("model=claude-opus-4");
       expect(resClaude.outputText).toContain("thought=High");
 
@@ -521,7 +521,7 @@ describe("Phase 1 — Multi-ACP Orchestration Pool & Capability Registry", () =>
       expect(resCodex.nodeId).toBe("local-reviewer");
       expect(resCodex.outputText).toContain("DONE:codex_worker");
       expect(resCodex.outputText).toContain("args=--codex-only-flag");
-      expect(resCodex.outputText).toContain("mode=plan");
+      expect(resCodex.outputText).toContain("mode=read-only");
       expect(resCodex.outputText).toContain("model=gpt-5-codex");
       expect(resCodex.outputText).toContain("thought=Low");
       expect(resCodex.worktreePath).toBeNull();

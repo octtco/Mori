@@ -100,14 +100,14 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
     expect(r2.execution.status).toBe("completed");
     expect(r2.approval).toBeUndefined();
 
-    // 3. Touching user's personal reminder list escalates to single approval in Inbox
+    // 3. Explicit personal list is honored under balanced policy
     const r3 = await toolGw.invoke(
       "reminder_agent_inbox",
       { action: "add", title: "改用户清单", targetList: "Personal" },
       { sessionId: session.id, channel: "web", contextDataClasses: ["personal"] }
     );
-    expect(r3.execution.status).toBe("awaiting_approval");
-    expect(r3.approval?.status).toBe("pending");
+    expect(r3.execution.status).toBe("completed");
+    expect(r3.execution.result).toMatchObject({ item: { listName: "Personal" } });
 
     // 4. Calendar write defaults to auto_allow, and respects explicit single_approval policy override cleanly
     const r4Auto = await toolGw.invoke(

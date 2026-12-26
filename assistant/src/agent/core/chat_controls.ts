@@ -1,8 +1,8 @@
+import { toolTaskContext } from "./permission_policy.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, computeApprovalBindingHash, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord, ReasoningEffort, SessionRecord, StoredDataClass } from "../../types.ts";
 import { isValidReasoningEffort } from "../providers/reasoning_capability.ts";
-import { AGENT_INBOX_LIST_NAME } from "../tools/macos_pim.ts";
 
 export interface ChatOptions {
   effort?: ReasoningEffort;
@@ -31,11 +31,10 @@ export function proposeReminder(gateway: KernelToolGateway, session: SessionReco
   if (!desc || session.kind !== "bot" || session.status === "cancelled") throw new Error("提醒不可用。");
   const rule = gateway.policy.resolveEffectivePermission(desc);
   if (!rule.enabled || rule.mode === "deny") throw new Error("提醒权限已关闭。");
-  if (args.targetList != null && args.targetList !== AGENT_INBOX_LIST_NAME) throw new Error("只可写入 Agent Inbox。");
   if (typeof args.title !== "string" || !args.title.trim() || args.title.length > 160 || (args.notes !== undefined && (typeof args.notes !== "string" || args.notes.length > 600))) throw new Error("请检查提醒标题和备注。");
-  const draft = { title: args.title.trim(), notes: args.notes ?? "", dueIso: typeof args.dueIso === "string" ? args.dueIso : "" };
+  const draft = { ...(typeof args.targetList === "string" && { targetList: args.targetList.trim() }), title: args.title.trim(), notes: args.notes ?? "", dueIso: typeof args.dueIso === "string" ? args.dueIso : "" };
   if (classifyLocalSensitivity(JSON.stringify(draft)).level === "secret") throw new Error("请移除敏感凭证后重试。");
-  return gateway.ledger.createApproval({ kind: "confirmation", sessionId: session.id, title: "确认提醒时间", summary: draft.title,
+  return gateway.ledger.createApproval({ kind: "confirmation", sessionId: session.id, title: "确认提醒内容", summary: draft.targetList ? `${draft.targetList} · ${draft.title}` : draft.title,
     details: { reminderDraft: draft, dataClass, messageId }, bindingHash: computeApprovalBindingHash(tool, draft) });
 }
 
@@ -44,24 +43,22 @@ export async function confirmReminder(gateway: KernelToolGateway, session: Sessi
   const draft = approval.details.reminderDraft as Record<string, unknown>;
   if (approval.kind !== "confirmation" || session.kind !== "bot" || approval.toolExecutionId || session.id !== approval.sessionId
     || computeApprovalBindingHash(tool, draft) !== approval.bindingHash) throw new Error("提醒内容已更改，请重新创建。");
-  const desc = gateway.getDescriptor(tool);
-  if (!desc) throw new Error("提醒不可用。");
-  const rule = gateway.policy.resolveEffectivePermission(desc);
-  if (!rule.enabled || rule.mode === "deny") throw new Error("提醒权限已关闭。");
   const raw = time ?? draft.dueIso;
   const ms = typeof raw === "string" ? Date.parse(raw) : NaN;
-  if (!Number.isFinite(ms) || ms < (Math.floor(Date.now() / 60000) + 1) * 60000 || ms > Date.UTC(9999, 11, 31, 23, 59)) throw new Error("请选择下一分钟以后的有效时间。");
-  const dueIso = new Date(ms).toISOString();
+  if (raw !== "" && (!Number.isFinite(ms) || ms < (Math.floor(Date.now() / 60000) + 1) * 60000 || ms > Date.UTC(9999, 11, 31, 23, 59))) throw new Error("请选择下一分钟以后的有效时间。");
+  const dueIso = raw === "" ? undefined : new Date(ms).toISOString();
   const { ledger } = gateway;
   // Claim synchronously, before any await. An interrupted submission must never be replayed blindly.
   ledger.resolveApproval(approval.id, "approved");
   const details = { ...approval.details, dueIso };
   ledger.updateApprovalDetails(approval.id, { ...details, executionStatus: "unknown" });
-  const outcome = await gateway.invoke(tool, { action: "add", title: draft.title, notes: draft.notes, dueIso }, {
+  const args = { action: "add", title: draft.title, notes: draft.notes,
+    ...(typeof draft.targetList === "string" && { targetList: draft.targetList }), ...(dueIso && { dueIso }) };
+  const outcome = await toolTaskContext.run({ authorization: "explicit", interaction: "foreground" }, () => gateway.invoke(tool, args, {
     sessionId: session.id, channel: session.channel, idempotencyKey: approval.id,
     messageId: typeof approval.details.messageId === "string" ? approval.details.messageId : undefined,
     contextDataClasses: [session.dataClass, approval.details.dataClass === "restricted" ? "restricted" : "personal"],
-  });
+  }));
   const result = outcome.execution.result as { item?: { dueIso?: string }; deduplicated?: boolean } | undefined;
   ledger.updateApprovalDetails(approval.id, { ...details, executionStatus: outcome.execution.status,
     dueIso: result?.deduplicated ? result.item?.dueIso ?? null : dueIso, deduplicated: result?.deduplicated === true,
@@ -95,7 +92,7 @@ export async function cancelReminder(gateway: KernelToolGateway, session: Sessio
   if (agentTag !== `[PA-KEY:${draft.id}]`) throw new Error("这不是本次创建的提醒。");
   gateway.ledger.updateApprovalDetails(draft.id, { ...draft.details, cancelling: true });
   try {
-    const outcome = await gateway.invoke(tool, { action: "complete", agentTag }, {
+    const outcome = await gateway.invoke(tool, { action: "complete", agentTag, ...(typeof original.args.targetList === "string" && { targetList: original.args.targetList }) }, {
       sessionId: session.id, channel: session.channel, contextDataClasses: [original.dataClass], idempotencyKey: `cancel:${draft.id}`,
     });
     gateway.ledger.updateApprovalDetails(draft.id, { ...draft.details, cancelling: false, cancellationId: outcome.execution.id });

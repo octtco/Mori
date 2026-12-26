@@ -388,6 +388,8 @@ describe("Phase 2A — DreamingService (Offline Consolidation, No-Op Gating & Ta
               evidenceRefs: [],
               suggestedFiles: ["assistant/src/agent/core/turn_loop.ts"],
             },
+            { title: "仅改风格", failureClass: "style", category: "agent_code_fix", summary: "命名偏好",
+              rationale: "风格建议", evidenceRefs: [`trace:${tr1}`], suggestedFiles: ["assistant/src/agent/core/turn_loop.ts"] },
             // Grounded proposal MUST be kept.
             {
               title: "为 browser_act 增加显式等待退避策略",
@@ -429,6 +431,8 @@ describe("Phase 2A — DreamingService (Offline Consolidation, No-Op Gating & Ta
       expect(report.feedbackSignals.some((f) => f.source === "delivery_feedback" && f.kind === "corrected")).toBe(true);
 
       // Evidence-backed evolution proposals ONLY (ungrounded draft filtered out).
+      expect(report.suggestions?.some(p => p.title === "仅改风格")).toBeTrue();
+      expect(report.evolutionProposals.some(p => p.title === "仅改风格")).toBeFalse();
       expect(report.evolutionProposals.length).toBeGreaterThanOrEqual(3);
       expect(report.evolutionProposals.every((p) => p.evidenceRefs.length > 0)).toBe(true);
       expect(report.evolutionProposals.some((p) => p.title.includes("Ungrounded"))).toBe(false);

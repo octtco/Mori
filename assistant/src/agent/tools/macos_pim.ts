@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, IndeterminateSideEffectError, type ToolHandler } from "../../kernel/tool_gateway.ts";
-import { DEFAULT_TRUST_PROFILE, type TrustProfile } from "../core/permission_policy.ts";
 
 export interface CalendarEventItem { id: string; calendarName: string; title: string; startIso: string; endIso: string; isAllDay?: boolean; notes?: string; }
 export type CalendarEvent = CalendarEventItem;
@@ -15,10 +14,10 @@ export interface PimBackend {
   readonly isRemote?: boolean;
   listUpcomingEvents(daysAhead: number): Promise<CalendarEventItem[]>;
   createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; isAllDay?: boolean; notes?: string }): Promise<CalendarEventItem>;
-  listAgentInboxReminders(): Promise<AgentReminderItem[]>;
-  upsertAgentInboxReminder(input: { title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }): Promise<{ item: AgentReminderItem; deduplicated: boolean }>;
-  completeAgentInboxReminder(agentTag: string): Promise<{ updated: boolean }>;
-  findAgentInboxByTag(agentTag: string): Promise<AgentReminderItem | null>;
+  listAgentInboxReminders(targetList?: string): Promise<AgentReminderItem[]>;
+  upsertAgentInboxReminder(input: { targetList?: string; title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }): Promise<{ item: AgentReminderItem; deduplicated: boolean }>;
+  completeAgentInboxReminder(agentTag: string, targetList?: string): Promise<{ updated: boolean }>;
+  findAgentInboxByTag(agentTag: string, targetList?: string): Promise<AgentReminderItem | null>;
 }
 
 export const AGENT_INBOX_LIST_NAME = "Agent Inbox";
@@ -74,16 +73,17 @@ export class InMemoryPimBackend implements PimBackend {
     return item;
   }
 
-  public async listAgentInboxReminders(): Promise<AgentReminderItem[]> {
-    return this.reminders.filter((r) => r.listName === AGENT_INBOX_LIST_NAME && !r.completed);
+  public async listAgentInboxReminders(targetList = AGENT_INBOX_LIST_NAME): Promise<AgentReminderItem[]> {
+    return this.reminders.filter((r) => r.listName === targetList && !r.completed);
   }
 
-  public async upsertAgentInboxReminder(input: { title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }) {
+  public async upsertAgentInboxReminder(input: { targetList?: string; title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }) {
+    const targetList = input.targetList ?? AGENT_INBOX_LIST_NAME;
     const tag = makeAgentTag(input.idempotencyKey);
-    const dup = this.reminders.find((r) => r.listName === AGENT_INBOX_LIST_NAME && !r.completed && (r.agentTag === tag || r.title.trim().toLowerCase() === input.title.trim().toLowerCase()));
+    const dup = this.reminders.find((r) => r.listName === targetList && !r.completed && (r.agentTag === tag || r.title.trim().toLowerCase() === input.title.trim().toLowerCase()));
     if (dup) return { item: dup, deduplicated: true };
     const item: AgentReminderItem = {
-      id: `rem_${crypto.randomUUID().slice(0, 12)}`, listName: AGENT_INBOX_LIST_NAME, title: input.title,
+      id: `rem_${crypto.randomUUID().slice(0, 12)}`, listName: targetList, title: input.title,
       dueIso: input.dueIso ?? null, notes: `${input.notes ? `${input.notes}\n` : ""}${tag}`, completed: false, agentTag: tag,
     };
     this.reminders.push(item);
@@ -91,15 +91,15 @@ export class InMemoryPimBackend implements PimBackend {
     return { item, deduplicated: false };
   }
 
-  public async completeAgentInboxReminder(agentTag: string) {
-    const target = this.reminders.find((r) => r.listName === AGENT_INBOX_LIST_NAME && r.agentTag === agentTag && !r.completed);
+  public async completeAgentInboxReminder(agentTag: string, targetList = AGENT_INBOX_LIST_NAME) {
+    const target = this.reminders.find((r) => r.listName === targetList && r.agentTag === agentTag && !r.completed);
     if (!target) return { updated: false };
     target.completed = true;
     return { updated: true };
   }
 
-  public async findAgentInboxByTag(agentTag: string) {
-    return this.reminders.find((r) => r.listName === AGENT_INBOX_LIST_NAME && r.agentTag === agentTag) ?? null;
+  public async findAgentInboxByTag(agentTag: string, targetList = AGENT_INBOX_LIST_NAME) {
+    return this.reminders.find((r) => r.listName === targetList && r.agentTag === agentTag) ?? null;
   }
 }
 
@@ -165,9 +165,9 @@ const HELPER_INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
   <key>NSCalendarsUsageDescription</key>
   <string>Alcor 需要读取和创建您的本机日历日程。</string>
   <key>NSRemindersFullAccessUsageDescription</key>
-  <string>Alcor 需要管理 Agent Inbox 提醒事项。</string>
+  <string>Alcor 需要管理你指定的个人提醒列表。</string>
   <key>NSRemindersUsageDescription</key>
-  <string>Alcor 需要管理 Agent Inbox 提醒事项。</string>
+  <string>Alcor 需要管理你指定的个人提醒列表。</string>
 </dict>
 </plist>
 `;
@@ -230,7 +230,7 @@ async function defaultCommandRunner(cmd: string[], options: { timeoutMs: number 
 }
 
 /**
- * Native macOS Calendar & Reminders (`Agent Inbox` only) adapter:
+ * Native macOS Calendar & Reminders (defaults to `Agent Inbox`) adapter:
  * - Primary path: self-contained EventKit `.app` helper (`AlcorPimHelper.app`, `LSUIElement=true`) invoked asynchronously via `/usr/bin/open -W -g -j -n`.
  *   Reads recurring events in ~200ms without launching Calendar.app GUI, owns its own TCC Info.plist identity independent of `bun`/Terminal, and never blocks Bun's event loop.
  * - Fallback path: async JXA (`osascript -l JavaScript`) ONLY when EventKit helper cannot be compiled (e.g. missing `swiftc`).
@@ -443,53 +443,54 @@ export class MacOSPimBackend implements PimBackend {
     return this.withEventKitOrJxaFallback(
       () => this.runEventKit<CalendarEventItem>("create_event", { inputJson: normalized, sideEffect: true }),
       () => {
-        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),req=(p.calendarName||"").trim(),useDef=!req||req.toLowerCase()==="default"||req==="默认";let c=null;if(useDef){c=app.calendars()[0];}else{const cs=app.calendars.whose({name:req})();c=cs.length?cs[0]:null;if(!c){const avail=app.calendars().map(x=>x.name()).join(", ");throw new Error("Calendar '"+req+"' not found. Available calendars: "+avail);}}if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),alldayEvent:Boolean(p.isAllDay),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,isAllDay:typeof ev.alldayEvent==="function"?Boolean(ev.alldayEvent()):Boolean(p.isAllDay),notes:p.notes||""});}`;
+        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),req=(p.calendarName||"").trim(),useDef=!req||req.toLowerCase()==="default"||req==="默认";let c=null;if(useDef){c=app.calendars()[0];}else{const cs=app.calendars.whose({name:req})();if(cs.length>1)throw new Error("Ambiguous calendar");c=cs.length?cs[0]:null;if(!c){const avail=app.calendars().map(x=>x.name()).join(", ");throw new Error("Calendar '"+req+"' not found. Available calendars: "+avail);}}if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),alldayEvent:Boolean(p.isAllDay),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,isAllDay:typeof ev.alldayEvent==="function"?Boolean(ev.alldayEvent()):Boolean(p.isAllDay),notes:p.notes||""});}`;
         return this.runJxa<CalendarEventItem>(script, [JSON.stringify(normalized)], { sideEffect: true });
       },
     );
   }
 
-  public async listAgentInboxReminders(): Promise<AgentReminderItem[]> {
+  public async listAgentInboxReminders(targetList = AGENT_INBOX_LIST_NAME): Promise<AgentReminderItem[]> {
     return this.withEventKitOrJxaFallback(
-      () => this.runEventKit<AgentReminderItem[]>("list_reminders", { args: ["--list", AGENT_INBOX_LIST_NAME], sideEffect: false }),
+      () => this.runEventKit<AgentReminderItem[]>("list_reminders", { args: ["--list", targetList], sideEffect: false }),
       () => {
-        const script = `function run(a){const ln=a[0],app=Application("Reminders"),ls=app.lists.whose({name:ln})();if(!ls.length)return "[]";return JSON.stringify(ls[0].reminders.whose({completed:false})().map(r=>{const b=r.body()?String(r.body()):"",m=/\\[PA-KEY:[^\\]]+\\]/.exec(b);return{id:String(r.id()),listName:ln,title:String(r.name()||""),dueIso:r.dueDate()?r.dueDate().toISOString():null,notes:b,completed:Boolean(r.completed()),agentTag:m?m[0]:null};}).slice(0,100));}`;
-        return this.runJxa<AgentReminderItem[]>(script, [AGENT_INBOX_LIST_NAME], { sideEffect: false });
+        const script = `function run(a){const ln=a[0],app=Application("Reminders"),ls=app.lists.whose({name:ln})();if(ls.length>1)throw new Error("Ambiguous reminder list");if(!ls.length)return "[]";return JSON.stringify(ls[0].reminders.whose({completed:false})().map(r=>{const b=r.body()?String(r.body()):"",m=/\\[PA-KEY:[^\\]]+\\]/.exec(b);return{id:String(r.id()),listName:ln,title:String(r.name()||""),dueIso:r.dueDate()?r.dueDate().toISOString():null,notes:b,completed:Boolean(r.completed()),agentTag:m?m[0]:null};}).slice(0,100));}`;
+        return this.runJxa<AgentReminderItem[]>(script, [targetList], { sideEffect: false });
       },
     );
   }
 
-  public async upsertAgentInboxReminder(input: { title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }) {
+  public async upsertAgentInboxReminder(input: { targetList?: string; title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }) {
+    const targetList = input.targetList ?? AGENT_INBOX_LIST_NAME;
     const tag = makeAgentTag(input.idempotencyKey);
     const body = `${input.notes ? `${input.notes}\n` : ""}${tag}`;
     const dueIso = input.dueIso ? normalizeLocalIsoTimestamp(input.dueIso) : null;
     return this.withEventKitOrJxaFallback(
       () => this.runEventKit<{ item: AgentReminderItem; deduplicated: boolean }>("upsert_reminder", {
-        args: ["--list", AGENT_INBOX_LIST_NAME],
+        args: ["--list", targetList],
         inputJson: { title: input.title, dueIso, notes: input.notes ?? null, body, tag },
         sideEffect: true,
       }),
       async () => {
-        const dup = (await this.listAgentInboxReminders()).find((r) => r.agentTag === tag || r.title.trim().toLowerCase() === input.title.trim().toLowerCase());
+        const dup = (await this.listAgentInboxReminders(targetList)).find((r) => r.agentTag === tag || r.title.trim().toLowerCase() === input.title.trim().toLowerCase());
         if (dup) return { item: dup, deduplicated: true };
-        const script = `function run(a){const ln=a[0],p=JSON.parse(a[1]),app=Application("Reminders"),ls=app.lists.whose({name:ln})();let t=ls.length?ls[0]:null;if(!t){t=app.List({name:ln});app.lists.push(t);}const props={name:p.title,body:p.body};if(p.dueIso)props.dueDate=new Date(p.dueIso);const rem=app.Reminder(props);t.reminders.push(rem);return JSON.stringify({id:String(rem.id()),listName:ln,title:p.title,dueIso:p.dueIso||null,notes:p.body,completed:false,agentTag:p.tag});}`;
-        return { item: await this.runJxa<AgentReminderItem>(script, [AGENT_INBOX_LIST_NAME, JSON.stringify({ title: input.title, dueIso, body, tag })], { sideEffect: true }), deduplicated: false };
+        const script = `function run(a){const ln=a[0],p=JSON.parse(a[1]),app=Application("Reminders"),ls=app.lists.whose({name:ln})();if(ls.length>1)throw new Error("Ambiguous reminder list");let t=ls.length?ls[0]:null;if(!t){t=app.List({name:ln});app.lists.push(t);}const props={name:p.title,body:p.body};if(p.dueIso)props.dueDate=new Date(p.dueIso);const rem=app.Reminder(props);t.reminders.push(rem);return JSON.stringify({id:String(rem.id()),listName:ln,title:p.title,dueIso:p.dueIso||null,notes:p.body,completed:false,agentTag:p.tag});}`;
+        return { item: await this.runJxa<AgentReminderItem>(script, [targetList, JSON.stringify({ title: input.title, dueIso, body, tag })], { sideEffect: true }), deduplicated: false };
       },
     );
   }
 
-  public async completeAgentInboxReminder(agentTag: string) {
+  public async completeAgentInboxReminder(agentTag: string, targetList = AGENT_INBOX_LIST_NAME) {
     return this.withEventKitOrJxaFallback(
-      () => this.runEventKit<{ updated: boolean }>("complete_reminder", { args: ["--list", AGENT_INBOX_LIST_NAME, "--tag", agentTag], sideEffect: true }),
+      () => this.runEventKit<{ updated: boolean }>("complete_reminder", { args: ["--list", targetList, "--tag", agentTag], sideEffect: true }),
       () => {
-        const script = `function run(a){const app=Application("Reminders"),ls=app.lists.whose({name:a[0]})();if(!ls.length)return '{"updated":false}';for(const r of ls[0].reminders.whose({completed:false})()){if((r.body()?String(r.body()):"").indexOf(a[1])>=0){r.completed=true;return '{"updated":true}';}}return '{"updated":false}';}`;
-        return this.runJxa<{ updated: boolean }>(script, [AGENT_INBOX_LIST_NAME, agentTag], { sideEffect: true });
+        const script = `function run(a){const app=Application("Reminders"),ls=app.lists.whose({name:a[0]})();if(ls.length>1)throw new Error("Ambiguous reminder list");if(!ls.length)return '{"updated":false}';for(const r of ls[0].reminders.whose({completed:false})()){if((r.body()?String(r.body()):"").indexOf(a[1])>=0){r.completed=true;return '{"updated":true}';}}return '{"updated":false}';}`;
+        return this.runJxa<{ updated: boolean }>(script, [targetList, agentTag], { sideEffect: true });
       },
     );
   }
 
-  public async findAgentInboxByTag(agentTag: string) {
-    return (await this.listAgentInboxReminders()).find((r) => r.agentTag === agentTag) ?? null;
+  public async findAgentInboxByTag(agentTag: string, targetList = AGENT_INBOX_LIST_NAME) {
+    return (await this.listAgentInboxReminders(targetList)).find((r) => r.agentTag === agentTag) ?? null;
   }
 }
 
@@ -513,10 +514,7 @@ function assertRemotePimAllowed(
   }
 }
 
-export function createPimTools(
-  backend: PimBackend,
-  options?: { getTrustProfile?: () => TrustProfile },
-): ToolHandler[] {
+export function createPimTools(backend: PimBackend): ToolHandler[] {
   return [
     {
       descriptor: {
@@ -537,62 +535,52 @@ export function createPimTools(
     {
       descriptor: {
         name: "reminder_agent_inbox",
-        description: "在专用提醒列表 'Agent Inbox' 中列出、新增（自动去重）或完成由助理创建的提醒（范围授权）。",
+        description: "在指定个人列表（默认 Agent Inbox）中列出、新增（可不设截止时间，自动去重）或完成由助理创建的提醒（范围授权）。",
         parameters: {
           type: "object",
-          properties: { action: { type: "string", enum: ["list", "add", "complete"] }, title: { type: "string", minLength: 1, maxLength: 160 }, dueIso: { type: "string" }, notes: { type: "string", maxLength: 600 }, agentTag: { type: "string" }, targetList: { type: "string" } },
+          properties: { action: { type: "string", enum: ["list", "add", "complete"] }, title: { type: "string", minLength: 1, maxLength: 160 }, dueIso: { type: "string" }, notes: { type: "string", maxLength: 600 }, agentTag: { type: "string" }, targetList: { type: "string", minLength: 1, maxLength: 80 } },
           required: ["action"], additionalProperties: false,
         },
         defaultPermission: "scoped", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
       },
-      checkScope(args) {
-        if (args.targetList && args.targetList !== AGENT_INBOX_LIST_NAME) {
-          return { allowed: false, escalateToApproval: true, reason: `只允许免审批管理专用列表 '${AGENT_INBOX_LIST_NAME}'，触碰其他列表需单次审批。` };
-        }
-        const action = typeof args.action === "string" ? args.action : "list";
-        const profile = options?.getTrustProfile ? options.getTrustProfile() : DEFAULT_TRUST_PROFILE;
-        if (profile === "strict" && action !== "list") {
-          return { allowed: false, escalateToApproval: true, reason: "当前权限档位为严格模式（strict），修改提醒事项需单次审批确认。" };
-        }
-        return { allowed: true };
-      },
       async execute(args, ctx) {
-        assertRemotePimAllowed(backend, ctx);
         const action = String(args.action);
-        if (action === "list") return { output: { listName: AGENT_INBOX_LIST_NAME, items: await backend.listAgentInboxReminders() }, dataClass: "personal" };
+        const targetList = String(args.targetList ?? AGENT_INBOX_LIST_NAME).trim();
+        if (!targetList || /^--|[\x00-\x1f]/.test(targetList)) throw new Error("无效提醒列表名。");
+        assertRemotePimAllowed(backend, ctx, [targetList]);
+        if (action === "list") return { output: { listName: targetList, items: await backend.listAgentInboxReminders(targetList) }, dataClass: "personal" };
         if (action === "add") {
           if (typeof args.title !== "string" || !args.title.trim()) throw new Error("`title` is required when action is 'add'.");
           const trimmedTitle = args.title.trim();
           const notes = typeof args.notes === "string" ? args.notes : undefined;
           assertRemotePimAllowed(backend, ctx, [trimmedTitle, notes]);
-          return { output: await backend.upsertAgentInboxReminder({ title: trimmedTitle, dueIso: typeof args.dueIso === "string" ? args.dueIso : null, notes, idempotencyKey: ctx.idempotencyKey }), dataClass: "personal" };
+          const dueIso = typeof args.dueIso === "string" && args.dueIso.trim() ? normalizeLocalIsoTimestamp(args.dueIso) : null;
+          if (dueIso && !(Date.parse(dueIso) > Date.now())) throw new Error("请选择有效的未来提醒时间。");
+          const output = await backend.upsertAgentInboxReminder({ targetList, title: trimmedTitle, dueIso, notes, idempotencyKey: ctx.idempotencyKey });
+          if (output.item.listName !== targetList) throw new IndeterminateSideEffectError("提醒写入列表与请求不一致，请核实。");
+          return { output, dataClass: "personal" };
         }
         if (action === "complete") {
-          if (typeof args.agentTag !== "string" || !args.agentTag.startsWith("[PA-KEY:")) throw new Error("Only agent-created reminders with valid `[PA-KEY:...]` tag can be auto-completed.");
-          return { output: await backend.completeAgentInboxReminder(args.agentTag), dataClass: "personal" };
+          if (typeof args.agentTag !== "string" || !/^\[PA-KEY:[a-zA-Z0-9:_-]{1,48}\]$/.test(args.agentTag)) throw new Error("Only agent-created reminders with valid `[PA-KEY:...]` tag can be auto-completed.");
+          return { output: await backend.completeAgentInboxReminder(args.agentTag, targetList), dataClass: "personal" };
         }
         throw new Error(`Unsupported reminder action: ${action}`);
       },
       async verify(args, idempotencyKey) {
         if (args.action !== "add") return { outcome: "unknown", detail: "Auto-verification only applies to add operations." };
-        const tag = makeAgentTag(idempotencyKey), found = await backend.findAgentInboxByTag(tag);
+        const targetList = String(args.targetList ?? AGENT_INBOX_LIST_NAME).trim();
+        const tag = makeAgentTag(idempotencyKey), found = await backend.findAgentInboxByTag(tag, targetList);
+        if (found && found.listName !== targetList) return { outcome: "unknown", detail: "提醒目标列表不一致。" };
         return found
-          ? { outcome: "completed", result: { item: found, verifiedByIdempotencyTag: tag }, detail: `Confirmed reminder already exists in ${AGENT_INBOX_LIST_NAME}.` }
-          : { outcome: "failed", detail: `No reminder with tag ${tag} found in ${AGENT_INBOX_LIST_NAME}.` };
+          ? { outcome: "completed", result: { item: found, verifiedByIdempotencyTag: tag }, detail: `Confirmed reminder already exists in ${targetList}.` }
+          : { outcome: "failed", detail: `No reminder with tag ${tag} found in ${targetList}.` };
       },
     },
     {
       descriptor: {
-        name: "calendar_create_event", description: "在用户本机日历中创建新日程（默认免审批直接执行，可在隐私与权限中调整）。",
+        name: "calendar_create_event", description: "在用户本机日历中创建新日程。默认日历和共享日历每次写入都需确认。",
         parameters: { type: "object", properties: { calendarName: { type: "string", minLength: 1, maxLength: 80, description: "可选目标日历名；省略或填\"默认\"/\"default\"则写入系统默认日历；显式指定不存在的日历名会报错并返回可用列表。" }, title: { type: "string", minLength: 1, maxLength: 160 }, startIso: { type: "string", minLength: 10, description: "ISO-8601 开始时间（推荐带时区偏移如 2026-12-20T18:00:00+08:00，无时区按本机时区解析）。" }, endIso: { type: "string", minLength: 10, description: "ISO-8601 结束时间（推荐带时区偏移如 2026-12-20T19:00:00+08:00，无时区按本机时区解析）。" }, isAllDay: { type: "boolean", description: "可选：是否为全天事件（默认 false）。" }, notes: { type: "string", maxLength: 600 } }, required: ["title", "startIso", "endIso"], additionalProperties: false },
         defaultPermission: "scoped", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
-      },
-      checkScope() {
-        const profile = options?.getTrustProfile ? options.getTrustProfile() : DEFAULT_TRUST_PROFILE;
-        if (profile === "strict") {
-          return { allowed: false, escalateToApproval: true, reason: "当前权限档位为严格模式（strict），创建本机日历日程需单次审批确认。" };
-        }
-        return { allowed: true };
       },
       async execute(args, ctx) {
         const calendarName = typeof args.calendarName === "string" ? args.calendarName : undefined;

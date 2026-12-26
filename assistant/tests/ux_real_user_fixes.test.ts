@@ -402,7 +402,7 @@ describe("Real-User UX, Trust & Low-Prompt-Engineering Fixes", () => {
     expect(result.assistantMessage.content).toContain("步数上限");
   });
 
-  test("P0-5: Untimed reminder confirmation draft is enforced on bot turns even when optional chat payload is omitted", async () => {
+  test("P0-5: Untimed reminders follow the normal tool policy on bot turns even when optional chat payload is omitted", async () => {
     const dataDir = makeTempDir("pa-ux-reminder-confirm-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
     cleanups.push(() => db.close());
@@ -440,10 +440,10 @@ describe("Real-User UX, Trust & Low-Prompt-Engineering Fixes", () => {
     const runtime = new AssistantRuntime({ db, gateway, toolGateway: toolGw });
     const botSession = db.getOrCreatePrimaryBotSession();
 
-    // 1. Untimed reminder with chat OMITTED -> MUST STILL trigger confirmation draft card (NOT silently create!)
+    // 1. Missing due time is a valid reminder.
     const resUntimed = await runtime.sendMessage({ sessionId: botSession.id, content: "帮我记一下买电池" }).completion;
-    expect(pim.reminders).toHaveLength(0);
-    expect(resUntimed.assistantMessage.metadata.inlineApprovals?.[0]?.details.reminderDraft).toBeDefined();
+    expect(pim.reminders[0]).toMatchObject({ title: "买电池", dueIso: null });
+    expect(resUntimed.assistantMessage.metadata.inlineApprovals ?? []).toHaveLength(0);
 
     // 2. Timed future reminder with chat OMITTED under balanced profile -> executes directly!
     const resTimed = await runtime.sendMessage({ sessionId: botSession.id, content: "明天提醒我买电池" }).completion;
@@ -493,6 +493,7 @@ describe("Real-User UX, Trust & Low-Prompt-Engineering Fixes", () => {
 
     const tools = createBrowserTools({ adapter: mockAdapter, workspace, ssrfOptions: { skipDnsLookup: true } });
     const actTool = tools.find((t) => t.descriptor.name === "browser_act")!;
+    await tools.find(t => t.descriptor.name === "browser_read")!.execute({ action: "snapshot" }, { sessionId: "sess_b", idempotencyKey: "read" });
     const out = await actTool.execute(
       { action: "click", selector: "@10", label: "查看详情" },
       { sessionId: "sess_b", idempotencyKey: "k1", channelDataScope: "full_trust", contextDataClass: "personal" },

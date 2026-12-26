@@ -6,7 +6,7 @@ import type { AcpPermissionRequest } from "../src/agent/orchestration/executors/
 import {
   computeAcpPermissionFamilyKey,
   extractAcpPermissionCommand,
-  isSafeReadOnlyShellCommand,
+  classifyAcpShellRisk,
   redactAcpPreviewText,
 } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
@@ -181,11 +181,11 @@ describe("ACP Permission Policy — Safe Read-Only Shell Classifier", () => {
 
   test("auto-approves all 11 real-device Mac health check commands from screenshot", () => {
     for (const cmd of screenshotReadOnlyCommands) {
-      expect({ cmd, safe: isSafeReadOnlyShellCommand(cmd) }).toEqual({ cmd, safe: true });
+      expect({ cmd, safe: classifyAcpShellRisk(cmd).level === "read" }).toEqual({ cmd, safe: true });
     }
   });
 
-  test("auto-approves safe read-only system, network, repo, version, and piped diagnostic commands", () => {
+  test("recognizes non-red-line system, network, repo, version, and piped diagnostic commands", () => {
     const safeCommands = [
       "uptime",
       "uname -a",
@@ -265,7 +265,7 @@ describe("ACP Permission Policy — Safe Read-Only Shell Classifier", () => {
       "/sbin/ping -c 1 1.1.1.1",
     ];
     for (const cmd of safeCommands) {
-      expect({ cmd, safe: isSafeReadOnlyShellCommand(cmd) }).toEqual({ cmd, safe: true });
+      expect(classifyAcpShellRisk(cmd).level).not.toBe("hard_red_line");
     }
   });
 
@@ -392,7 +392,7 @@ describe("ACP Permission Policy — Safe Read-Only Shell Classifier", () => {
       "grep . ~/.config/personal-agent-relay/assistant.token",
     ];
     for (const cmd of dangerousCommands) {
-      expect({ cmd, safe: isSafeReadOnlyShellCommand(cmd) }).toEqual({ cmd, safe: false });
+      expect({ cmd, safe: classifyAcpShellRisk(cmd).level === "read" }).toEqual({ cmd, safe: false });
     }
   });
 
@@ -523,13 +523,13 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpWorktreeIsolation: false });
 
       // Session 1:
-      // 1. `mkdir /tmp/mori-a` -> prompts manually -> user approves with `{ allowSimilar: true }` (sends `allow_always` to ACP)
-      // 2. `mkdir /tmp/mori-b` -> auto-approved via sessionAllowedKeys without creating a card!
+      // 1. `mkdir /tmp/mori-a` -> prompts manually -> user approves with `{ allowSimilar: true }` (sends only `allow_once` to ACP)
+      // 2. `mkdir /tmp/mori-a` -> auto-approved via sessionAllowedKeys without creating a card!
       // 3. `mkdir /tmp/mori-c && rm -rf /tmp/x` -> MUST still prompt manually (injection guard!) -> user rejects
-      // 4. `read` on `~/.ssh/id_rsa` -> MUST still prompt manually (secret guard!) -> user rejects
+      // 4. `read` on `~/.ssh/id_rsa` -> MUST reject immediately (secret guard!)
       const session1Scenario = [
         { stepId: "s1_mkdir_1", toolCall: { toolCallId: "m1", title: "mkdir /tmp/mori-a", kind: "execute", rawInput: { command: "mkdir /tmp/mori-a" } } },
-        { stepId: "s1_mkdir_2", toolCall: { toolCallId: "m2", title: "mkdir /tmp/mori-b", kind: "execute", rawInput: { command: "mkdir /tmp/mori-b" } } },
+        { stepId: "s1_mkdir_2", toolCall: { toolCallId: "m2", title: "mkdir /tmp/mori-a", kind: "execute", rawInput: { command: "mkdir /tmp/mori-a" } } },
         { stepId: "s1_chained_rm", toolCall: { toolCallId: "m3", title: "mkdir && rm", kind: "execute", rawInput: { command: "mkdir /tmp/mori-c && rm -rf /tmp/x" } } },
         { stepId: "s1_secret_read", toolCall: { toolCallId: "m4", title: "Read SSH key", kind: "read", locations: [{ path: "~/.ssh/id_rsa" }] } },
       ];
@@ -552,9 +552,9 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       });
       expect(approve1.status).toBe(200);
       expect(((await approve1.json()) as { acpDelivered?: boolean }).acpDelivered).toBe(true);
-      expect(app.acpExecutor.getSessionAllowedKeys(ws1.workSession.id)).toContain("execute:mkdir");
+      expect(app.acpExecutor.getSessionAllowedKeys(ws1.workSession.id)[0]).toMatch(/^execute:mkdir:[a-f0-9]{32}$/);
 
-      // Step 2 (`mkdir /tmp/mori-b`) auto-approves immediately; next manual card MUST be Step 3 (`mkdir && rm`)!
+      // Step 2 (`mkdir /tmp/mori-a`) auto-approves immediately; next manual card MUST be Step 3 (`mkdir && rm`)!
       const card3 = await waitFor(() =>
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id && a.id !== card1.id),
       );
@@ -566,32 +566,21 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       });
       expect(reject3.status).toBe(200);
 
-      // Step 4 (`~/.ssh/id_rsa` read) MUST also prompt manually!
-      const card4 = await waitFor(() =>
-        app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id && a.id !== card1.id && a.id !== card3.id),
-      );
-      expect(card4.title).toContain("Read SSH key");
-      await fetch(`${base}/api/inbox/${encodeURIComponent(card4.id)}/reject`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ note: "Secret read blocked" }),
-      });
-
       await ws1.completion;
 
       // Verify exact ACP replies for Session 1
       const s1Replies = readLogEntries(logFile).filter((e) => e.event === "perm_reply");
       expect(s1Replies.map((r) => [r.stepId, r.chosen])).toEqual([
-        ["s1_mkdir_1", "allow_always"],
+        ["s1_mkdir_1", "allow_once"],
         ["s1_mkdir_2", "allow_once"],
         ["s1_chained_rm", "reject_once"],
         ["s1_secret_read", "reject_once"],
       ]);
       // Total approval cards for Session 1: 3 (step 2 was auto-approved!)
-      expect(app.toolGateway.ledger.listApprovals().filter((a) => a.sessionId === ws1.workSession.id)).toHaveLength(3);
+      expect(app.toolGateway.ledger.listApprovals().filter((a) => a.sessionId === ws1.workSession.id)).toHaveLength(2);
 
       // Session 2 (different workSessionId): `mkdir` MUST prompt again, and approving with explicit `optionId: "allow_always"`
-      // ALSO populates Session 2's allowlist so the second `mkdir` auto-approves!
+      // binds only the first path, so a different destination must still prompt.
       const session2Scenario = [
         { stepId: "s2_mkdir_1", toolCall: { toolCallId: "n1", title: "mkdir /tmp/mori-s2-a", kind: "execute", rawInput: { command: "mkdir /tmp/mori-s2-a" } } },
         { stepId: "s2_mkdir_2", toolCall: { toolCallId: "n2", title: "mkdir /tmp/mori-s2-b", kind: "execute", rawInput: { command: "mkdir /tmp/mori-s2-b" } } },
@@ -611,10 +600,13 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
         body: JSON.stringify({ optionId: "allow_always" }),
       });
       expect(s2Approve.status).toBe(200);
+      const other = await waitFor(() => app.toolGateway.ledger.listApprovals("pending").find(a => a.sessionId === ws2.workSession.id));
+      expect(other.title).toContain("mori-s2-b");
+      await fetch(`${base}/api/inbox/${other.id}/reject`, { method: "POST", body: "{}" });
       await ws2.completion;
 
-      expect(app.toolGateway.ledger.listApprovals().filter((a) => a.sessionId === ws2.workSession.id)).toHaveLength(1);
-      expect(app.acpExecutor.getSessionAllowedKeys(ws2.workSession.id)).toContain("execute:mkdir");
+      expect(app.toolGateway.ledger.listApprovals().filter((a) => a.sessionId === ws2.workSession.id)).toHaveLength(2);
+      expect(app.acpExecutor.getSessionAllowedKeys(ws2.workSession.id)[0]).toMatch(/^execute:mkdir:[a-f0-9]{32}$/);
 
       // Cancel clears Session 1 allowlist; dispose clears Session 2 allowlist!
       app.acpExecutor.cancel(ws1.workSession.id);
@@ -789,6 +781,8 @@ describe("ACP Tool Execution Persistence — SQLite Ledger, Redaction, Live Upda
       // Verify SQLite persistence directly (zero duplicates!)
       const dbExecs = app.toolGateway.ledger.listExecutions(workSession.id, 50);
       expect(dbExecs).toHaveLength(5);
+      expect(dbExecs.filter(e => e.permissionMode === "provider_native")).toHaveLength(4);
+      expect(dbExecs.filter(e => e.permissionMode === "unobserved")).toHaveLength(1);
 
       // Verify HTTP GET /api/work/:id returns chronological order (oldest -> newest) + concrete args & bounded redacted results
       const res = await fetch(`${base}/api/work/${encodeURIComponent(workSession.id)}`);

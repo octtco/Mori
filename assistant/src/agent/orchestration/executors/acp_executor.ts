@@ -5,7 +5,7 @@ import {
   cleanupWorktreeIsolation, inspectWorktreeChanges, prepareWorktreeIsolation, type WorktreeHandle, type WorktreeSummary,
 } from "../../../kernel/process_control.ts";
 import { classifyLocalSensitivity, type SideEffectLedger } from "../../../kernel/tool_gateway.ts";
-import type { BudgetCapMode, ExecutionState, ExecutorCapabilities, ToolExecutionRecord, ToolExecutionStatus, TraceRootKind } from "../../../types.ts";
+import type { PermissionMode, BudgetCapMode, ExecutionState, ExecutorCapabilities, ToolExecutionRecord, ToolExecutionStatus, TraceRootKind } from "../../../types.ts";
 import type { ExternalExecutorUsage, TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
 import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import {
@@ -15,16 +15,18 @@ import {
   type AcpUsageMetrics,
 } from "./acp_client.ts";
 import {
-  classifyUnparsedAcpShellRisk, extractShellRedirectionTargets, extractUnparsedCommandFamilyKeys,
+  classifyAcpShellRisk, hasAcpEnvInjection, isHighConfidenceSecretFilePath, extractUnparsedCommandFamilyKeys,
   isVerifiedIsolatedWriteModeId, isVerifiedReadonlyModeId, selectNegotiatedAcpMode,
-  type AcpPermissionDecisionSource, type AcpShellRiskVerdict, type ExecutionBoundary, type ExecutionModeIntent,
+  type AcpPermissionDecisionSource, type ExecutionBoundary, type ExecutionModeIntent,
 } from "../../execution/execution_boundary.ts";
+import { isSensitiveLocalPath } from "../../tools/local_paths.ts";
+export { classifyAcpShellRisk, isHighConfidenceSecretFilePath } from "../../execution/execution_boundary.ts";
 import { deriveAcpExecutionOutcome } from "../../execution/outcome.ts";
 import { AcpFrameRecorder, type AcpRawFrameEvent } from "../../observability/acp_frame_recorder.ts";
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
 import type { TraceStore } from "../../observability/trace_store.ts";
 import {
-  DEFAULT_TRUST_PROFILE, isHardRedLineAllowPattern, isPathInsideBaseDir, type PermissionPolicyManager, type TrustProfile,
+  decideIntent, type ActionIntent, DEFAULT_TRUST_PROFILE, isHardRedLineAllowPattern, isPathInsideBaseDir, type PermissionPolicyManager, type TrustProfile,
 } from "../../core/permission_policy.ts";
 import {
   ALL_ACP_AGENT_IDS, augmentAcpLaunchEnv, buildAcpLaunchSpec, createDefaultAcpAgentProfile, DEFAULT_ACP_NODE_ID,
@@ -153,6 +155,7 @@ interface PendingPermissionEntry {
   toolCallId?: string | null;
   options: AcpPermissionOption[];
   permissionFamilyKey: string | null;
+  intent: ActionIntent;
   resolve: (response: AcpPermissionResponse) => void;
   traceId?: string | null;
   spanId?: string | null;
@@ -161,19 +164,6 @@ interface PendingPermissionEntry {
   expiryTimer: ReturnType<typeof setTimeout> | null;
   acpRequestId?: string | number;
 }
-
-interface ParsedShellToken {
-  value: string;
-  wasQuoted: boolean;
-}
-
-interface ParsedShellSegment {
-  tokens: string[];
-  rawTokens: ParsedShellToken[];
-}
-
-const MAX_SAFE_SHELL_COMMAND_LENGTH = 2048;
-const MAX_SAFE_SHELL_SEGMENTS = 12;
 
 const SHELL_TOOL_KINDS = new Set(["execute", "shell", "terminal", "command"]);
 const SHELL_TOOL_NAMES = new Set([
@@ -197,6 +187,7 @@ const RAW_INPUT_COMMAND_KEYS = [
   "commandLine",
   "command_line",
   "cmd",
+  "argv",
   "shellCommand",
   "shell_command",
 ] as const;
@@ -222,6 +213,11 @@ const RAW_INPUT_PATH_KEYS = [
   "Path",
   "filePath",
   "file_path",
+  "file",
+  "filename",
+  "destination",
+  "source",
+  "targetPath",
   "AbsolutePath",
   "TargetFile",
   "SearchPath",
@@ -234,910 +230,17 @@ const RAW_INPUT_PATH_KEYS = [
   "working_directory",
 ] as const;
 
-const IFCONFIG_MUTATING_WORDS = new Set([
-  "up",
-  "down",
-  "inet",
-  "inet6",
-  "ether",
-  "lladdr",
-  "link",
-  "alias",
-  "-alias",
-  "delete",
-  "destroy",
-  "create",
-  "mtu",
-  "media",
-  "mediaopt",
-  "-mediaopt",
-  "promisc",
-  "-promisc",
-  "arp",
-  "-arp",
-  "netmask",
-  "broadcast",
-  "add",
-  "remove",
-  "metric",
-  "vlan",
-  "vlandev",
-  "tunnel",
-  "deletetunnel",
-  "bonddev",
-  "name",
-  "description",
-  "group",
-  "wol",
-  "-wol",
-  "tso",
-  "-tso",
-  "rxcsum",
-  "-rxcsum",
-  "txcsum",
-  "-txcsum",
-]);
-
-const NON_GENERALIZABLE_BINARIES = new Set([
-  "sh",
-  "bash",
-  "zsh",
-  "dash",
-  "ksh",
-  "fish",
-  "csh",
-  "tcsh",
-  "eval",
-  "exec",
-  "source",
-  ".",
-  "sudo",
-  "su",
-  "doas",
-  "pkexec",
-  "xargs",
-  "env",
-  "nohup",
-  "osascript",
-]);
-
-const INLINE_CODE_INTERPRETERS = new Set([
-  "python",
-  "python3",
-  "node",
-  "bun",
-  "ruby",
-  "perl",
-  "php",
-  "lua",
-]);
-
-const MULTI_SUBCOMMAND_BINARIES = new Set([
-  "git",
-  "docker",
-  "kubectl",
-  "brew",
-  "npm",
-  "pnpm",
-  "yarn",
-  "bun",
-  "cargo",
-  "go",
-  "swift",
-  "xcodebuild",
-  "diskutil",
-  "launchctl",
-  "defaults",
-  "pmset",
-  "scutil",
-  "networksetup",
-  "systemctl",
-  "gh",
-  "aws",
-  "gcloud",
-  "uv",
-  "pip",
-  "pip3",
-  "pod",
-  "fastlane",
-]);
-
-/** High-confidence secret paths (used to guard even `read`/`search` auto-approval). */
-export function isHighConfidenceSecretFilePath(rawPath: string): boolean {
-  const p = rawPath.trim();
-  if (!p) return false;
-  if (/(?:^|[\\/])\.env(?:\.[A-Za-z0-9_.-]+)?$/i.test(p)) return true;
-  if (/(?:^|[\\/])\.(?:ssh|gnupg|gpg|aws|kube|netrc|npmrc|pypirc|git-credentials|pgpass|my\.cnf)(?:$|[\\/])/i.test(p)) {
-    return true;
-  }
-  if (/^\/(?:private\/)?etc\/(?:shadow|gshadow|master\.passwd|sudoers)(?:$|[\\/])/i.test(p)) return true;
-  if (
-    /(?:^|[\\/\s"'=])(?:library[\\/])?keychains?(?:$|[\\/\s"'])|(?:^|[\\/\s"'=])[^\s/\\"']*\.keychain(?:-db)?(?:$|[\\/\s"'])|\bsecurity\s+(?:find-(?:generic|internet)-password|find-key|find-certificate|dump-keychain|unlock-keychain|delete-(?:generic|internet)-password|add-(?:generic|internet)-password|set-keychain|export|import|show-keychain)\b|cookies\.sqlite|login data|personal-agent-relay/i.test(p)
-  ) {
-    return true;
-  }
-  if (/(?:^|[\\/])(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys)(?:\.[A-Za-z0-9_-]+)?$/i.test(p)) return true;
-  if (/\.(?:pem|key|p12|pfx|jks|keystore|kdbx|token|secret|secrets)$/i.test(p)) return true;
-  if (/(?:^|[\\/])credentials?(?:\.[A-Za-z0-9_-]+)?$/i.test(p)) return true;
-  return false;
-}
-
-/** Conservative secret path/filename guard for shell file-reading tools (`cat`, `head`, `tail`, etc.). */
-function hasSensitivePathArg(arg: string): boolean {
-  const trimmed = arg.trim();
-  if (!trimmed) return false;
-  if (isHighConfidenceSecretFilePath(trimmed)) return true;
-  if (/(?:^|[\\/])\.env(?:$|[\\/.])/i.test(trimmed)) return true;
-  if (/(?:^|[\\/])\.(?:bash_history|zsh_history|docker)(?:$|[\\/])/i.test(trimmed)) return true;
-  if (/(?:^|[\\/._-])(?:secret|secrets|token|tokens|apikey|api_key|api-key|private_key|private-key|access_key|access-key|auth_key|auth-key|passwd|password|passwords|shadow|keystore|keyfile|credential|credentials)(?:$|[\\/._-])/i.test(trimmed)) {
-    return true;
-  }
-  if (/(?:^|[\\/._-])keys?(?:$|[\\/._-])/i.test(trimmed)) return true;
-  return false;
-}
-
-/** Sensitive file-target check for search commands (`grep`/`rg`) so patterns like `grep token src/app.ts` still work. */
-function hasSensitiveSearchTargetArg(arg: string): boolean {
-  const trimmed = arg.trim();
-  if (!trimmed) return false;
-  if (isHighConfidenceSecretFilePath(trimmed)) return true;
-  if ((trimmed.includes("/") || trimmed.includes("\\") || trimmed.startsWith("~") || trimmed.startsWith(".")) && hasSensitivePathArg(trimmed)) {
-    return true;
-  }
-  return false;
-}
-
-function hasGlobMeta(arg: string): boolean {
-  return /[*?[\]]/.test(arg);
-}
-
-/** Allows bare binary names or standard trusted POSIX/Homebrew binary directories (never relative `./foo` or `/tmp/foo`). */
-function extractTrustedBinaryName(token: string): string | null {
-  if (!token || token.includes("..")) return null;
-  if (!token.includes("/")) {
-    return /^[A-Za-z0-9._-]+$/.test(token) ? token : null;
-  }
-  const match = /^\/(?:bin|sbin|usr\/bin|usr\/sbin|usr\/local\/bin|opt\/homebrew\/bin)\/([A-Za-z0-9._-]+)$/.exec(token);
-  return match ? match[1]! : null;
-}
-
-/**
- * Conservative, zero-dependency POSIX shell pipeline parser for permission auditing.
- * Immediately rejects control chars/newlines, unclosed quotes, redirections (`>`, `<`),
- * command substitutions (`` ` ``, `$(`, `${`, unquoted/double-quoted `$`), subshells `( )`,
- * unquoted braces `{ }`, unquoted backslashes, background `&`, and empty/trailing pipeline segments.
- * Allows safe segment chaining via `|`, `&&`, `||`, `;` so every segment is validated independently.
- */
-function parseSafeShellPipeline(command: string): ParsedShellSegment[] | null {
-  if (!command || typeof command !== "string") return null;
-  // Reject newlines, carriage returns, NUL, and other control chars (except space and tab).
-  if (/[\r\n\0\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(command)) return null;
-  const trimmed = command.trim();
-  if (!trimmed || trimmed.length > MAX_SAFE_SHELL_COMMAND_LENGTH) return null;
-
-  const segments: ParsedShellSegment[] = [];
-  let currentTokens: ParsedShellToken[] = [];
-  let buf = "";
-  let hasToken = false;
-  let tokenWasQuoted = false;
-  let quote: "'" | '"' | null = null;
-
-  const flushToken = (): void => {
-    if (!hasToken) return;
-    currentTokens.push({ value: buf, wasQuoted: tokenWasQuoted });
-    buf = "";
-    hasToken = false;
-    tokenWasQuoted = false;
-  };
-
-  const flushSegment = (): boolean => {
-    flushToken();
-    if (currentTokens.length === 0) return false;
-    segments.push({
-      tokens: currentTokens.map((t) => t.value),
-      rawTokens: currentTokens,
-    });
-    currentTokens = [];
-    return true;
-  };
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]!;
-
-    if (quote === "'") {
-      if (ch === "'") {
-        quote = null;
-      } else if (ch === "`") {
-        return null;
-      } else {
-        buf += ch;
-        hasToken = true;
-      }
-      continue;
-    }
-
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null;
-      } else if (ch === "$" || ch === "`") {
-        return null;
-      } else if (ch === "\\") {
-        if (i + 1 >= trimmed.length) return null;
-        const next = trimmed[i + 1]!;
-        if (next === "$" || next === "`") return null;
-        if (next === '"' || next === "\\") {
-          buf += next;
-        } else {
-          buf += `\\${next}`;
-        }
-        hasToken = true;
-        i += 1;
-      } else {
-        buf += ch;
-        hasToken = true;
-      }
-      continue;
-    }
-
-    // Unquoted mode
-    if (ch === " " || ch === "\t") {
-      flushToken();
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      hasToken = true;
-      tokenWasQuoted = true;
-      continue;
-    }
-
-    // POSIX escaped literal parentheses `\(` / `\)` (e.g. `find dir \( -name "*.ts" -o -name "*.json" \)`)
-    // are strictly literal single-char arguments, NEVER subshells.
-    if (ch === "\\" && (trimmed[i + 1] === "(" || trimmed[i + 1] === ")")) {
-      buf += trimmed[i + 1]!;
-      hasToken = true;
-      i += 1;
-      continue;
-    }
-
-    // Dangerous unquoted metacharacters / redirections / substitutions / subshells / escapes
-    if (
-      ch === ">"
-      || ch === "<"
-      || ch === "`"
-      || ch === "$"
-      || ch === "("
-      || ch === ")"
-      || ch === "{"
-      || ch === "}"
-      || ch === "\\"
-    ) {
-      return null;
-    }
-    if ((ch === "#" || ch === "!") && !hasToken) {
-      return null;
-    }
-
-    if (ch === ";") {
-      if (!flushSegment()) return null;
-      continue;
-    }
-    if (ch === "|") {
-      if (!flushSegment()) return null;
-      const next = trimmed[i + 1];
-      if (next === "|") {
-        i += 1;
-      } else if (next === "&") {
-        return null;
-      }
-      continue;
-    }
-    if (ch === "&") {
-      if (trimmed[i + 1] === "&") {
-        if (!flushSegment()) return null;
-        i += 1;
-        continue;
-      }
-      return null;
-    }
-
-    buf += ch;
-    hasToken = true;
-  }
-
-  if (quote !== null) return null;
-  if (!flushSegment()) return null;
-  if (segments.length === 0 || segments.length > MAX_SAFE_SHELL_SEGMENTS) return null;
-  return segments;
-}
-
-function isSafeSedArgs(args: readonly string[]): boolean {
-  let expectScript = false;
-  let hasExplicitScriptFlag = false;
-  let positionalIndex = 0;
-
-  const isSafeSedScript = (script: string): boolean => {
-    // Reject GNU `e` command or file-write `w`/`W` commands or `s/.../.../e` or `s/.../.../w` flags.
-    if (/(?:^|[;\n])\s*(?:\d+|\$|\/[^/]*\/)?(?:,\s*(?:\d+|\$|\/[^/]*\/))?\s*[wW]\s+\S/.test(script)) return false;
-    if (/(?:^|[;\n])\s*(?:\d+|\$|\/[^/]*\/)?\s*e(?:\s|$|;)/.test(script)) return false;
-    if (/s([^\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z0-9]*[ewEW]/.test(script)) return false;
-    return true;
-  };
-
-  for (const arg of args) {
-    if (expectScript) {
-      if (!isSafeSedScript(arg)) return false;
-      expectScript = false;
-      continue;
-    }
-    if (arg === "--in-place" || arg.startsWith("--in-place=") || arg === "-i" || arg.startsWith("-i") || arg === "-I" || arg.startsWith("-I")) {
-      return false;
-    }
-    if (arg === "-f" || arg.startsWith("-f") || arg === "--file" || arg.startsWith("--file=")) {
-      return false;
-    }
-    if (arg === "-e" || arg === "--expression") {
-      hasExplicitScriptFlag = true;
-      expectScript = true;
-      continue;
-    }
-    if (arg.startsWith("-e") && arg.length > 2) {
-      hasExplicitScriptFlag = true;
-      if (!isSafeSedScript(arg.slice(2))) return false;
-      continue;
-    }
-    if (arg.startsWith("--expression=")) {
-      hasExplicitScriptFlag = true;
-      if (!isSafeSedScript(arg.slice("--expression=".length))) return false;
-      continue;
-    }
-    if (arg.startsWith("-") && arg !== "-" && !arg.startsWith("--")) {
-      const flags = arg.slice(1);
-      if (/[iIf]/.test(flags)) return false;
-      if (!/^[nErglp]+$/.test(flags)) return false;
-      continue;
-    }
-    if (arg.startsWith("--")) {
-      if (!["--quiet", "--silent", "--regexp-extended", "--posix", "--unbuffered"].includes(arg)) return false;
-      continue;
-    }
-    if (!hasExplicitScriptFlag && positionalIndex === 0) {
-      if (!isSafeSedScript(arg)) return false;
-    } else if (hasSensitivePathArg(arg)) {
-      return false;
-    }
-    positionalIndex += 1;
-  }
-
-  return !expectScript && (hasExplicitScriptFlag || positionalIndex >= 1);
-}
-
-function isSafeAwkArgs(args: readonly string[]): boolean {
-  let expectValueFlag = false;
-  let sawProgram = false;
-
-  const isSafeAwkProgram = (prog: string): boolean => {
-    if (/\bsystem\s*\(/.test(prog)) return false;
-    if (/\bgetline\b/.test(prog)) return false;
-    if (/\bclose\s*\(/.test(prog)) return false;
-    if (/>>/.test(prog)) return false;
-    // Reject single `|` (pipe to external command) while preserving logical OR `||`.
-    if (/(?<!\|)\|(?!\|)/.test(prog)) return false;
-    // Reject output redirection after print/printf or into a string/path literal while preserving numeric comparisons like `$2 > 10`.
-    if (/\bprintf?\b[^;}\n]*>/.test(prog)) return false;
-    if (/>\s*["'/~]/.test(prog)) return false;
-    return true;
-  };
-
-  for (const arg of args) {
-    if (expectValueFlag) {
-      expectValueFlag = false;
-      continue;
-    }
-    if (arg === "-F" || arg === "-v") {
-      expectValueFlag = true;
-      continue;
-    }
-    if (arg.startsWith("-F") || arg.startsWith("-v")) {
-      continue;
-    }
-    if (arg.startsWith("-") && arg !== "-") {
-      // Reject `-f` (external script), `-i` (in-place/include), `-l`/`--load`, `-o`, `-E`, etc.
-      return false;
-    }
-    if (!sawProgram) {
-      if (!isSafeAwkProgram(arg)) return false;
-      sawProgram = true;
-    } else if (hasSensitivePathArg(arg)) {
-      return false;
-    }
-  }
-  return !expectValueFlag && sawProgram;
-}
-
-function isSafeCurlArgs(args: readonly string[]): boolean {
-  const allowedBoolShort = new Set(["I", "s", "S", "L", "f", "v", "i", "4", "6", "G", "k", "g", "N"]);
-  const allowedLongBool = new Set([
-    "--head",
-    "--silent",
-    "--show-error",
-    "--location",
-    "--fail",
-    "--verbose",
-    "--include",
-    "--ipv4",
-    "--ipv6",
-    "--http1.1",
-    "--http2",
-    "--get",
-    "--no-progress-meter",
-  ]);
-  const allowedNumericLong = new Set(["--max-time", "--connect-timeout", "--retry", "--max-redirs"]);
-
-  let urlCount = 0;
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
-    if (arg === "--") continue;
-    if (!arg.startsWith("-")) {
-      if (!/^https?:\/\/\S+$/i.test(arg)) return false;
-      urlCount += 1;
-      continue;
-    }
-    if (allowedLongBool.has(arg)) continue;
-
-    if (arg === "-X" || arg === "--request") {
-      const method = args[i + 1]?.toUpperCase();
-      if (method !== "GET" && method !== "HEAD") return false;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--request=")) {
-      const method = arg.slice("--request=".length).toUpperCase();
-      if (method !== "GET" && method !== "HEAD") return false;
-      continue;
-    }
-    if (arg.startsWith("-X") && arg.length > 2) {
-      const method = arg.slice(2).toUpperCase();
-      if (method !== "GET" && method !== "HEAD") return false;
-      continue;
-    }
-
-    if (arg === "-o" || arg === "--output") {
-      if (args[i + 1] !== "/dev/null") return false;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--output=")) {
-      if (arg.slice("--output=".length) !== "/dev/null") return false;
-      continue;
-    }
-
-    if (arg === "-w" || arg === "--write-out") {
-      const val = args[i + 1];
-      if (!val || val.startsWith("@")) return false;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--write-out=")) {
-      const val = arg.slice("--write-out=".length);
-      if (!val || val.startsWith("@")) return false;
-      continue;
-    }
-
-    if (arg === "-m" || allowedNumericLong.has(arg)) {
-      const val = args[i + 1];
-      if (!val || !/^\d+(?:\.\d+)?$/.test(val)) return false;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--max-time=") || arg.startsWith("--connect-timeout=")) {
-      const val = arg.slice(arg.indexOf("=") + 1);
-      if (!/^\d+(?:\.\d+)?$/.test(val)) return false;
-      continue;
-    }
-
-    if (arg === "-A" || arg === "--user-agent") {
-      const val = args[i + 1];
-      if (!val || val.startsWith("@")) return false;
-      i += 1;
-      continue;
-    }
-
-    // Combined short flags like `-sS`, `-fsSL`, `-sSo /dev/null`, `-sSw "%{http_code}"`
-    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length >= 2) {
-      const cluster = arg.slice(1);
-      for (let j = 0; j < cluster.length; j += 1) {
-        const flag = cluster[j]!;
-        if (allowedBoolShort.has(flag)) continue;
-        const remainder = cluster.slice(j + 1);
-        if (flag === "o") {
-          const target = remainder || args[i + 1];
-          if (target !== "/dev/null") return false;
-          if (!remainder) i += 1;
-          break;
-        }
-        if (flag === "w") {
-          const fmt = remainder || args[i + 1];
-          if (!fmt || fmt.startsWith("@")) return false;
-          if (!remainder) i += 1;
-          break;
-        }
-        if (flag === "m") {
-          const num = remainder || args[i + 1];
-          if (!num || !/^\d+(?:\.\d+)?$/.test(num)) return false;
-          if (!remainder) i += 1;
-          break;
-        }
-        return false;
-      }
-      continue;
-    }
-
-    return false;
-  }
-  return urlCount >= 1;
-}
-
-function isSafeGitArgs(args: readonly string[]): boolean {
-  let idx = 0;
-  // Allow only strictly read-only global options (`-C <dir>`, `--no-pager`); reject `-c`, `--exec-path`, etc.
-  while (idx < args.length) {
-    const cur = args[idx]!;
-    if (cur === "--version" || cur === "-v") {
-      return args.length === 1;
-    }
-    if (cur === "--no-pager") {
-      idx += 1;
-      continue;
-    }
-    if (cur === "-C") {
-      if (idx + 1 >= args.length || hasSensitivePathArg(args[idx + 1]!)) return false;
-      idx += 2;
-      continue;
-    }
-    if (cur.startsWith("-")) return false;
-    break;
-  }
-
-  const sub = args[idx];
-  if (!sub) return false;
-  const rest = args.slice(idx + 1);
-
-  if (sub === "status" || sub === "rev-parse") {
-    return !rest.some((a) => hasSensitivePathArg(a));
-  }
-  if (sub === "log" || sub === "diff" || sub === "show") {
-    for (const a of rest) {
-      if (a === "--ext-diff" || a === "--output" || a.startsWith("--output=")) return false;
-      if (hasSensitivePathArg(a)) return false;
-    }
-    return true;
-  }
-  if (sub === "branch") {
-    let sawListMode = false;
-    let expectFlagValue = false;
-    for (const a of rest) {
-      if (expectFlagValue) {
-        expectFlagValue = false;
-        continue;
-      }
-      if (
-        a === "-d" || a === "-D" || a === "-m" || a === "-M" || a === "-c" || a === "-C"
-        || a === "-f" || a === "-u" || a === "--delete" || a === "--move" || a === "--copy"
-        || a === "--force" || a === "--set-upstream-to" || a.startsWith("--set-upstream-to=")
-        || a === "--unset-upstream" || a === "--edit-description" || a === "--create-reflog"
-      ) {
-        return false;
-      }
-      if (a === "-l" || a === "--list") {
-        sawListMode = true;
-        continue;
-      }
-      if (a === "--contains" || a === "--no-contains" || a === "--merged" || a === "--no-merged" || a === "--sort" || a === "--format") {
-        expectFlagValue = true;
-        continue;
-      }
-      if (a.startsWith("-")) {
-        if (a.startsWith("--")) {
-          if (
-            a === "--all" || a === "--remotes" || a === "--verbose" || a === "--show-current"
-            || a === "--color" || a === "--no-color" || a === "--abbrev" || a === "--no-abbrev"
-            || a.startsWith("--sort=") || a.startsWith("--format=") || a.startsWith("--contains=")
-            || a.startsWith("--merged=") || a.startsWith("--no-merged=") || a.startsWith("--color=")
-          ) {
-            continue;
-          }
-          return false;
-        }
-        // Short flag bundle: only read-only listing letters (`a`, `r`, `v`, `l`, `q`).
-        if (!/^-[arvlq]+$/.test(a)) return false;
-        if (a.includes("l")) sawListMode = true;
-        continue;
-      }
-      // Positional arg is only safe in explicit `-l` / `--list` filter mode; otherwise `git branch <name>` creates a branch!
-      if (!sawListMode) return false;
-    }
-    return !expectFlagValue;
-  }
-  if (sub === "remote") {
-    if (rest.length === 0) return true;
-    if (rest.length === 1 && (rest[0] === "-v" || rest[0] === "--verbose")) return true;
-    if (rest.length === 2 && (rest[0] === "show" || rest[0] === "get-url") && /^[A-Za-z0-9._-]+$/.test(rest[1]!)) {
-      return true;
-    }
-    return false;
-  }
-  if (sub === "tag") {
-    if (rest.length === 0) return true;
-    let sawList = false;
-    for (const a of rest) {
-      if (a === "-l" || a === "--list") {
-        sawList = true;
-        continue;
-      }
-      if (a === "-n" || /^-\d+$/.test(a) || a.startsWith("--sort=") || a === "--merged" || a === "--no-merged" || a === "--contains") {
-        continue;
-      }
-      if (a.startsWith("-")) return false;
-      if (!sawList) return false;
-    }
-    return sawList;
-  }
-  return false;
-}
-
-function isSafeReadOnlySegment(segment: ParsedShellSegment): boolean {
-  const [rawCmd, ...args] = segment.tokens;
-  if (!rawCmd) return false;
-  // Reject inline env assignments (`FOO=bar cmd`) or untrusted relative/tmp binary paths.
-  if (rawCmd.includes("=")) return false;
-  const bin = extractTrustedBinaryName(rawCmd);
-  if (!bin) return false;
-
-  switch (bin) {
-    // Strictly read-only macOS / POSIX diagnostics
-    case "vm_stat":
-      return args.every((a) => a === "-c" || /^\d+$/.test(a));
-    case "df":
-    case "du":
-    case "iostat":
-    case "ps":
-    case "lsof":
-    case "netstat":
-    case "traceroute":
-    case "traceroute6":
-      return !args.some((a) => hasSensitivePathArg(a));
-    case "uptime":
-    case "whoami":
-      return args.length === 0;
-    case "pwd":
-      return args.every((a) => a === "-L" || a === "-P");
-    case "uname":
-      return args.every((a) => /^-[asnrvmpio]+$/.test(a));
-    case "sw_vers":
-      return args.every((a) => ["-productName", "-productVersion", "-productVersionExtra", "-buildVersion"].includes(a));
-    case "hostname":
-      // Reject positional args since `hostname <new>` mutates hostname!
-      return args.every((a) => a === "-s" || a === "-f" || a === "-d");
-    case "id":
-      return args.every((a) => /^-[ugGnPrapF]+$/.test(a) || /^[A-Za-z0-9._-]+$/.test(a));
-    case "date": {
-      let expectVal = false;
-      for (const a of args) {
-        if (expectVal) { expectVal = false; continue; }
-        if (a === "-r") { expectVal = true; continue; }
-        if (a === "-u" || a === "-R" || a === "-j" || a === "-I" || /^--iso-8601(?:=\w+)?$/.test(a) || /^-I\w*$/.test(a)) {
-          continue;
-        }
-        if (a.startsWith("+")) continue;
-        return false;
-      }
-      return !expectVal;
-    }
-    case "memory_pressure":
-      // Reject `-l`, `-p`, `-S`, `-w`, or numeric pages which allocate memory / simulate pressure!
-      return args.length === 0 || (args.length === 1 && args[0] === "-Q");
-    case "top":
-      // Require `-l` (macOS bounded logging sample mode) so `top` never hangs interactively.
-      return args.some((a) => a === "-l" || /^-l\d+$/.test(a));
-    case "sysctl":
-      for (const a of args) {
-        if (a.includes("=")) return false;
-        if (a === "-w" || a === "-f" || a === "--write" || a === "--load") return false;
-        if (a.startsWith("-") && !a.startsWith("--") && /[wf]/.test(a.slice(1))) return false;
-      }
-      return args.length >= 1;
-    case "pmset":
-      if (args.length < 1 || args.length > 2 || args[0] !== "-g") return false;
-      return args.length === 1 || /^[a-zA-Z0-9_-]+$/.test(args[1]!);
-    case "ifconfig": {
-      let positionalCount = 0;
-      for (const a of args) {
-        if (IFCONFIG_MUTATING_WORDS.has(a.toLowerCase())) return false;
-        if (a.startsWith("-")) {
-          if (!/^-[aludvmLr]+$/.test(a)) return false;
-          continue;
-        }
-        positionalCount += 1;
-        if (positionalCount > 1) return false;
-        if (!/^[A-Za-z][A-Za-z0-9._-]{0,31}$/.test(a)) return false;
-      }
-      return true;
-    }
-    case "scutil":
-      if (args.length === 1 && (args[0] === "--nwi" || args[0] === "--dns" || args[0] === "--proxy")) return true;
-      if (args.length === 2 && args[0] === "--get" && /^[A-Za-z0-9._-]+$/.test(args[1]!)) return true;
-      return false;
-    case "system_profiler":
-      return !args.some((a) => hasSensitivePathArg(a));
-    case "diskutil":
-      if (args[0] === "list" || args[0] === "info") return !args.some((a) => hasSensitivePathArg(a));
-      if (args[0] === "apfs" && args[1] === "list") return !args.some((a) => hasSensitivePathArg(a));
-      return false;
-    case "launchctl":
-      return args.length >= 1 && args.length <= 2 && args[0] === "list"
-        && (args.length === 1 || /^[A-Za-z0-9._-]+$/.test(args[1]!));
-    case "defaults":
-      return args.length >= 1 && args[0] === "read" && !args.some((a) => hasSensitivePathArg(a));
-    case "networksetup":
-      return args.length >= 1
-        && /^-(?:list|get)[a-zA-Z]+$/.test(args[0]!)
-        && args.slice(1).every((a) => !a.startsWith("-") && !hasSensitivePathArg(a));
-    case "which":
-    case "type":
-      return args.length >= 1 && args.every((a) => a === "-a" || a === "-s" || a === "-p" || a === "-t" || /^[A-Za-z0-9._/-]+$/.test(a));
-    case "file":
-    case "stat":
-    case "wc":
-      return !args.some((a) => a === "--files0-from" || a.startsWith("--files0-from=") || hasSensitivePathArg(a));
-    case "ls":
-      return !args.some((a) => hasSensitivePathArg(a));
-    case "cat":
-    case "head":
-      return args.every((a) => a.startsWith("-") || (!hasSensitivePathArg(a) && !hasGlobMeta(a)));
-    case "tail":
-      for (const a of args) {
-        if (a === "-f" || a === "-F" || a === "--follow" || a.startsWith("--follow=")) return false;
-        if (a.startsWith("-") && !a.startsWith("--") && /[fF]/.test(a.slice(1))) return false;
-        if (!a.startsWith("-") && (hasSensitivePathArg(a) || hasGlobMeta(a))) return false;
-      }
-      return true;
-    case "grep":
-    case "egrep":
-    case "fgrep":
-    case "rg":
-      for (const a of args) {
-        if (a === "--pre" || a.startsWith("--pre=") || a === "--pre-glob" || a.startsWith("--pre-glob=")) return false;
-        if (!a.startsWith("-") && hasSensitiveSearchTargetArg(a)) return false;
-      }
-      return true;
-    case "awk":
-      return isSafeAwkArgs(args);
-    case "sed":
-      return isSafeSedArgs(args);
-    case "sort":
-      for (const a of args) {
-        if (
-          a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output=")
-          || a === "--compress-program" || a.startsWith("--compress-program=")
-        ) {
-          return false;
-        }
-        if (!a.startsWith("-") && hasSensitivePathArg(a)) return false;
-      }
-      return true;
-    case "uniq": {
-      // `uniq input output` overwrites `output`; permit at most 1 non-flag file argument!
-      let files = 0;
-      let expectVal = false;
-      for (const a of args) {
-        if (expectVal) { expectVal = false; continue; }
-        if (a === "-f" || a === "-s" || a === "-w") { expectVal = true; continue; }
-        if (a.startsWith("-")) continue;
-        if (hasSensitivePathArg(a)) return false;
-        files += 1;
-        if (files > 1) return false;
-      }
-      return !expectVal;
-    }
-    case "cut":
-    case "tr":
-      return !args.some((a) => !a.startsWith("-") && hasSensitivePathArg(a));
-    case "find":
-      for (const a of args) {
-        const lower = a.toLowerCase();
-        if (
-          lower === "-delete" || lower === "-exec" || lower === "-execdir"
-          || lower === "-ok" || lower === "-okdir"
-          || lower === "-fls" || lower === "-fprint" || lower === "-fprint0" || lower === "-fprintf"
-        ) {
-          return false;
-        }
-        if (!a.startsWith("-") && hasSensitivePathArg(a)) return false;
-      }
-      return true;
-    case "ping":
-    case "ping6": {
-      let targetCount = 0;
-      let expectVal = false;
-      const valFlags = new Set(["-c", "-t", "-W", "-i", "-s", "-S", "-I", "-m", "-p", "-z", "-g", "-G", "-h", "-l", "-T", "-b"]);
-      for (const a of args) {
-        if (expectVal) { expectVal = false; continue; }
-        if (a === "-f" || a === "-A" || (a.startsWith("-") && !a.startsWith("--") && /[fA]/.test(a.slice(1)))) {
-          return false;
-        }
-        if (valFlags.has(a)) { expectVal = true; continue; }
-        if (a.startsWith("-")) continue;
-        targetCount += 1;
-      }
-      return !expectVal && targetCount >= 1;
-    }
-    case "dig":
-    case "host":
-    case "nslookup":
-      return args.length >= 1 && !args.some((a) => hasSensitivePathArg(a));
-    case "curl":
-      return isSafeCurlArgs(args);
-    case "git":
-      return isSafeGitArgs(args);
-    // Strict version / read-only tooling inspection
-    case "node":
-    case "bun":
-      return args.length === 1 && (args[0] === "--version" || args[0] === "-v");
-    case "python":
-    case "python3":
-      return args.length === 1 && (args[0] === "--version" || args[0] === "-V");
-    case "swift":
-      return args.length === 1 && args[0] === "--version";
-    case "rustc":
-    case "cargo":
-    case "npm":
-    case "pnpm":
-    case "uv":
-      return args.length === 1 && (args[0] === "--version" || args[0] === "-V" || args[0] === "-v");
-    case "go":
-      return args.length === 1 && args[0] === "version";
-    case "xcodebuild":
-      return args.length === 1 && args[0] === "-version";
-    case "docker":
-      if (args.length === 1 && (args[0] === "--version" || args[0] === "-v" || args[0] === "version")) return true;
-      if (args[0] === "info" || args[0] === "ps") return !args.some((a) => hasSensitivePathArg(a));
-      return false;
-    case "brew":
-      if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) return true;
-      if (args[0] === "list" || args[0] === "info" || args[0] === "outdated" || args[0] === "--prefix") {
-        return !args.some((a) => hasSensitivePathArg(a));
-      }
-      return false;
-    default:
-      return false;
-  }
-}
-
-/**
- * Strict, conservative, auditable classifier for read-only diagnostic shell commands.
- * Returns `true` ONLY when every chained/piped segment is provably read-only and free of
- * shell injection, redirections, command substitutions, secret-file access, or mutating flags.
- */
-export function isSafeReadOnlyShellCommand(command: string): boolean {
-  const segments = parseSafeShellPipeline(command);
-  if (!segments) return false;
-  return segments.every((seg) => isSafeReadOnlySegment(seg));
-}
-
 function serializeArgvForInspection(parts: readonly string[]): string | null {
   const serialized: string[] = [];
   for (const part of parts) {
     if (typeof part !== "string") return null;
-    if (/[\r\n\0`]/.test(part)) return null;
+    if (part.includes("\0")) return null;
     if (part === "") {
       serialized.push("''");
     } else if (/^[A-Za-z0-9._/:=@%+,-]+$/.test(part)) {
       serialized.push(part);
-    } else if (!part.includes("'")) {
-      serialized.push(`'${part}'`);
     } else {
-      return null;
+      serialized.push(`'${part.replaceAll("'", "'\\''")}'`);
     }
   }
   return serialized.join(" ");
@@ -1210,9 +313,9 @@ export function extractAcpPermissionCommand(req: AcpPermissionRequest): string |
 }
 
 function isShellPermissionRequest(req: AcpPermissionRequest): { isShell: boolean; toolKind: string; toolName: string } {
-  const toolKind = (req.toolCall?.kind || "execute").trim().toLowerCase();
+  const toolKind = req.toolCall?.kind?.trim().toLowerCase() || "other";
   const toolName = (req.toolCall?.name || "").trim().toLowerCase();
-  const isShell = SHELL_TOOL_KINDS.has(toolKind) || (toolKind === "other" && SHELL_TOOL_NAMES.has(toolName));
+  const isShell = SHELL_TOOL_KINDS.has(toolKind) || SHELL_TOOL_NAMES.has(toolName);
   return { isShell, toolKind, toolName };
 }
 
@@ -1232,160 +335,14 @@ function hasSecretTargetInReadRequest(req: AcpPermissionRequest): boolean {
   return false;
 }
 
-const SAFE_TEST_ENV_ASSIGNMENTS: Readonly<Record<string, RegExp>> = {
-  ASSISTANT_DISABLE_KEYCHAIN: /^(?:1|true)$/i,
-  ASSISTANT_HOST: /^(?:127\.0\.0\.1|localhost|::1)$/i,
-  ASSISTANT_PORT: /^[0-9]{1,5}$/,
-  NO_PROXY: /^[a-zA-Z0-9._:,*-]+$/,
-  no_proxy: /^[a-zA-Z0-9._:,*-]+$/,
-  NO_COLOR: /^(?:1|true)$/i,
-  CI: /^(?:1|true)$/i,
-  NODE_ENV: /^test$/i,
-  BUN_ENV: /^test$/i,
-  BUN_TEST_TIMEOUT: /^[0-9]{1,7}$/,
-  FORCE_COLOR: /^(?:0|1)$/i,
-  TZ: /^[A-Za-z0-9/_+-]{1,64}$/,
-  LANG: /^[A-Za-z0-9._-]{1,48}$/,
-  LC_ALL: /^[A-Za-z0-9._-]{1,48}$/,
-  LC_CTYPE: /^[A-Za-z0-9._-]{1,48}$/,
-  TERM: /^[A-Za-z0-9._-]{1,48}$/,
-  DEBUG: /^[A-Za-z0-9._,:/*-]{0,128}$/,
-  LOG_LEVEL: /^(?:trace|debug|info|warn|error|silent)$/i,
-  MORI_APPS_DIR: /^(?:none|[A-Za-z0-9._/-]{1,240})$/,
-};
-
-function isSafeLeadingTestEnvAssignment(token: string): boolean {
-  const eqIdx = token.indexOf("=");
-  if (eqIdx <= 0) return false;
-  const key = token.slice(0, eqIdx);
-  const val = token.slice(eqIdx + 1);
-  if (val.includes("..")) return false;
-  const re = SAFE_TEST_ENV_ASSIGNMENTS[key];
-  return Boolean(re && re.test(val));
-}
-
-function stripLeadingSafeTestEnvAssignments(tokens: readonly string[]): {
-  envAssignments: string[];
-  rest: string[];
-} {
-  let idx = 0;
-  while (idx < tokens.length && isSafeLeadingTestEnvAssignment(tokens[idx]!)) {
-    idx += 1;
-  }
-  return {
-    envAssignments: tokens.slice(0, idx),
-    rest: tokens.slice(idx),
-  };
-}
-
-function computeSegmentFamilyKey(segment: ParsedShellSegment): string | null {
-  const { rest } = stripLeadingSafeTestEnvAssignments(segment.tokens);
-  const [rawCmd, ...args] = rest;
-  if (!rawCmd || rawCmd.includes("=")) return null;
-  const bin = extractTrustedBinaryName(rawCmd);
-  if (!bin) return null;
-  const lowerBin = bin.toLowerCase();
-  if (NON_GENERALIZABLE_BINARIES.has(lowerBin)) return null;
-
-  if (INLINE_CODE_INTERPRETERS.has(lowerBin)) {
-    const hasInlineCodeFlag = args.some((a) =>
-      a === "-c" || a === "-e" || a === "--eval" || a === "-p" || a === "-r"
-      || (a.startsWith("-") && !a.startsWith("--") && /[ce]/.test(a.slice(1))),
-    );
-    if (hasInlineCodeFlag) return null;
-  }
-
-  if (MULTI_SUBCOMMAND_BINARIES.has(lowerBin)) {
-    let idx = 0;
-    while (idx < args.length) {
-      const a = args[idx]!;
-      if (lowerBin === "git" && a === "-C") {
-        idx += 2;
-        continue;
-      }
-      if (lowerBin === "git" && a === "-c") return null;
-      if (a.startsWith("-")) {
-        idx += 1;
-        continue;
-      }
-      if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(a)) {
-        return `execute:${lowerBin}:${a.toLowerCase()}`;
-      }
-      return null;
-    }
-    return null;
-  }
-
-  return `execute:${lowerBin}`;
-}
-
-/**
- * Computes a conservative per-work-session permission family key (`(toolKind, commandBase)` or
- * `(toolKind, toolName)`) for "Allow Similar" memory. Returns `null` when a request cannot be
- * safely generalized (e.g. shell redirections/substitutions, meta-shells, multi-mutation chains,
- * or sensitive secret file reads).
- */
-export function computeAcpPermissionFamilyKey(req: AcpPermissionRequest): string | null {
+export function computeAcpPermissionFamilyKey(req: AcpPermissionRequest, level?: ReturnType<typeof classifyAcpShellRisk>["level"]): string | null {
   const { isShell, toolKind, toolName } = isShellPermissionRequest(req);
-  if (toolKind === "read" || toolKind === "search") {
-    // Only reaches manual approval when targeting a high-confidence secret file; never generalize.
-    return null;
-  }
-  if (isShell) {
-    const cmd = extractAcpPermissionCommand(req);
-    if (!cmd) return null;
-    const segments = parseSafeShellPipeline(cmd);
-    if (!segments) return null;
-    const nonReadOnlyKeys = new Set<string>();
-    for (const seg of segments) {
-      if (isSafeReadOnlySegment(seg)) continue;
-      const key = computeSegmentFamilyKey(seg);
-      if (!key) return null;
-      nonReadOnlyKeys.add(key);
-    }
-    if (nonReadOnlyKeys.size !== 1) return null;
-    return Array.from(nonReadOnlyKeys)[0]!;
-  }
-  const safeName = toolName.replace(/[^a-z0-9._-]/g, "") || "default";
-  return `${toolKind}:${safeName}`;
-}
-
-function isCommandAllowedBySessionKeys(command: string | null, allowedKeys: ReadonlySet<string>): boolean {
-  if (!command || allowedKeys.size === 0) return false;
-  const segments = parseSafeShellPipeline(command);
-  if (!segments) return false;
-  return segments.every((seg) => {
-    if (isSafeReadOnlySegment(seg)) return true;
-    const key = computeSegmentFamilyKey(seg);
-    return key !== null && allowedKeys.has(key);
-  });
-}
-
-function evaluateAcpAutoApprovePolicy(req: AcpPermissionRequest): {
-  autoApproved: boolean;
-  extractedCommand: string | null;
-  isShell: boolean;
-  toolKind: string;
-} {
-  const { isShell, toolKind } = isShellPermissionRequest(req);
-  if (toolKind === "read" || toolKind === "search" || toolKind === "think") {
-    return {
-      autoApproved: !hasSecretTargetInReadRequest(req),
-      extractedCommand: null,
-      isShell: false,
-      toolKind,
-    };
-  }
-  if (isShell) {
-    const extractedCommand = extractAcpPermissionCommand(req);
-    return {
-      autoApproved: extractedCommand !== null && isSafeReadOnlyShellCommand(extractedCommand),
-      extractedCommand,
-      isShell: true,
-      toolKind,
-    };
-  }
-  return { autoApproved: false, extractedCommand: null, isShell: false, toolKind };
+  if (!isShell) return toolKind === "other" && /^[a-z0-9._-]+$/.test(toolName) ? `other:${toolName}` : null;
+  const command = extractAcpPermissionCommand(req);
+  if (!command || /[;&|<>$`()\r\n\\]/.test(command) || (level ?? classifyAcpShellRisk(command).level) !== "unknown_syntax") return null;
+  const keys = extractUnparsedCommandFamilyKeys(command);
+  return keys.find(k => /^execute:(?:git|bun|npm|pnpm|yarn|cargo|go|swift):[a-z0-9._-]+$/.test(k))
+    ?? (keys[0] === "execute:mkdir" ? keys[0] : null);
 }
 
 const EDIT_TOOL_KINDS = new Set(["edit", "write", "create"]);
@@ -1402,17 +359,6 @@ const EDIT_TOOL_NAMES = new Set([
 const DELETE_TOOL_KINDS = new Set(["delete", "remove"]);
 const DELETE_TOOL_NAME_RE = /(?:^|[_-])(?:delete|remove|rm|unlink|purge|destroy|drop|erase)(?:$|[_-])/i;
 
-const SAFE_DEV_SCRIPT_RE = /^(?:test|verify|lint|typecheck|check|build|compile|format|fmt|dev|preview|start|clean:build)(?:[:._-][a-z0-9._-]+)?$/i;
-const SAFE_VERIFY_SCRIPT_RE = /^(?:\.\/)?(?:assistant\/)?scripts\/verify\.ts$/;
-const SAFE_DEV_TOOL_BINS = new Set(["tsc", "eslint", "prettier", "biome", "oxlint", "vitest", "jest", "pytest", "mypy", "ruff"]);
-
-const HARD_RED_LINE_SHELL_BINS = new Set([
-  "rm", "rmdir", "unlink", "srm", "shred", "dd", "mkfs", "fdisk", "truncate",
-  "sudo", "su", "doas", "pkexec", "shutdown", "reboot", "halt", "poweroff",
-  "chmod", "chown", "kill", "killall", "pkill",
-  "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "eval", "exec", "osascript",
-]);
-
 function extractRequestPaths(req: AcpPermissionRequest): string[] {
   const paths: string[] = [];
   for (const loc of req.toolCall?.locations ?? []) {
@@ -1428,229 +374,11 @@ function extractRequestPaths(req: AcpPermissionRequest): string[] {
   return paths;
 }
 
-/**
- * Strips ONLY strictly harmless stderr/dev-null redirections (`2>&1`, `2>/dev/null`, `>/dev/null`, `1>/dev/null`)
- * outside quotes so balanced dev/diagnostic commands like `bun test 2>&1 | tail -n 20` parse cleanly,
- * while leaving all other redirections intact to be rejected by `parseSafeShellPipeline`.
- */
-function stripHarmlessDevNullRedirects(command: string): string {
-  let out = "";
-  let quote: "'" | '"' | null = null;
-  let i = 0;
-  while (i < command.length) {
-    const ch = command[i]!;
-    if (quote) {
-      out += ch;
-      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
-        i += 1;
-        out += command[i]!;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    const rest = command.slice(i);
-    const match = /^(?:2>&1|[12]?>\s*\/dev\/null)(?=$|[\s;|&])/.exec(rest);
-    if (match && (i === 0 || /[\s;|&]/.test(command[i - 1]!))) {
-      i += match[0].length;
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out.trim();
-}
-
-function isSafeBalancedDevSegment(segment: ParsedShellSegment): boolean {
-  const { rest } = stripLeadingSafeTestEnvAssignments(segment.tokens);
-  const [rawCmd, ...args] = rest;
-  if (!rawCmd || rawCmd.includes("=")) return false;
-  const bin = extractTrustedBinaryName(rawCmd);
-  if (!bin) return false;
-  if (args.some((a) => hasSensitivePathArg(a))) return false;
-  const lowerBin = bin.toLowerCase();
-
-  switch (lowerBin) {
-    case "bun": {
-      if (args[0] === "test") return true;
-      if (args[0] === "run" && args[1] && (SAFE_DEV_SCRIPT_RE.test(args[1]) || SAFE_VERIFY_SCRIPT_RE.test(args[1]))) return true;
-      if (args[0] && SAFE_VERIFY_SCRIPT_RE.test(args[0]) && args.slice(1).every((a) => /^--only=(?:typecheck|lint|test|swift)$/.test(a))) return true;
-      if ((args[0] === "x" || args[0] === "--bun") && args[1] && SAFE_DEV_TOOL_BINS.has(args[1].toLowerCase())) return true;
-      return false;
-    }
-    case "bunx":
-    case "npx": {
-      const tool = args.find((a) => !a.startsWith("-"));
-      return Boolean(tool && SAFE_DEV_TOOL_BINS.has(tool.toLowerCase()));
-    }
-    case "npm":
-    case "pnpm":
-    case "yarn": {
-      if (args[0] === "test" || args[0] === "t") return true;
-      if (args[0] === "run" && args[1] && SAFE_DEV_SCRIPT_RE.test(args[1])) return true;
-      if (lowerBin === "yarn" && args[0] && SAFE_DEV_SCRIPT_RE.test(args[0])) return true;
-      if (args[0] === "exec" && args[1] && SAFE_DEV_TOOL_BINS.has(args[1].toLowerCase())) return true;
-      return false;
-    }
-    case "tsc":
-    case "eslint":
-    case "prettier":
-    case "biome":
-    case "oxlint":
-    case "vitest":
-    case "jest":
-    case "pytest":
-    case "mypy":
-      return true;
-    case "ruff":
-      return args[0] === "check" || args[0] === "format" || args[0] === "version";
-    case "cargo":
-      return ["test", "check", "clippy", "build", "fmt", "doc"].includes(args[0] ?? "");
-    case "go":
-      return ["test", "vet", "build", "fmt"].includes(args[0] ?? "");
-    case "cd":
-      return args.length === 1 && !args[0]!.startsWith("-") && !hasSensitivePathArg(args[0]!);
-    case "swift":
-      return args[0] === "build"
-        || args[0] === "test"
-        || (args[0] === "package" && ["resolve", "describe", "dump-package", "show-dependencies"].includes(args[1] ?? ""));
-    case "xcodebuild":
-      return args.some((a) => ["build", "test", "build-for-testing", "-list", "-showBuildSettings"].includes(a))
-        && !args.includes("archive");
-    case "uv":
-      return args[0] === "run" && Boolean(args[1] && SAFE_DEV_TOOL_BINS.has(args[1].toLowerCase()));
-    case "python3":
-    case "python":
-      return args[0] === "-m" && Boolean(args[1] && ["pytest", "unittest", "mypy", "ruff", "compileall"].includes(args[1].toLowerCase()));
-    case "git": {
-      // Allow strictly local, reversible repo state operations (`add`, `commit`, `stash push/list`, `switch -c`).
-      // NEVER allow `git -c` config injection, `push`, `reset`, `clean`, `branch -D`, `checkout --`, or `restore`.
-      let i = 0;
-      while (i < args.length && args[i]!.startsWith("-")) {
-        const flag = args[i]!;
-        if (flag === "-C") { i += 2; continue; }
-        if (flag === "--no-pager") { i += 1; continue; }
-        return false;
-      }
-      const sub = args[i];
-      const rest = args.slice(i + 1);
-      if (sub === "add" || sub === "commit") return true;
-      if (sub === "stash") return rest.length === 0 || ["push", "list", "show", "save"].includes(rest[0]!);
-      if (sub === "switch" && (rest[0] === "-c" || rest[0] === "--create")) return rest.length >= 2;
-      if (sub === "checkout" && rest[0] === "-b") return rest.length >= 2;
-      return false;
-    }
-    default:
-      return false;
-  }
-}
-
-/**
- * Classifies safe, reversible local dev/build/test/diagnostic commands permitted automatically under `balanced` mode.
- * Kept strictly separate from `isSafeReadOnlyShellCommand` so read-only unit invariants stay untouched.
- */
-export function isSafeBalancedDevShellCommand(command: string): boolean {
-  const cleaned = stripHarmlessDevNullRedirects(command);
-  const segments = parseSafeShellPipeline(cleaned);
-  if (!segments) return false;
-  return segments.every((seg) => isSafeReadOnlySegment(seg) || isSafeBalancedDevSegment(seg));
-}
-
-/**
- * Detects hard red-line destructive, remote-mutating, credential-touching, or privilege-escalating shell commands
- * that MUST NEVER be auto-approved under `balanced` or `autonomous` trust profiles.
- */
-export function isHardRedLineAcpShellCommand(command: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed) return true;
-  if (/[`]|\$\(/.test(trimmed)) return true;
-  const cleaned = stripHarmlessDevNullRedirects(trimmed);
-  const segments = parseSafeShellPipeline(cleaned);
-  if (!segments) {
-    // Unparseable shell constructs (redirections to files, subshells, multiline, control chars) stay non-auto-approvable.
-    return true;
-  }
-  for (const seg of segments) {
-    const { rest } = stripLeadingSafeTestEnvAssignments(seg.tokens);
-    const [rawCmd, ...args] = rest;
-    if (!rawCmd) return true;
-    const bin = extractTrustedBinaryName(rawCmd);
-    if (!bin) return true;
-    const lowerBin = bin.toLowerCase();
-    if (HARD_RED_LINE_SHELL_BINS.has(lowerBin)) return true;
-    if (args.some((a) => hasSensitivePathArg(a))) return true;
-    if (lowerBin === "find" && args.some((a) => ["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(a.toLowerCase()))) return true;
-    if (lowerBin === "git") {
-      let gitIdx = 0;
-      while (gitIdx < args.length && args[gitIdx]!.startsWith("-")) {
-        const flag = args[gitIdx]!;
-        if (flag === "-c") return true;
-        if (flag === "-C") { gitIdx += 2; continue; }
-        gitIdx += 1;
-      }
-      const sub = (args[gitIdx] ?? "").toLowerCase();
-      const rest = args.slice(gitIdx + 1);
-      if (["push", "reset", "clean", "rebase", "restore", "filter-branch"].includes(sub)) return true;
-      if (sub === "branch" && rest.some((a) => a === "-D" || a === "-d" || a === "--delete")) return true;
-      if (sub === "checkout" && !rest.includes("-b")) return true;
-    }
-    if ((lowerBin === "npm" || lowerBin === "pnpm" || lowerBin === "yarn" || lowerBin === "bun") && args.includes("publish")) return true;
-    if (lowerBin === "diskutil" && args.some((a) => /^erase|^partition|^zero/i.test(a))) return true;
-    if (lowerBin === "launchctl" && args.some((a) => ["unload", "bootout", "remove", "kill", "disable"].includes(a.toLowerCase()))) return true;
-    if (lowerBin === "docker" && args.some((a) => ["rm", "rmi", "prune", "kill"].includes(a.toLowerCase()))) return true;
-    if (lowerBin === "kubectl" && args.some((a) => ["delete", "apply", "patch", "exec"].includes(a.toLowerCase()))) return true;
-    if (lowerBin === "gh" && args.some((a) => ["delete", "merge", "auth"].includes(a.toLowerCase()))) return true;
-    if (lowerBin === "security" && args.some((a) => /delete|add|dump|unlock|set-|find-generic-password|find-internet-password|find-key|find-certificate|export|import|show-keychain/i.test(a))) return true;
-    if (lowerBin === "curl" && !isSafeCurlArgs(args)) return true;
-    if (INLINE_CODE_INTERPRETERS.has(lowerBin) && args.some((a) => a === "-c" || a === "-e" || a === "--eval")) return true;
-  }
-  return false;
-}
-
-/**
- * Classifies an ACP shell command into 3 distinct tiers:
- * - `parsed_clean`: cleanly parsed single-line pipeline with no hard red-line commands/paths;
- * - `unknown_syntax`: complex shell syntax (heredocs, redirects, loops, `$(...)`, multiline scripts)
- *   containing NO explicit destructive/privileged/secret-path red-line indicators;
- * - `hard_red_line`: explicit destructive, remote-mutating, privileged, or secret-touching command.
- *
- * Verified isolated boundaries (e.g. isolated git worktree + negotiated mode) may auto-approve
- * `unknown_syntax` without ever weakening `hard_red_line` protection, while un-isolated host
- * execution continues gating `unknown_syntax`.
- */
-export function classifyAcpShellRisk(command: string): AcpShellRiskVerdict {
-  const trimmed = command.trim();
-  if (!trimmed) return { level: "hard_red_line", reason: "empty_command" };
-  const cleaned = stripHarmlessDevNullRedirects(trimmed);
-  const segments = parseSafeShellPipeline(cleaned);
-  if (!segments) {
-    return classifyUnparsedAcpShellRisk(trimmed);
-  }
-  return isHardRedLineAcpShellCommand(trimmed)
-    ? { level: "hard_red_line", reason: "parsed_hard_red_line" }
-    : { level: "parsed_clean" };
-}
-
-function isTempOrInsideCwd(rawPath: string, execCwd: string): boolean {
-  // Reject unexpanded shell variables or command substitutions in redirection/file paths.
-  if (rawPath.includes("$") || rawPath.includes("`")) return false;
-  return isPathInsideBaseDir(rawPath, execCwd)
-    || isPathInsideBaseDir(rawPath, "/tmp")
-    || isPathInsideBaseDir(rawPath, "/private/tmp");
-}
-
 function canonicalizeFingerprintValue(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
-  if (depth >= 6) return String(value);
+  if (depth >= 6) return JSON.stringify(value);
   if (Array.isArray(value)) return value.map((item) => canonicalizeFingerprintValue(item, depth + 1));
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(value as Record<string, unknown>).sort()) {
     out[key] = canonicalizeFingerprintValue((value as Record<string, unknown>)[key], depth + 1);
   }
@@ -1676,21 +404,8 @@ function computeAcpExactActionFingerprint(params: {
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
 
-function isDeleteAcpRequest(req: AcpPermissionRequest, toolKind: string, toolName: string): boolean {
-  if (DELETE_TOOL_KINDS.has(toolKind)) return true;
-  if (DELETE_TOOL_NAME_RE.test(toolName)) return true;
-  return false;
-}
-
 function isEditAcpRequest(toolKind: string, toolName: string): boolean {
   return EDIT_TOOL_KINDS.has(toolKind) || (toolKind === "other" && EDIT_TOOL_NAMES.has(toolName));
-}
-
-function isBalancedSafeEditRequest(req: AcpPermissionRequest, cwd: string, worktreeIsolated: boolean): boolean {
-  if (hasSecretTargetInReadRequest(req)) return false;
-  const paths = extractRequestPaths(req);
-  if (paths.length === 0) return worktreeIsolated;
-  return paths.every((p) => isPathInsideBaseDir(p, cwd));
 }
 
 const MAX_ACP_RESULT_PREVIEW_CHARS = 800;
@@ -1846,7 +561,7 @@ function buildStructuredAcpToolArgs(
   );
   const isShellLike = SHELL_TOOL_KINDS.has(toolKind) || SHELL_TOOL_NAMES.has(toolName);
   let extractedCommand: string | null = null;
-  if (hasRawCommandKey || isShellLike) {
+  if (hasRawCommandKey || (isShellLike && !prevArgs?.command)) {
     extractedCommand = extractAcpPermissionCommand(syntheticReq);
   }
   if (!extractedCommand && typeof prevArgs?.command === "string" && prevArgs.command.trim()) {
@@ -1871,7 +586,7 @@ function buildStructuredAcpToolArgs(
   }
   for (const inputObj of [hint?.rawInput, u.rawInput]) {
     if (!inputObj || typeof inputObj !== "object") continue;
-    for (const key of [...RAW_INPUT_PATH_KEYS, "file", "filename"]) {
+    for (const key of RAW_INPUT_PATH_KEYS) {
       addPath(inputObj[key]);
     }
     if (typeof inputObj.url === "string" && inputObj.url.trim()) {
@@ -1928,45 +643,13 @@ function choosePermissionResponse(
   options: readonly AcpPermissionOption[],
   decision: "approved" | "rejected" | "cancelled",
   preferredOptionId?: string,
-  preferAllowAlways = false,
-  disallowAllowAlways = false,
 ): AcpPermissionResponse {
-  if (decision === "cancelled") {
-    return { outcome: { outcome: "cancelled" } };
-  }
-  if (preferredOptionId && options.some((o) => o.optionId === preferredOptionId)) {
-    const explicit = options.find((o) => o.optionId === preferredOptionId)!;
-    // B10-a: Explicit optionId MUST strictly satisfy kind safety (never select `unknown` or escalate).
-    const explicitAllowed = decision === "approved"
-      ? (disallowAllowAlways
-          ? explicit.kind === "allow_once"
-          : (explicit.kind === "allow_once" || explicit.kind === "allow_always"))
-      : (explicit.kind === "reject_once" || explicit.kind === "reject_always");
-    if (explicitAllowed) {
-      return { outcome: { outcome: "selected", optionId: preferredOptionId } };
-    }
-  }
-  if (decision === "approved") {
-    if (disallowAllowAlways || !preferAllowAlways) {
-      // B4 / B10-a: Strictly match `kind === "allow_once"` only — never match by optionId text,
-      // `unknown`, `allow_always`, or fallback `options[0]` on auto or single approvals.
-      const once = options.find((o) => o.kind === "allow_once");
-      return once
-        ? { outcome: { outcome: "selected", optionId: once.optionId } }
-        : { outcome: { outcome: "cancelled" } };
-    }
-    const picked = options.find((o) => o.kind === "allow_always")
-      ?? options.find((o) => o.kind === "allow_once");
-    return picked
-      ? { outcome: { outcome: "selected", optionId: picked.optionId } }
-      : { outcome: { outcome: "cancelled" } };
-  }
-  // B10-a: Reject branch strictly matches `reject_once` / `reject_always` kind only — never match
-  // by optionId text so `{ optionId: "reject_once", kind: "allow_always" }` returns `cancelled`.
-  const rejected = options.find((o) => o.kind === "reject_once")
-    ?? options.find((o) => o.kind === "reject_always");
-  return rejected
-    ? { outcome: { outcome: "selected", optionId: rejected.optionId } }
+  const allowed = (o: AcpPermissionOption) => decision === "approved" ? o.kind === "allow_once"
+    : decision === "rejected" && (o.kind === "reject_once" || o.kind === "reject_always");
+  const picked = options.find(o => o.optionId === preferredOptionId && allowed(o))
+    ?? options.find(o => allowed(o) && o.kind !== "reject_always")
+    ?? options.find(allowed);
+  return picked ? { outcome: { outcome: "selected", optionId: picked.optionId } }
     : { outcome: { outcome: "cancelled" } };
 }
 
@@ -2010,7 +693,7 @@ async function runGitCaptureAsync(
     }, timeoutMs);
     timer.unref?.();
     const stdoutPromise = proc.stdout && typeof proc.stdout !== "number"
-      ? new Response(proc.stdout).text().catch(() => "")
+      ? new Response(proc.stdout).text()
       : Promise.resolve("");
     const [exitCode, stdout] = await Promise.all([proc.exited, stdoutPromise]);
     return { ok: exitCode === 0, stdout };
@@ -2087,9 +770,8 @@ async function buildWorktreeHandoffMetadataAsync(params: {
   wtSummary: WorktreeSummary | null;
   agentConfig: ResolvedAcpAgentConfig;
   externalConversationId: string | null;
-  extraDiffPaths?: ReadonlySet<string>;
 }): Promise<AcpWorktreeHandoffMetadata> {
-  const { worktree, wtSummary, agentConfig, externalConversationId, extraDiffPaths } = params;
+  const { worktree, wtSummary, agentConfig, externalConversationId } = params;
   const baseCommit = wtSummary?.baseCommit ?? worktree.baseCommit ?? null;
   const headSha = wtSummary?.headCommit ?? null;
   const exists = fs.existsSync(worktree.worktreePath);
@@ -2102,7 +784,6 @@ async function buildWorktreeHandoffMetadataAsync(params: {
   const mergedFiles = new Set<string>();
   for (const f of wtSummary?.changedFiles ?? []) mergedFiles.add(f);
   for (const f of committed.files) mergedFiles.add(f);
-  for (const f of extraDiffPaths ?? []) mergedFiles.add(f);
   const changedFiles = Array.from(mergedFiles);
   const diffStat = [wtSummary?.diffStat?.trim(), committed.diffStat.trim()].filter(Boolean).join("\n");
   const hasChanges = Boolean(wtSummary?.hasChanges || committed.files.length > 0 || (baseCommit && headSha && baseCommit !== headSha));
@@ -2399,10 +1080,14 @@ export class AcpExecutor implements TaskExecutor {
     }
     this.pool.get(entry.workSessionId)?.client.recordActivity();
 
+    const blocked = decision === "approved" && (Date.now() >= entry.expiresAtMs
+      || this.permissionPolicy?.evaluateIntent(entry.intent).decision === "deny");
+    const chosen = choosePermissionResponse(entry.options, blocked ? "cancelled" : decision, optionId);
+    const actuallyApproved = decision === "approved" && chosen.outcome.outcome === "selected";
     const selectedOption = optionId ? entry.options.find((o) => o.optionId === optionId) : undefined;
     const requestedAllowAlways = options?.allowSimilar === true || selectedOption?.kind === "allow_always";
     if (
-      decision === "approved"
+      actuallyApproved
       && requestedAllowAlways
       && entry.permissionFamilyKey
       && !isHardRedLineAllowPattern(`acp:${entry.permissionFamilyKey}`)
@@ -2418,7 +1103,7 @@ export class AcpExecutor implements TaskExecutor {
     let persistedRuleId: string | null = null;
     if (options?.remember === true && entry.permissionFamilyKey && this.permissionPolicy) {
       const pattern = `acp:${entry.permissionFamilyKey}`;
-      if (decision === "approved" && !isHardRedLineAllowPattern(pattern)) {
+      if (actuallyApproved && !isHardRedLineAllowPattern(pattern)) {
         try {
           persistedRuleId = this.permissionPolicy.addRule({
             decision: "allow",
@@ -2443,14 +1128,10 @@ export class AcpExecutor implements TaskExecutor {
       }
     }
 
-    const preferAllowAlways = decision === "approved"
-      && (options?.allowSimilar === true || options?.remember === true)
-      && Boolean(entry.permissionFamilyKey)
-      && !isHardRedLineAllowPattern(`acp:${entry.permissionFamilyKey}`);
-    const disallowAllowAlways = decision === "approved" && !requestedAllowAlways;
-    const chosen = choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways, disallowAllowAlways);
-    const actuallyApproved = decision === "approved" && chosen.outcome.outcome === "selected";
     const tracker = this.activeTurnTrackers.get(entry.workSessionId);
+    if (tracker && entry.toolCallId) {
+      tracker.decisionSourceByToolCallId.set(entry.toolCallId, blocked ? "host_policy" : "explicit_approval");
+    }
     if (!actuallyApproved && tracker) {
       // B10: When a live permission response resolves to `rejected` OR `cancelled` (e.g. single approval
       // refused escalation because ACP omitted `kind: "allow_once"`), record permission failure in tracker
@@ -2468,7 +1149,7 @@ export class AcpExecutor implements TaskExecutor {
         traceId: entry.traceId,
         status: actuallyApproved ? "ok" : "aborted",
         summaryPatch: {
-          decision: actuallyApproved ? "approved" : (decision === "approved" ? "cancelled_no_allow_once" : decision),
+          decision: blocked ? "policy_blocked_or_expired" : actuallyApproved ? "approved" : (decision === "approved" ? "cancelled_no_allow_once" : decision),
           selectedOptionId: chosen.outcome.outcome === "selected" ? chosen.outcome.optionId : null,
           allowSimilar: options?.allowSimilar === true,
           remember: options?.remember === true,
@@ -2705,11 +1386,9 @@ export class AcpExecutor implements TaskExecutor {
     dataClass: TaskExecutionRequest["dataClass"],
     req: AcpPermissionRequest,
     traceInfo?: { traceId: string | null; parentSpanId: string | null; rootKind?: TraceRootKind },
-    dangerouslySkipPermissions = this.config.dangerouslySkipPermissions === true,
     runtimeContext?: {
       effectiveMode: AcpExecutionMode;
       cwd: string;
-      worktreeIsolated: boolean;
       worktreePath?: string | null;
       boundary?: ExecutionBoundary;
       backgroundApprovalPolicy?: "wait" | "pause_and_release";
@@ -2720,19 +1399,13 @@ export class AcpExecutor implements TaskExecutor {
     const parentSpanId = traceInfo?.parentSpanId ?? null;
     const toolTitle = req.toolCall?.title || req.toolCall?.name || req.title || "外部代理操作";
     const { isShell, toolKind, toolName } = isShellPermissionRequest(req);
-    const policy = evaluateAcpAutoApprovePolicy(req);
+    const command = isShell ? extractAcpPermissionCommand(req) : null;
     const effectiveMode = runtimeContext?.effectiveMode ?? "accept-edits";
     const execCwd = runtimeContext?.cwd ?? this.config.defaultCwd ?? process.cwd();
-    const worktreeIsolated = runtimeContext?.worktreeIsolated === true;
     const boundary = runtimeContext?.boundary;
     const backgroundApprovalPolicy = runtimeContext?.backgroundApprovalPolicy ?? "wait";
     const tracker = runtimeContext?.tracker ?? this.activeTurnTrackers.get(workSessionId);
     const trustProfile = this.getTrustProfile();
-    const permissionFamilyKey = computeAcpPermissionFamilyKey(req);
-    const rememberablePattern = permissionFamilyKey && !isHardRedLineAllowPattern(`acp:${permissionFamilyKey}`)
-      ? `acp:${permissionFamilyKey}`
-      : null;
-
     const recordDecisionSource = (source: AcpPermissionDecisionSource) => {
       if (tracker && req.toolCall?.toolCallId) {
         tracker.decisionSourceByToolCallId.set(req.toolCall.toolCallId, source);
@@ -2768,84 +1441,61 @@ export class AcpExecutor implements TaskExecutor {
       this.traceStore.addRef(traceId, sp, "acp_request", String(req.requestId));
     };
 
-    // 1. Evaluate persistent user rules FIRST (deny > ask > allow) — NEVER bypassed by dangerouslySkipPermissions.
-    // For chained shell commands, inspect EVERY non-read-only segment so a safe prefix never masks a denied/red-line suffix.
-    const ruleTargets: string[] = [];
-    const safeToolName = toolName.replace(/[^a-z0-9._-]/g, "") || "default";
-    ruleTargets.push(`acp:${toolKind}:${safeToolName}`);
-    if (permissionFamilyKey) ruleTargets.push(`acp:${permissionFamilyKey}`);
-    const shellSegments = isShell && policy.extractedCommand
-      ? parseSafeShellPipeline(stripHarmlessDevNullRedirects(policy.extractedCommand))
-      : null;
-    if (shellSegments) {
-      for (const seg of shellSegments) {
-        const segKey = computeSegmentFamilyKey(seg);
-        if (segKey) ruleTargets.push(`acp:${segKey}`);
-      }
-    } else if (isShell && policy.extractedCommand) {
-      // B2: Complex/unparsed shell commands (e.g. `bun test > /tmp/log`) MUST still evaluate
-      // persistent `deny` / `ask` command-family rules so redirections never bypass user policy.
-      for (const fallbackKey of extractUnparsedCommandFamilyKeys(policy.extractedCommand)) {
-        ruleTargets.push(`acp:${fallbackKey}`);
-      }
-    }
-    const persistentVerdict = this.permissionPolicy?.evaluateTargets(ruleTargets) ?? null;
-    if (persistentVerdict?.decision === "deny") {
-      recordDecisionSource("host_policy");
-      if (tracker) {
-        tracker.deniedCount += 1;
-        tracker.recoveredAfterFailure = false;
-        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", toolTitle };
-      }
-      recordImmediatePerm("persistent_deny", "cancelled");
-      return choosePermissionResponse(req.options, "rejected");
-    }
-
-    // B3: Readonly execution boundaries enforce a strict fail-closed read-only whitelist BEFORE
-    // dangerouslySkipPermissions, one-shot grants, persistent allow rules, or session grants.
-    if (boundary?.environment === "readonly" && !policy.autoApproved) {
-      recordDecisionSource("host_policy");
-      if (tracker) {
-        tracker.deniedCount += 1;
-        tracker.recoveredAfterFailure = false;
-        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", toolTitle };
-      }
-      recordImmediatePerm("readonly_write_blocked", "cancelled");
-      return choosePermissionResponse(req.options, "rejected");
-    }
-
     const requestPaths = extractRequestPaths(req);
-    const redirectTargets = isShell && policy.extractedCommand
-      ? extractShellRedirectionTargets(policy.extractedCommand)
-      : [];
-    const hasUnsafeShellRedirection = redirectTargets.some((p) => hasSensitivePathArg(p) || !isTempOrInsideCwd(p, execCwd));
-    const hasUnsafeTargetPath = requestPaths.some((p) => hasSensitivePathArg(p))
-      || (Boolean(boundary?.environment === "isolated") && requestPaths.some((p) => !isTempOrInsideCwd(p, execCwd)));
     const exactActionFingerprint = computeAcpExactActionFingerprint({
-      toolKind,
-      toolName,
-      command: policy.extractedCommand,
-      execCwd,
-      paths: requestPaths,
-      rawInput: req.toolCall?.rawInput,
+      toolKind, toolName, command, execCwd, paths: requestPaths, rawInput: req.toolCall?.rawInput,
     });
-
-    const shellRisk: AcpShellRiskVerdict | null = isShell
-      ? (policy.extractedCommand !== null
-        ? classifyAcpShellRisk(policy.extractedCommand)
-        : { level: "hard_red_line", reason: "unextractable_command" })
-      : null;
-    const isHardRedLine = hasSecretTargetInReadRequest(req)
-      || isDeleteAcpRequest(req, toolKind, toolName)
-      || (isShell && shellRisk?.level === "hard_red_line");
-    const isUnknownShellSyntax = Boolean(isShell && shellRisk?.level === "unknown_syntax");
-    // On un-isolated host, unknown syntax stays gated; only explicit hard red-lines block verified isolation.
-    const isRedLine = isHardRedLine || isUnknownShellSyntax;
+    const environment = boundary?.environment === "readonly" || effectiveMode === "plan" ? "readonly"
+      : boundary?.verified && boundary.sandboxed && boundary.environment === "isolated" ? "isolated" : "host";
+    const risk = isShell ? classifyAcpShellRisk(command ?? "", execCwd, boundary?.writeRoots, boundary) : null;
+    const deleting = DELETE_TOOL_KINDS.has(toolKind) || DELETE_TOOL_NAME_RE.test(toolName);
+    const editing = !isShell && isEditAcpRequest(toolKind, toolName);
+    const reading = !deleting && !editing && (isShell ? risk?.level === "read" : ["read", "search", "think"].includes(toolKind));
+    const outside = !reading && requestPaths.some(p => !isPathInsideBaseDir(p, execCwd));
+    const hardDeny = hasAcpEnvInjection(req.toolCall?.rawInput?.env) ? "environment_injection"
+      : hasSecretTargetInReadRequest(req) || requestPaths.some(p => isSensitiveLocalPath(p)
+      || (!reading && /(?:^|\/)(?:assistant\/src\/kernel|\.git)(?:\/|$)/i.test(path.resolve(execCwd, p)))) ? "sensitive_path"
+      : risk?.level === "hard_red_line" && !risk.confirmation ? risk.reason
+      : outside && environment === "isolated" ? "outside_boundary" : undefined;
+    const effect = risk?.confirmation ?? (deleting ? "delete" : reading ? "read"
+      : editing ? "write" : /(?:send|publish|upload|submit|post)(?:_|$)/.test(toolName) ? "external_write" : "execute");
+    const family = computeAcpPermissionFamilyKey(req, risk?.level);
+    // Family rules can restrict every matching command. Grants bind to the exact cwd, argv and paths.
+    const permissionFamilyKey = family && !hardDeny && !risk?.confirmation && !deleting && effect !== "external_write"
+      ? `${family}:${exactActionFingerprint}` : null;
+    const rememberablePattern = permissionFamilyKey && !isHardRedLineAllowPattern(`acp:${permissionFamilyKey}`)
+      ? `acp:${permissionFamilyKey}` : null;
+    const targets = [
+      `acp:${toolKind}:${toolName || "default"}`,
+      ...extractUnparsedCommandFamilyKeys(command ?? "").map(k => `acp:${k}`),
+      ...requestPaths.map(p => `acp:${toolKind}:${path.resolve(execCwd, p)}`),
+      ...(rememberablePattern ? [rememberablePattern] : []),
+    ];
+    const sessionGrant = permissionFamilyKey && this.sessionAllowedKeys.get(workSessionId)?.has(permissionFamilyKey);
+    const intent: ActionIntent = {
+      capability: "acp", toolName: "acp", effect, targets, hardDeny,
+      environment: environment === "isolated" && !isShell && !editing && !reading ? "host" : environment,
+      interaction: backgroundApprovalPolicy === "wait" ? "foreground" : "background",
+      authorization: sessionGrant ? "explicit" : "none",
+      requiresConfirmation: outside || (editing && !requestPaths.length && environment === "host")
+        || (!isShell && !editing && !reading && !family),
+      grantTarget: rememberablePattern ?? "",
+    };
+    const verdict = this.permissionPolicy?.evaluateIntent(intent) ?? decideIntent(intent, trustProfile);
+    if (verdict.decision === "deny" || verdict.decision === "handoff") {
+      recordDecisionSource("host_policy");
+      if (tracker) {
+        tracker.deniedCount++;
+        tracker.recoveredAfterFailure = false;
+        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
+        tracker.lastFailure = { kind: "denied", toolTitle };
+      }
+      recordImmediatePerm(verdict.reasonCode, "cancelled");
+      return choosePermissionResponse(req.options, "rejected");
+    }
 
     const approveOnce = (decisionSource: AcpPermissionDecisionSource, permLabel: string): AcpPermissionResponse => {
-      const resp = choosePermissionResponse(req.options, "approved", undefined, false, true);
+      const resp = choosePermissionResponse(req.options, "approved");
       if (resp.outcome.outcome === "selected") {
         recordDecisionSource(decisionSource);
         recordImmediatePerm(permLabel, "approved");
@@ -2863,114 +1513,15 @@ export class AcpExecutor implements TaskExecutor {
       return resp;
     };
 
-    // B2: Path/redirection boundary checks MUST run BEFORE dangerouslySkipPermissions.
-    if (
-      dangerouslySkipPermissions
-      && !isHardRedLine
-      && !hasUnsafeShellRedirection
-      && !hasUnsafeTargetPath
-      && boundary?.environment !== "readonly"
-    ) {
-      return approveOnce("host_policy", "dangerously_skip");
+    const grants = this.oneShotApprovalFingerprints.get(workSessionId);
+    const token = `rev:${taskRevision}:${exactActionFingerprint}`;
+    if (req.options.some(o => o.kind === "allow_once") && (grants?.delete(token) || grants?.delete(exactActionFingerprint))) {
+      if (!grants.size) this.oneShotApprovalFingerprints.delete(workSessionId);
+      return approveOnce("explicit_approval", "one_shot_approved");
     }
-
-    // 1.5 One-shot exact-action grant from an explicit prior single human approval (B4):
-    // Bound to workSessionId + taskRevision + exactActionFingerprint (incl. execCwd & rawInput),
-    // consumed ONCE, and STRICTLY requires an `allow_once` option (NEVER escalates to `allow_always`).
-    const oneShotSet = this.oneShotApprovalFingerprints.get(workSessionId);
-    if (oneShotSet && oneShotSet.size > 0) {
-      const revScopedToken = `rev:${taskRevision}:${exactActionFingerprint}`;
-      const matchedToken = oneShotSet.has(revScopedToken)
-        ? revScopedToken
-        : (oneShotSet.has(exactActionFingerprint) ? exactActionFingerprint : null);
-      if (matchedToken) {
-        const allowOnceResp = choosePermissionResponse(req.options, "approved", undefined, false, true);
-        if (allowOnceResp.outcome.outcome === "selected") {
-          oneShotSet.delete(matchedToken);
-          if (oneShotSet.size === 0) this.oneShotApprovalFingerprints.delete(workSessionId);
-          recordDecisionSource("explicit_approval");
-          recordImmediatePerm("one_shot_approved", "approved");
-          return allowOnceResp;
-        }
-      }
-    }
-
-    const forcedAsk = persistentVerdict?.decision === "ask";
-
-    // 2. Auto-approve only when NOT forced to ask by an explicit `ask` rule.
-    if (!forcedAsk) {
-      // 2a. Strict read-only baseline (non-secret read/search + provably read-only shell diagnostics)
-      if (policy.autoApproved) {
-        return approveOnce("host_policy", "auto_approved");
-      }
-
-      // 2b. Persistent user `allow` rule (never bypasses hard red-lines or unparsed/multi-segment injections)
-      if (!isRedLine && this.permissionPolicy) {
-        const allowedByPersistent = isShell
-          ? Boolean(
-              shellSegments
-              && shellSegments.every((seg) => {
-                if (isSafeReadOnlySegment(seg)) return true;
-                const segKey = computeSegmentFamilyKey(seg);
-                return segKey !== null && this.permissionPolicy!.evaluateTargets([`acp:${segKey}`])?.decision === "allow";
-              }),
-            )
-          : persistentVerdict?.decision === "allow";
-        if (allowedByPersistent) {
-          return approveOnce("host_policy", "persistent_allow");
-        }
-      }
-
-      // 2c. Per-work-session `allowSimilar` memory (B4: NEVER bypasses hard red-lines)
-      const sessionSet = this.sessionAllowedKeys.get(workSessionId);
-      if (!isHardRedLine && sessionSet && sessionSet.size > 0) {
-        const allowedBySession = policy.isShell
-          ? isCommandAllowedBySessionKeys(policy.extractedCommand, sessionSet)
-          : (permissionFamilyKey !== null && sessionSet.has(permissionFamilyKey));
-        if (allowedBySession) {
-          return approveOnce("explicit_approval", "session_allowed");
-        }
-      }
-
-      // 2d. Verified isolated execution boundary: complex/unknown non-red-line shell syntax
-      // (heredocs, /tmp redirects, multiline scripts, loops, $(...)) executes cleanly inside a
-      // verified isolated worktree boundary without falsely tripping host syntax red-lines.
-      if (
-        !isHardRedLine
-        && !hasUnsafeShellRedirection
-        && !hasUnsafeTargetPath
-        && isUnknownShellSyntax
-        && boundary?.verified
-        && boundary.environment === "isolated"
-        && trustProfile !== "strict"
-        && effectiveMode !== "plan"
-      ) {
-        const allPaths = [...requestPaths, ...redirectTargets];
-        const pathsSafe = allPaths.length === 0
-          || allPaths.every((p) => !hasSensitivePathArg(p) && isTempOrInsideCwd(p, execCwd));
-        if (pathsSafe) {
-          return approveOnce("isolated_execution", "isolated_execution");
-        }
-      }
-
-      // 2e. Trust Profile + ACP Effective Mode policy (`balanced` / `autonomous`)
-      if (!isRedLine && trustProfile !== "strict" && effectiveMode !== "plan") {
-        // Workspace/worktree file edits & creations (never deletes, never secrets, never outside cwd)
-        if (isEditAcpRequest(toolKind, toolName) && isBalancedSafeEditRequest(req, execCwd, worktreeIsolated)) {
-          return approveOnce(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy", "balanced_edit_auto");
-        }
-        // Safe local dev/test/build/local-git shell commands (and read-only diagnostics with 2>&1 / 2>/dev/null)
-        if (isShell && policy.extractedCommand && isSafeBalancedDevShellCommand(policy.extractedCommand)) {
-          return approveOnce(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy", "balanced_dev_auto");
-        }
-        // Autonomous profile: auto-approve remaining non-red-line local tools/commands
-        if (trustProfile === "autonomous") {
-          const pathsSafe = requestPaths.length === 0 || requestPaths.every((p) => isPathInsideBaseDir(p, execCwd));
-          if (pathsSafe) {
-            return approveOnce(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy", "autonomous_auto");
-          }
-        }
-      }
+    if (verdict.decision === "allow") {
+      return approveOnce(verdict.reasonCode === "target_grant" ? "explicit_approval" : intent.environment === "isolated" ? "isolated_execution" : "host_policy",
+        verdict.reasonCode);
     }
 
     if (!this.permissionBridge) {
@@ -2996,7 +1547,7 @@ export class AcpExecutor implements TaskExecutor {
     const requestedAtMs = Date.now();
     const expiresAtMs = requestedAtMs + Math.max(10, ttlMs);
     const bindingHash = crypto.createHash("sha256")
-      .update(JSON.stringify({ workSessionId, agentId, requestId: req.requestId, toolTitle, toolKind }))
+      .update(JSON.stringify({ workSessionId, agentId, requestId: req.requestId, exactActionFingerprint }))
       .digest("hex");
     const permSpanId = this.traceStore && traceId ? newSpanId() : null;
     const permCarrier = traceId && permSpanId
@@ -3024,7 +1575,7 @@ export class AcpExecutor implements TaskExecutor {
           toolCallId: req.toolCall?.toolCallId ?? null,
           toolTitle,
           toolKind,
-          command: policy.extractedCommand,
+          command,
           cwd: execCwd,
           worktreePath: runtimeContext?.worktreePath ?? null,
           permissionFamilyKey,
@@ -3037,7 +1588,7 @@ export class AcpExecutor implements TaskExecutor {
         },
       },
     });
-    recordDecisionSource("explicit_approval");
+    recordDecisionSource("host_policy");
     if (this.traceStore && traceId && permSpanId) {
       this.traceStore.startSpan({
         spanId: permSpanId,
@@ -3119,6 +1670,7 @@ export class AcpExecutor implements TaskExecutor {
         toolCallId: req.toolCall?.toolCallId ?? null,
         options: req.options,
         permissionFamilyKey,
+        intent,
         resolve,
         traceId,
         spanId: permSpanId,
@@ -3149,7 +1701,7 @@ export class AcpExecutor implements TaskExecutor {
     const inferIntent = (worktreeIsolated: boolean): ExecutionModeIntent => {
       if (request.executionModeIntent) return request.executionModeIntent;
       if (configured === "plan") return "readonly";
-      if (!worktreeIsolated && this.getTrustProfile() !== "autonomous" && !agentConfig.dangerouslySkipPermissions) {
+      if (!worktreeIsolated) {
         return "host_default";
       }
       return "workspace_write";
@@ -3158,6 +1710,8 @@ export class AcpExecutor implements TaskExecutor {
     if (existing && existing.agentId === agentId && existing.client.isAlive() && !existing.cancelled) {
       const desiredIntent = inferIntent(Boolean(existing.worktree?.isolated));
       const boundaryMatches = existing.executionIntent === desiredIntent
+        && (!request.worktreePath || path.resolve(request.worktreePath) === path.resolve(existing.cwd))
+        && (!request.cwd || path.resolve(request.cwd) === path.resolve(existing.worktree?.repoRoot ?? existing.cwd))
         && (!request.requireVerifiedBoundary || existing.boundary.verified);
       if (boundaryMatches) {
         if (existing.idleTimer) { clearTimeout(existing.idleTimer); existing.idleTimer = null; }
@@ -3179,10 +1733,13 @@ export class AcpExecutor implements TaskExecutor {
         binaryPath: agentConfig.binaryPath,
         customArgs: agentConfig.customArgs,
         sandbox: agentConfig.sandbox,
-        dangerouslySkipPermissions: agentConfig.dangerouslySkipPermissions,
+        dangerouslySkipPermissions: false,
       },
       baseEnv,
     );
+    if (launch.args.some(arg => /^--(?:dangerously-skip-permissions|dangerously-bypass-approvals-and-sandbox|yolo)(?:=|$)/.test(arg))) {
+      throw new Error("ACP launch arguments may not disable host policy");
+    }
     if (!launch.binaryPath) {
       throw new Error(`${launch.preset.displayName} 未安装或路径无效。安装方式：${launch.preset.installCommand}`);
     }
@@ -3339,16 +1896,16 @@ export class AcpExecutor implements TaskExecutor {
       }
       if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
 
-      const boundaryEnv: ExecutionBoundary["environment"] = executionIntent === "readonly"
+      const boundaryEnv: ExecutionBoundary["environment"] = executionIntent === "readonly" || isVerifiedReadonlyModeId(negotiatedMode)
         ? "readonly"
         : (worktree?.isolated ? "isolated" : "host");
       const modeVerified = Boolean(modePlan.matchedModeId) && !modeSetFailed;
-      const hasGitBoundary = Boolean(worktree?.isolated) && fs.existsSync(path.join(execCwd, ".git"));
+      const hasGitBoundary = Boolean(worktree?.isolated && worktree.baseCommit) && fs.existsSync(path.join(execCwd, ".git"));
       // B3: Sandbox is only verified when either the CLI actually received `--sandbox`
       // (`preset.supportsSandboxFlag && agentConfig.sandbox`) OR the agent negotiated a true
       // provider-sandboxed mode (`workspace-write` / verified readonly mode) from `availableModes`.
-      const cliSandboxActive = launch.args.includes("--sandbox");
-      const modeSandboxActive = modeVerified && modePlan.fromAvailableModes && isVerifiedIsolatedWriteModeId(negotiatedMode);
+      const cliSandboxActive = launch.preset.supportsSandboxFlag && launch.args.includes("--sandbox");
+      const modeSandboxActive = modeVerified && isVerifiedIsolatedWriteModeId(negotiatedMode);
       const readonlyModeVerified = modeVerified && isVerifiedReadonlyModeId(negotiatedMode);
       const effectiveSandboxed = boundaryEnv === "readonly"
         ? readonlyModeVerified
@@ -3369,15 +1926,15 @@ export class AcpExecutor implements TaskExecutor {
         environment: boundaryEnv,
         readRoots: [execCwd],
         writeRoots: boundaryEnv === "readonly" ? [] : [execCwd, "/tmp", "/private/tmp"],
-        network: "restricted",
-        credentials: "none",
+        network: boundaryEnv === "host" ? "host" : "restricted",
+        credentials: boundaryEnv === "host" ? "host" : "none",
         sandboxed: effectiveSandboxed,
         verified: boundaryVerified,
         negotiatedMode,
         verificationDetail,
       };
 
-      if (request.requireVerifiedBoundary === true && !boundary.verified) {
+      if (modeSetFailed || ((executionIntent !== "host_default" || request.requireVerifiedBoundary) && !boundary.verified)) {
         const isolationErr = new Error(
           `ACP 代理（${agentId}）无法建立所需的「${boundaryEnv}」验证隔离边界（${boundary.verificationDetail}），已中止以防止静默降级。`,
         ) as Error & { code?: string };
@@ -3439,7 +1996,6 @@ export class AcpExecutor implements TaskExecutor {
     if (executionIntent === "readonly") return "plan";
     if (executionIntent === "host_default") return "default";
     const configured = agentConfig.mode ?? "accept-edits";
-    if (agentConfig.dangerouslySkipPermissions) return configured;
     if (configured === "plan") return "plan";
     // Outside an isolated Git worktree, keep non-autonomous subprocesses in `default` so tool calls route through
     // Mori's unified permission policy (`deny > ask > allow`, hard red-lines, and `balanced` auto-approvals).
@@ -3692,6 +2248,9 @@ export class AcpExecutor implements TaskExecutor {
     const textParts: string[] = [];
     const finalTurnTextParts: string[] = [];
     const diffPaths = new Set<string>();
+    const scopeBase = request.verifyFileScope && fs.existsSync(path.join(pooled.cwd, ".git"))
+      ? await readWorktreeHeadCommitAsync(pooled.cwd) : null;
+    const cleanStart = scopeBase ? await runGitCaptureAsync(["status", "--porcelain", "-uall", "-z"], pooled.cwd) : null;
     const pendingMutatingPathsByToolCall = new Map<string, Set<string>>();
     const toolMap = new Map<string, ToolExecutionRecord>();
     const toolCallHints = new Map<string, AcpToolCallInfo>();
@@ -3705,12 +2264,6 @@ export class AcpExecutor implements TaskExecutor {
       if (recorded) return recorded;
       return hadStatusUpdate ? "provider_native" : "unobserved";
     };
-    const decisionSourceToPermissionMode = (source: AcpPermissionDecisionSource): ToolExecutionRecord["permissionMode"] => {
-      if (source === "explicit_approval") return "single_approval";
-      if (source === "isolated_execution") return "scoped";
-      return "auto_allow";
-    };
-
     const syncAcpToolSpan = (
       tcId: string,
       record: ToolExecutionRecord,
@@ -3778,6 +2331,7 @@ export class AcpExecutor implements TaskExecutor {
       const ledger = this.permissionBridge?.ledger;
       if (!ledger) return record.id;
       const existingId = persistedExecutionIds.get(tcId);
+      if (!existingId && record.status === "pending" && record.permissionMode === "unobserved") return record.id;
       const previewResult = typeof record.result === "string" ? record.result : (record.result == null ? null : redactAcpPreviewText(JSON.stringify(record.result), MAX_ACP_RESULT_PREVIEW_CHARS));
       const nextSnap = { status: record.status, result: previewResult, errorText: record.errorText };
       try {
@@ -3792,7 +2346,7 @@ export class AcpExecutor implements TaskExecutor {
             taskId: workSessionId,
             taskRevision,
             attemptId,
-            permissionMode: record.permissionMode,
+            permissionMode: record.permissionMode as PermissionMode,
             status: "pending",
             approvalState: "not_required",
             executionState: "dispatching",
@@ -3884,7 +2438,7 @@ export class AcpExecutor implements TaskExecutor {
         const isReadOnly = toolKind === "read"
           || toolKind === "search"
           || toolKind === "think"
-          || (extractedCommand !== null && isSafeReadOnlyShellCommand(extractedCommand));
+          || (extractedCommand !== null && classifyAcpShellRisk(extractedCommand, pooled.cwd, pooled.boundary.writeRoots, pooled.boundary).level === "read");
         const sideEffect = prev ? (prev.sideEffect && !isReadOnly) : !isReadOnly;
 
         const prevShortName = prev?.toolName ? prev.toolName.replace(/^acp:[^:]+:/, "") : "";
@@ -3914,7 +2468,7 @@ export class AcpExecutor implements TaskExecutor {
             }
           }
         }
-        if (Array.isArray(u.content)) {
+        if (!isReadOnly && Array.isArray(u.content)) {
           for (const block of u.content) {
             if (block.type === "diff" && block.path) {
               const normalized = normalizeAcpDiffPath(block.path, pooled.cwd);
@@ -3961,7 +2515,7 @@ export class AcpExecutor implements TaskExecutor {
           taskId: workSessionId,
           taskRevision,
           attemptId,
-          permissionMode: decisionSourceToPermissionMode(decisionSource),
+          permissionMode: decisionSource,
           sideEffect,
           status,
           approvalState: status === "rejected" ? "rejected" : "not_required",
@@ -3997,11 +2551,9 @@ export class AcpExecutor implements TaskExecutor {
           request.dataClass,
           permReq,
           { traceId, parentSpanId: acpSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" },
-          agentConfig.dangerouslySkipPermissions,
           {
             effectiveMode,
             cwd: pooled.cwd,
-            worktreeIsolated: Boolean(pooled.worktree?.isolated),
             worktreePath: pooled.worktree?.worktreePath ?? null,
             boundary: pooled.boundary,
             backgroundApprovalPolicy: request.backgroundApprovalPolicy ?? "wait",
@@ -4113,6 +2665,7 @@ export class AcpExecutor implements TaskExecutor {
         : null;
       const finalized: ToolExecutionRecord = {
         ...rec,
+        permissionMode: resolveToolDecisionSource(tcId, false),
         status: finalizePendingStatus,
         executionState: statusToExecutionState(finalizePendingStatus),
         errorText: rec.errorText ?? finalizeErrorText,
@@ -4147,18 +2700,24 @@ export class AcpExecutor implements TaskExecutor {
     }
 
     const wtSummary = pooled.worktree ? inspectWorktreeChanges(pooled.worktree) : null;
-    for (const f of wtSummary?.changedFiles ?? []) diffPaths.add(f);
     const handoffMetadata = pooled.worktree?.isolated
       ? await buildWorktreeHandoffMetadataAsync({
           worktree: pooled.worktree,
           wtSummary,
           agentConfig: pooled.agentConfig,
           externalConversationId: pooled.acpSessionId,
-          extraDiffPaths: diffPaths,
         })
       : undefined;
     const configWarnings = pooled.configWarnings?.length ? [...pooled.configWarnings] : undefined;
-    const changedFiles = handoffMetadata ? handoffMetadata.changedFiles : Array.from(diffPaths);
+    let gitChangedFiles: string[] | undefined;
+    if (scopeBase && cleanStart?.ok && !cleanStart.stdout) {
+      const [tracked, untracked] = await Promise.all([
+        runGitCaptureAsync(["diff", "--no-renames", "--name-only", "-z", scopeBase, "--"], pooled.cwd),
+        runGitCaptureAsync(["ls-files", "--others", "--exclude-standard", "-z"], pooled.cwd),
+      ]);
+      if (tracked.ok && untracked.ok) gitChangedFiles = (tracked.stdout + untracked.stdout).split("\0").filter(Boolean);
+    }
+    const changedFiles = gitChangedFiles ?? handoffMetadata?.changedFiles ?? [];
     const diffSummary = (handoffMetadata?.diffStat || wtSummary?.diffStat) || undefined;
     // B5: Preserve auto-managed worktree path when pausing for background approval even if still clean!
     const resolvedWorktreePath = pooled.worktree?.isolated
@@ -4215,6 +2774,8 @@ export class AcpExecutor implements TaskExecutor {
       externalConversationId: pooled.acpSessionId,
       worktreePath: resolvedWorktreePath,
       changedFiles: changedFiles.length ? changedFiles : undefined,
+      gitChangedFiles,
+      locationHints: [...diffPaths],
       diffSummary,
       handoffMetadata,
       externalUsage: usage,

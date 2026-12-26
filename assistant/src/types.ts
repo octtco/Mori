@@ -1101,7 +1101,7 @@ export interface ModelProvider {
 
 export interface ToolExecutionRecord {
   id: string; sessionId: string; messageId: string | null; toolName: string; args: Record<string, unknown>;
-  argsHash: string; idempotencyKey: string | null; permissionMode: PermissionMode; status: ToolExecutionStatus;
+  argsHash: string; idempotencyKey: string | null; permissionMode: PermissionMode | "host_policy" | "provider_native" | "explicit_approval" | "isolated_execution" | "unobserved"; status: ToolExecutionStatus;
   approvalState?: ApprovalState; executionState?: ExecutionState;
   operationId?: string | null; taskId?: string | null; taskRevision?: number | null; attemptId?: string | null;
   targetVersion?: string | null; expiresAt?: string | null;

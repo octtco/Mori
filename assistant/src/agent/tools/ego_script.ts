@@ -1,6 +1,18 @@
-// Runs in the CLI's fresh Node VM. INPUT is the only interpolated value.
+// Shared with the CLI VM. Keep this parser self-contained.
+export function parseSnapshotLine(line: string) {
+  const ref = /(?:@|ref=)(\d+)/.exec(line)?.[1];
+  const role = /(?:role[:=]"?|\b)(button|link|textbox|checkbox|dialog|form|alertdialog|region|group|banner|input)\b/i.exec(line)?.[1]?.toLowerCase();
+  const name = /(?:name=|\b(?:button|link|textbox|checkbox|dialog|form)\s+)["']([^"']+)["']/i.exec(line)?.[1]
+    ?? line.replace(/@\d+|\[ref=\d+\]|^\s*[-*]\s*|\b(?:button|link|textbox|checkbox)\b/gi, "").trim();
+  const selector = /(?:css[:=]|selector=["']?)([^\s"']+)/.exec(line)?.[1];
+  return { ref: ref && `@${ref}`, role, name, selector };
+}
+
+// Runs in the CLI's fresh Node VM. INPUT carries all request data.
 export const EGO_SCRIPT = String.raw`
 const { action, savedSpaceId, spaceName, timeoutMs: timeout } = INPUT;
+const { createHash } = await import('node:crypto');
+const digest = text => createHash('sha256').update(text).digest('hex');
 const empty = { spaceId: null, pageLabel: null };
 let task, dispatched = false;
 function diagnostic(e) {
@@ -87,6 +99,25 @@ async function extract(page, selector) {
     await new Promise(resolve => setTimeout(resolve, 200));
   }
 }
+// Capture semantics, never field values. A duplicate name must not obscure a sensitive form.
+function readControls() {
+  const describe = el => el ? [el.id, el.getAttribute('name'), el.getAttribute('aria-label'), el.getAttribute('action'),
+    el.querySelector('input[type=password],input[autocomplete=one-time-code]') && 'password',
+    el.querySelector('input[autocomplete^="cc-"]') && 'payment',
+    el.querySelector('legend,h1,h2,h3,[role=heading]')?.textContent?.slice(0, 120)].filter(Boolean).join(' ') : '';
+  const nodes = document.querySelectorAll('button,a[href],input,select,textarea,[role=button],[role=checkbox]');
+  return Array.from(nodes).slice(0, 1500).map(el => {
+    const role = el.getAttribute('role') || ({ A: 'link', BUTTON: 'button', INPUT: 'textbox' })[el.tagName] || el.localName;
+    const name = el.getAttribute('aria-label') || el.getAttribute('aria-labelledby')?.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')
+      || el.labels?.[0]?.textContent || el.innerText || el.title || el.placeholder || '';
+    const form = el.form || el.closest('form,[role=form]');
+    const container = el.closest('dialog,[role=dialog],[role=alertdialog],[aria-modal=true]');
+    return { role, name: name.trim().slice(0, 240), selector: el.id ? '#' + CSS.escape(el.id) : undefined,
+      form: [el.getAttribute('type'), el.getAttribute('autocomplete'), describe(form)].filter(Boolean).join(' '),
+      container: container ? 'dialog ' + describe(container) : '' };
+  });
+}
+
 async function run() {
   const spaces = await listTaskSpaces();
   const entry = spaces.find(s => s.name === spaceName && (savedSpaceId == null || s.id === savedSpaceId));
@@ -97,14 +128,14 @@ async function run() {
     if (action === 'hand_off') return { error: '当前会话没有打开中的浏览器任务空间。' };
     if (action === 'resume') return { error: '当前会话没有可恢复的浏览器任务空间。' };
     if (action !== 'navigate') return { error: '请先使用 browser_read(action="navigate", url=...) 打开网页。' };
-    task = await taskSpace(spaceName);
+    task = await createTaskSpace(spaceName);
   } else if (entry.ownership === 'agentDelegatedToUser') {
     if (action === 'hand_off') return { spaceId: entry.id, pageLabel: INPUT.pageLabel ?? null, handedOff: true, reason: INPUT.reason };
     if (action !== 'resume') return { spaceId: entry.id, error: '浏览器控制权已移交，请等用户确认或明确要求你代为关闭弹窗/操作后，调用 browser_act(action="resume") 拿回控制权。' };
     task = await takeOverTaskSpace(entry.id);
   } else if (entry.ownership === 'agent') {
     if (action === 'resume') return { error: '当前空间未移交，请用 tabs 或 snapshot 检查页面，无需 resume。' };
-    task = await taskSpace(entry.id);
+    task = await useTaskSpace(entry.id);
   } else {
     return { error: 'USER_CONTROL：该空间不受助理控制，未接管。请用户确认后重新 navigate。', detached: entry.ownership === 'user' };
   }
@@ -122,18 +153,15 @@ async function run() {
     try {
       const tabs = await task.tabs();
       const targetLabel = INPUT.pageLabel ?? INPUT.savedPageLabel ?? null;
-      const target = (targetLabel ? tabs.find(t => t.label === targetLabel) : null)
-        ?? tabs.find(t => t.active)
-        ?? tabs[0];
-      if (target) {
-        const isWebUrl = typeof target.url === 'string' && /^https?:\/\//i.test(target.url);
-        tabInfo = {
-          pageLabel: target.label ?? targetLabel ?? null,
-          ...(isWebUrl ? { url: target.url } : {}),
-          ...(isWebUrl && target.title ? { title: target.title } : {}),
-        };
-      }
-    } catch { /* Best-effort tab metadata lookup must never block handOff(). */ }
+      const target = targetLabel ? tabs.find(t => t.label === targetLabel) : tabs.find(t => t.active) ?? tabs[0];
+      if (!target) return { spaceId, error: '交接目标页面不存在。' };
+      const isWebUrl = typeof target.url === 'string' && /^https?:\/\//i.test(target.url);
+      tabInfo = {
+        pageLabel: target.label ?? targetLabel ?? null,
+        ...(isWebUrl ? { url: target.url } : {}),
+        ...(isWebUrl && target.title ? { title: target.title } : {}),
+      };
+    } catch (e) { return { spaceId, error: diagnostic(e) }; }
     await task.handOff();
     return { spaceId, pageLabel: INPUT.pageLabel ?? INPUT.savedPageLabel ?? null, ...tabInfo, handedOff: true, reason: INPUT.reason };
   }
@@ -161,6 +189,12 @@ async function run() {
     return { ...await info(), ...result };
   }
   if (action === 'snapshot' && INPUT.scope === 'subtree' && !/^@\d+$/.test(INPUT.root ?? '')) return { error: '子树快照需要 root（例如 @12）。' };
+  if (INPUT.expectedPageVersion != null || INPUT.expectedSnapshot != null) {
+    const current = await page.snapshot(INPUT.expectedScope);
+    const stale = INPUT.expectedPageVersion != null ? digest(current) !== INPUT.expectedPageVersion : current !== INPUT.expectedSnapshot;
+    if (stale || (INPUT.expectedUrl && await page.url() !== INPUT.expectedUrl))
+      return { spaceId, pageLabel, error: 'STALE_SNAPSHOT：页面已变化，请重新 snapshot。' };
+  }
   let receipt;
   const pointer = INPUT.label ? { label: INPUT.label } : {};
   switch (action) {
@@ -200,9 +234,42 @@ async function run() {
       content.hint = diagnostic(e);
     }
   }
-  const snapshotClipped = snapshot?.length > 120000;
-  return { ...await info(), snapshot: snapshotClipped ? snapshot.slice(0, 120000) : snapshot, ...content, popups,
-    ...(snapshotClipped && !preview && { sourceTruncated: true }) };
+  const pageVersion = snapshot == null ? undefined : digest(snapshot);
+  const contentVersion = snapshot == null ? undefined : digest(snapshot.replace(/(@|ref=)\d+/g, '$1'));
+  const snapshotLimit = 120000;
+  const elements = snapshot && /@\d+|ref=\d+/.test(snapshot) ? await page.evaluate(readControls, null) : undefined;
+  const snapshotTruncated = snapshot?.length > snapshotLimit;
+  if (snapshot) {
+    const parseLine = ${parseSnapshotLine};
+    const seen = new Set(), ambiguous = new Set();
+    const cssKey = selector => selector?.trim().replace(/^css[:=]/, '');
+    const dom = new Map();
+    for (const el of elements ?? []) {
+      const key = cssKey(el.selector);
+      if (!key) continue;
+      if (dom.has(key)) ambiguous.add(key);
+      dom.set(key, el);
+    }
+    for (const line of snapshot.split('\n')) {
+      const { ref, selector: rawSelector, name, role } = parseLine(line);
+      const selector = cssKey(rawSelector);
+      if (!ref && !selector && !role) continue;
+      const el = dom.get(selector);
+      if (el && (el.name !== name || (el.role && role && el.role !== role))) ambiguous.add(selector);
+      for (const key of [ref, selector, name && 'text="' + name + '"', role && name && 'role:' + role + '[name="' + name + '"]']) {
+        if (!key) continue;
+        if (seen.has(key)) ambiguous.add(key);
+        else seen.add(key);
+      }
+    }
+    if (ambiguous.size) content.ambiguousTargets = [...ambiguous];
+  }
+  if (snapshotTruncated) {
+    const end = snapshot.lastIndexOf('\n', snapshotLimit - 1) + 1;
+    snapshot = snapshot.slice(0, end);
+    content.sourceTruncated = true;
+  }
+  return { ...await info(), pageVersion, contentVersion, elements, snapshot, snapshotTruncated, ...content, popups };
 }
 const result = await run().catch(e => ({ spaceId: task?.spaceId, error: diagnostic(e), dispatched }));
 console.log('__PA_BROWSER_JSON__:' + JSON.stringify(result));

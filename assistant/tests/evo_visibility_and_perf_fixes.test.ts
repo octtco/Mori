@@ -19,9 +19,8 @@ import {
 import {
   AcpExecutor,
   computeAcpPermissionFamilyKey,
-  isHardRedLineAcpShellCommand,
+  classifyAcpShellRisk,
   isHighConfidenceSecretFilePath,
-  isSafeBalancedDevShellCommand,
 } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "../src/agent/orchestration/executors/executor_router.ts";
 import { LearningWorker } from "../src/agent/orchestration/learning_worker.ts";
@@ -246,8 +245,7 @@ describe("Fix #1 — ASSISTANT_DISABLE_KEYCHAIN=1 false-positive secret block & 
   test("auto-approves benign test env assignments + verify.ts under balanced while keeping real keychain files & security commands hard-blocked", () => {
     const liveCommand = "bun assistant/scripts/verify.ts --only=lint && cd assistant && ASSISTANT_DISABLE_KEYCHAIN=1 bun test tests/arch_guard.test.ts";
     expect(isHighConfidenceSecretFilePath(liveCommand)).toBe(false);
-    expect(isSafeBalancedDevShellCommand(liveCommand)).toBe(true);
-    expect(isHardRedLineAcpShellCommand(liveCommand)).toBe(false);
+    expect(classifyAcpShellRisk(liveCommand).level === "hard_red_line").toBe(false);
 
     const benignCommands = [
       "ASSISTANT_DISABLE_KEYCHAIN=1 bun test tests/arch_guard.test.ts",
@@ -258,8 +256,7 @@ describe("Fix #1 — ASSISTANT_DISABLE_KEYCHAIN=1 false-positive secret block & 
     ];
     for (const cmd of benignCommands) {
       expect({ cmd, secret: isHighConfidenceSecretFilePath(cmd) }).toEqual({ cmd, secret: false });
-      expect({ cmd, balanced: isSafeBalancedDevShellCommand(cmd) }).toEqual({ cmd, balanced: true });
-      expect({ cmd, redLine: isHardRedLineAcpShellCommand(cmd) }).toEqual({ cmd, redLine: false });
+      expect({ cmd, redLine: classifyAcpShellRisk(cmd).level === "hard_red_line" }).toEqual({ cmd, redLine: false });
     }
 
     // Permission family key strips benign test env prefix so deny/ask rules on `acp:execute:bun:test` still match!
@@ -281,8 +278,7 @@ describe("Fix #1 — ASSISTANT_DISABLE_KEYCHAIN=1 false-positive secret block & 
       "ASSISTANT_DISABLE_KEYCHAIN=1 rm -rf /tmp/x",
     ];
     for (const cmd of dangerousEnvCommands) {
-      expect({ cmd, balanced: isSafeBalancedDevShellCommand(cmd) }).toEqual({ cmd, balanced: false });
-      expect({ cmd, redLine: isHardRedLineAcpShellCommand(cmd) }).toEqual({ cmd, redLine: true });
+      expect({ cmd, redLine: classifyAcpShellRisk(cmd).level === "hard_red_line" }).toEqual({ cmd, redLine: true });
     }
 
     // Real keychain files and macOS `security` credential lookups stay hard-blocked!
@@ -307,8 +303,7 @@ describe("Fix #1 — ASSISTANT_DISABLE_KEYCHAIN=1 false-positive secret block & 
       "security find-generic-password -a alice -s openai -w",
       "security dump-keychain login.keychain",
     ]) {
-      expect({ cmd, balanced: isSafeBalancedDevShellCommand(cmd) }).toEqual({ cmd, balanced: false });
-      expect({ cmd, redLine: isHardRedLineAcpShellCommand(cmd) }).toEqual({ cmd, redLine: true });
+      expect({ cmd, redLine: classifyAcpShellRisk(cmd).level === "hard_red_line" }).toEqual({ cmd, redLine: true });
     }
   });
 
@@ -352,28 +347,14 @@ describe("Fix #1 — ASSISTANT_DISABLE_KEYCHAIN=1 false-positive secret block & 
 
     const ws = app.workSessions.spawnWorkSession({
       title: "Keychain false-positive regression E2E",
+      worktreePath: createRepo(),
       goal: `SCENARIO:${JSON.stringify(steps)}`,
       profile: "coding",
     });
 
-    const seenIds = new Set<string>();
-    for (const expectedTitle of ["login.keychain-db", "security find-generic-password"]) {
-      const card = await waitFor(() =>
-        app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws.workSession.id && !seenIds.has(a.id)),
-      );
-      seenIds.add(card.id);
-      expect(card.title).toContain(expectedTitle);
-      const rejectRes = await fetch(`${base}/api/inbox/${encodeURIComponent(card.id)}/reject`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ note: "blocked keychain access" }),
-      });
-      expect(rejectRes.status).toBe(200);
-    }
-
     await ws.completion;
     const allCards = app.toolGateway.ledger.listApprovals().filter((a) => a.sessionId === ws.workSession.id);
-    expect(allCards).toHaveLength(2);
+    expect(allCards).toHaveLength(0);
 
     const logs = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { stepId?: string; chosen?: string });
     expect(logs.map((e) => [e.stepId, e.chosen])).toEqual([

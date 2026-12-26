@@ -76,6 +76,7 @@ export interface TaskExecutionRequest {
   executionModeIntent?: ExecutionModeIntent;
   /** When true, fail closed with `isolation_unavailable` if requested mode/boundary negotiation fails. */
   requireVerifiedBoundary?: boolean;
+  verifyFileScope?: boolean;
   /** Background unattended sessions can release live child processes immediately on approval instead of waiting 30m. */
   backgroundApprovalPolicy?: "wait" | "pause_and_release";
   /** Host-owned AGENTS.md contract injected on fresh external ACP sessions to override repo defaults when conflicting. */
@@ -107,6 +108,9 @@ export interface TaskExecutionResult {
   externalConversationId?: string | null;
   worktreePath?: string | null;
   changedFiles?: string[];
+  /** Host-collected Git paths. Undefined means no reliable snapshot. */
+  gitChangedFiles?: string[];
+  locationHints?: string[];
   diffSummary?: string;
   externalUsage?: ExternalExecutorUsage;
   deviceOffline?: boolean;
@@ -119,6 +123,7 @@ export interface TaskExecutor {
   readonly capabilities?: ExecutorCapabilities;
   resolveExecutionTarget?(params: {
     profile?: "general" | "coding";
+    taskKind?: string | null;
     explicitExecutor?: string;
     acpAgentId?: string;
     allowDisabled?: boolean;
@@ -131,6 +136,7 @@ export interface TaskExecutor {
   };
   resolveNodeRoute?(params: {
     profile?: "general" | "coding";
+    taskKind?: string | null;
     explicitExecutor?: string;
     acpAgentId?: string;
     nodeId?: string;
@@ -158,17 +164,20 @@ export interface BrowserReadRequest {
   spaceName?: string; saveScreenshotPath?: string; keepPages?: string[]; timeoutMs?: number;
 }
 export interface BrowserReadResult {
+  pageVersion?: string; contentVersion?: string; elements?: import("../core/permission_policy.ts").BrowserElement[];
   adapter: string; action: BrowserReadRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
   url?: string; title?: string; snapshot?: string; text?: string; hint?: string; sourceTruncated?: boolean; totalChars?: number; offset?: number;
   hasMore?: boolean; nextOffset?: number; screenshotPath?: string; tabs?: BrowserTabInfo[]; closed?: boolean; notice?: string;
 }
 export interface BrowserActRequest {
+  expectedPageVersion?: string; expectedSnapshot?: string; expectedUrl?: string; expectedScope?: Pick<BrowserReadRequest, "scope" | "root">; pageVersion?: string; intent?: "consent" | "dismiss" | "continue" | "observe";
   sessionKey: string; action: "click" | "fill" | "press" | "select" | "scroll" | "wait" | "resume";
   pageLabel?: string; selector?: string; value?: string; selectBy?: "auto" | "value" | "label" | "index";
   scrollDeltaY?: number; waitForSelector?: string; waitForUrl?: string; label?: string;
   includeSnapshot?: boolean; timeoutMs?: number;
 }
 export interface BrowserActResult {
+  pageVersion?: string; contentVersion?: string; elements?: import("../core/permission_policy.ts").BrowserElement[];
   adapter: string; action: BrowserActRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
   url?: string; title?: string; snapshot?: string; text?: string; hint?: string; sourceTruncated?: boolean; popups?: Array<{ label: string }>;
   dialog?: { type?: string; message?: string } | null; notice?: string;

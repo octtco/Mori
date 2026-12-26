@@ -562,8 +562,8 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
       expect(detail.session.status).toBe("completed");
       expect(detail.spec.worktreePath).toBeTruthy();
       expect(detail.spec.worktreePath).not.toBe(repoDir);
-      // Isolated worktree uses configured `accept-edits` mode!
-      expect(readLogEntries(logFile).some((e) => e.event === "session/set_mode" && e.modeId === "accept-edits")).toBe(true);
+      // Isolated worktree negotiates workspace-write.
+      expect(readLogEntries(logFile).some((e) => e.event === "session/set_mode" && e.modeId === "workspace-write")).toBe(true);
       // Main repo stays spotless and user's dirty file is preserved
       expect(fs.readFileSync(path.join(repoDir, "notes.txt"), "utf8")).toBe("USER_UNCOMMITTED_WORK_DO_NOT_TOUCH\n");
       expect(fs.readFileSync(path.join(repoDir, "app.ts"), "utf8")).toBe("export const version = 1;\n");

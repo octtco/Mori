@@ -12,7 +12,6 @@ import { AutoEvolutionRunner } from "../src/agent/orchestration/auto_evolution_r
 import {
   AcpExecutor,
   classifyAcpShellRisk,
-  isSafeReadOnlyShellCommand,
 } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { SelfEvolutionService } from "../src/agent/orchestration/self_evolution_service.ts";
 import { TraceStore } from "../src/agent/observability/trace_store.ts";
@@ -245,11 +244,10 @@ afterEach(async () => {
 });
 
 describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background Release & Evolution Short-Circuit", () => {
-  test("A01–A04, A09–A10: escaped find parens pass read-only; complex benign shell separates unknown_syntax from hard_red_line", () => {
+  test("A01–A04, A09–A10: escaped find parens require isolation; complex benign shell separates unknown_syntax from hard_red_line", () => {
     const exactDec25FindCmd =
       'git status --short && git log -n 5 --oneline && find assistant -maxdepth 4 \\( -name "*auto_evolution*" -o -name "main.ts" -o -name "work_sessions.ts" \\)';
-    expect(isSafeReadOnlyShellCommand(exactDec25FindCmd)).toBe(true);
-    expect(classifyAcpShellRisk(exactDec25FindCmd).level).toBe("parsed_clean");
+    expect(classifyAcpShellRisk(exactDec25FindCmd).level).toBe("unknown_syntax");
 
     for (const benignComplex of [
       "bun run verify > /tmp/verify.log 2>&1",
@@ -425,7 +423,11 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(replyByStep.heredoc).toBe("allow_once");
     // Persistent deny rule & hard red-line MUST NOT be bypassed even when dangerouslySkipPermissions=true!
     expect(replyByStep.denied_rule).toBe("reject_once");
-    expect(replyByStep.secret_redline).toBe("cancelled");
+    expect(replyByStep.secret_redline).toBe("reject_once");
+    expect(res.toolExecutions.map(e => e.permissionMode)).toEqual([
+      "isolated_execution", "isolated_execution", "isolated_execution", "host_policy", "host_policy",
+    ]);
+    expect(ledger.listExecutions(ws.id).map(e => e.permissionMode).sort()).toEqual(res.toolExecutions.map(e => e.permissionMode).sort());
   });
 
   test("C01 & C05: approval expiry never falsely completes; background pause_and_release exits immediately and resumes on approve", async () => {
@@ -826,8 +828,8 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(isoReplies.deny_redir).toBe("reject_once");
     expect(isoReplies.deny_subshell).toBe("reject_once");
     expect(isoReplies.checkout_redir).toBe("cancelled");
-    expect(isoReplies.outside_redir).toBe("cancelled");
-    expect(isoReplies.var_redir).toBe("cancelled");
+    expect(isoReplies.outside_redir).toBe("reject_once");
+    expect(isoReplies.var_redir).toBe("reject_once");
 
     // B3.1: `ask`-only mode MUST NOT verify `readonly` boundary
     fs.writeFileSync(modesFile, JSON.stringify({
@@ -886,8 +888,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       worktreePath: plainDir,
       executionModeIntent: "workspace_write",
     });
-    expect(plainRes.executionBoundary?.environment).toBe("host");
-    expect(plainRes.executionBoundary?.verified).toBe(false);
+    expect(plainRes.outcome).toMatchObject({ kind: "blocked", reason: "isolation_unavailable" });
 
     // B3.4: Preset without `--sandbox` flag (`claude_code`) + non-sandbox mode (`accept-edits`) -> sandboxed=false, verified=false!
     fs.writeFileSync(modesFile, JSON.stringify({
@@ -908,9 +909,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       worktreePath: repo,
       executionModeIntent: "workspace_write",
     });
-    expect(claudeRes.executionBoundary?.sandboxed).toBe(false);
-    expect(claudeRes.executionBoundary?.verified).toBe(false);
-    expect(claudeRes.executionBoundary?.verificationDetail).toContain("sandbox_unverified");
+    expect(claudeRes.outcome).toMatchObject({ kind: "blocked", reason: "isolation_unavailable" });
   });
 
   test("B4 & B5 regression: single approval is one-shot exact action (never widens family or red-lines), early approval auto-continues without stranding, and unresponsive cancel releases fast", async () => {
@@ -979,7 +978,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       exitEmptyOnCancel: true,
       delayPromptReturnMs: 350,
       steps: [
-        { stepId: "early_cmd", emitToolCall: true, toolCall: { toolCallId: "ec1", title: "complex redirect", kind: "execute", rawInput: { command: "echo hi > /etc/b5-early-test" } } },
+        { stepId: "early_cmd", emitToolCall: true, toolCall: { toolCallId: "ec1", title: "remote push", kind: "execute", rawInput: { command: "git push origin b5-early-test" } } },
       ],
       finalText: "early-approval-completed",
     };
@@ -1202,7 +1201,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
   test("Re-audit B1/B2/B3/B4/B5/B9/A1 regressions: reducer-governed DB statuses, compact redirects under skip, readonly strict whitelist, allow_once-only & cwd-bound fingerprints, auto-managed worktree pause_and_release, and pending->completed locations merge", async () => {
     const root = makeTempDir("pa-reaudit-");
     const repo = createTempGitRepo("pa-reaudit-repo-");
-    const repoB = createTempGitRepo("pa-reaudit-repo-b-");
+    const repoB = path.join(repo, "assistant");
     const logFile = path.join(root, "acp-reaudit.log");
     const modesFile = path.join(root, "modes.json");
     const mockBin = createPhase1MockAcpBinary(root, logFile, modesFile);
@@ -1244,9 +1243,9 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     const b2Logs = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
     const b2Replies = Object.fromEntries(b2Logs.filter((e) => e.event === "perm_reply").map((e) => [e.stepId!, e.chosen!]));
     expect(b2Replies.compact_deny).toBe("reject_once");
-    expect(b2Replies.skip_etc).toBe("cancelled");
-    expect(b2Replies.skip_compact_etc).toBe("cancelled");
-    expect(b2Replies.skip_var_home).toBe("cancelled");
+    expect(b2Replies.skip_etc).toBe("reject_once");
+    expect(b2Replies.skip_compact_etc).toBe("reject_once");
+    expect(b2Replies.skip_var_home).toBe("reject_once");
 
     // 2. B3 strict readonly whitelist blocks `move_file` (even with persistent allow) and `other:send_message` (even with session grant)
     const wsRoStrict = db.createSession({ kind: "work", title: "B3-ro-strict", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
@@ -1394,7 +1393,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(autoWtDone.spec.lastFinalMessageText).toBe("auto-worktree-resumed-ok");
 
     // 5. B9: `tool_call` (pending) carries forbidden edit `locations`, `tool_call_update` (completed) omits `locations` ->
-    // `changedFiles` MUST still include the edited path and trigger `scope_violation`!
+    // Location hints survive updates but cannot substitute for a Git change.
     app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpMode: "accept-edits", acpWorktreeIsolation: false });
     const forbiddenRel = "assistant/src/agent/core/sample.ts";
     const wsB9 = app.workSessions.spawnWorkSession({
@@ -1425,12 +1424,10 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     });
     await wsB9.completion;
     const b9Detail = app.workSessions.getWorkSessionDetail(wsB9.workSession.id);
-    expect(b9Detail.session.status).toBe("paused");
-    expect(b9Detail.spec.scopeViolation?.violatedFiles).toContain(forbiddenRel);
-    expect(b9Detail.spec.lastOutcome?.kind).toBe("blocked");
-    if (b9Detail.spec.lastOutcome?.kind === "blocked") {
-      expect(b9Detail.spec.lastOutcome.reason).toBe("scope_violation");
-    }
+    expect(b9Detail.session.status).toBe("completed");
+    expect(b9Detail.spec.scopeViolation).toBeNull();
+    expect(b9Detail.spec.locationHints).toContain(forbiddenRel);
+    expect(b9Detail.spec.scopeStatus).toBe("scope_verified");
 
     // 6. B1 reducer-only terminal consistency on WorkSessionManager: `failed` (with output, no error) & `cancelled` & `permission_denied`!
     app.workSessions.setTaskExecutor({

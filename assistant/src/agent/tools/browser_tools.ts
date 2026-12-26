@@ -6,7 +6,8 @@ import path from "node:path";
 import { assertSafeExternalUrl, IndeterminateSideEffectError, isPrivateOrLocalIp, type SsrfCheckOptions, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { TOOL_OUTPUT_SPILL_THRESHOLD_CHARS } from "../core/tool_executor.ts";
-import { classifyBrowserActRisk, DEFAULT_TRUST_PROFILE, type TrustProfile } from "../core/permission_policy.ts";
+import { scopeResult, toolTaskContext, type PermissionPolicyManager, type TrustProfile } from "../core/permission_policy.ts";
+import { BrowserContinuations, browserDecision } from "./browser_continuation.ts";
 import { EGO_SCRIPT } from "./ego_script.ts";
 import { detectImageMime } from "../core/context_builder.ts";
 import type {
@@ -250,7 +251,8 @@ const common = {
 } as const;
 const external = { egressTarget: "search_mcp", resultDataClass: "personal", untrustedOutput: true } as const;
 
-export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapshotChars = 7_000, maxExtractChars = 6_000, getTrustProfile, resolveSessionKey }: {
+export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapshotChars = 7_000, maxExtractChars = 6_000, getTrustProfile, resolveSessionKey, policy, continuations = new BrowserContinuations() }: {
+  policy?: PermissionPolicyManager; continuations?: BrowserContinuations;
   adapter: BrowserAdapter; workspace: ReversibleWorkspace; ssrfOptions?: SsrfCheckOptions; maxSnapshotChars?: number; maxExtractChars?: number;
   getTrustProfile?: () => TrustProfile;
   resolveSessionKey?: (sessionId: string) => string;
@@ -267,8 +269,10 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
       pageLabel: result.pageLabel && limited(result.pageLabel, 100), notice: result.notice && limited(result.notice, 400),
     };
   }
-  async function clean(result: BrowserReadResult | BrowserActResult | BrowserHandOffResult) {
-    if (result.url && result.url !== "about:blank") await checkedUrl(result.url);
+  async function checkPageUrl(url: string) {
+    if (url !== "about:blank") await checkedUrl(url);
+  }
+  function clean(result: BrowserReadResult | BrowserActResult | BrowserHandOffResult) {
     return {
       ...metadata(result), url: result.url && limited(result.url, 1500), title: result.title && limited(result.title, 500),
       hint: "hint" in result && result.hint ? limited(result.hint, 400) : undefined,
@@ -312,7 +316,11 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
       ...(hasMore && { nextOffset: start + chunk.length }) });
     return out;
   }
-  return [
+  const decide = browserDecision(policy, getTrustProfile);
+  const sessionKeyFor = (id: string) => resolveSessionKey?.(id) ?? id;
+  const currentKey = () => sessionKeyFor(toolTaskContext.getStore()?.sessionId ?? "");
+  const targetVersion = (key: string) => continuations.get(key)?.pageVersion ?? "unobserved";
+  const tools: ToolHandler[] = [
     {
       descriptor: {
         name: "browser_read",
@@ -334,11 +342,11 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
         const { action, pageLabel, timeoutMs, url, scope, root, selector, offset, maxChars, keepPages, spaceName, reason } = args as
           Omit<BrowserReadRequest, "action" | "sessionKey"> & { action: typeof readActions[number]; reason?: string };
         if (!readActions.includes(action)) throw new Error("未知浏览器读取操作。");
-        const sessionKey = resolveSessionKey ? resolveSessionKey(ctx.sessionId) : ctx.sessionId;
+        const sessionKey = sessionKeyFor(ctx.sessionId);
         const base = { sessionKey, pageLabel, timeoutMs };
         if (action === "hand_off") {
-          const result = await adapter.handOff({ ...base, reason: reason?.trim() || "需要用户在浏览器中完成登录、验证码、二次验证或支付等人工步骤。" });
-          return { output: { ...await clean(result), action, handedOff: result.handedOff, reason: limited(result.reason, 500) } };
+          const result = await continuations.handOff({ ...base, reason: reason?.trim() || "需要用户在浏览器中完成登录、验证码、二次验证或支付等人工步骤。" }, ctx.sessionId, adapter, decide, checkPageUrl);
+          return { output: { ...clean(result), action, handedOff: result.handedOff, pageVersion: targetVersion(sessionKey), reason: limited(result.reason, 500) } };
         }
         if (action === "navigate") {
           if (!url?.trim()) throw new Error("navigate 需要 url。");
@@ -373,8 +381,14 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
             }
             return { output: { ...baseOutput, tabs, omittedTabs: all.length - tabs.length || undefined } };
           }
-          if (action === "close") return { output: { ...baseOutput, closed: result.closed } };
-          const output = { ...await clean(result), action };
+          if (action === "close") {
+            continuations.observe(sessionKey, ctx.sessionId, result);
+            return { output: { ...baseOutput, closed: result.closed } };
+          }
+          if (result.url) await checkPageUrl(result.url);
+          const cleanPage = clean(result);
+          continuations.observe(sessionKey, ctx.sessionId, scope ? { ...result, snapshotScope: { scope, root: root?.trim() } } : result);
+          const output = { ...cleanPage, action, pageVersion: targetVersion(sessionKey) };
           if (relative) {
             verifyScreenshot(workspace, relative);
             return { output: { ...output, screenshotWorkspacePath: relative } };
@@ -391,10 +405,12 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
     },
     {
       descriptor: {
-        name: "browser_act", description: "交互或等待（balanced 档位下常规浏览/点击/滚动/关闭登录诱导弹窗/普通网页使用须知与免责确认免审批，仅删除/支付/提交登录与填写凭据将自动拦截审批）。弹窗标签请指定 pageLabel；可关闭的登录诱导遮罩可直接点关闭按钮或按 Escape 尝试关掉；仅原生 JS 对话框阻塞(DIALOG_BLOCKED)或真正强制登录/验证码/2FA/支付需 hand_off。用户完成人工操作，或明确要求由你关闭弹窗/代点普通确认时，立即调用 resume 拿回控制权并执行。",
+        name: "browser_act", description: "交互或等待。元素操作须先取得当前页面快照，失效请重新 snapshot。（balanced 档位下常规浏览/点击/滚动/关闭登录诱导弹窗/普通网页使用须知与免责确认免审批，仅删除/支付/提交登录与填写凭据将自动拦截审批）。弹窗标签请指定 pageLabel；可关闭的登录诱导遮罩可直接点关闭按钮或按 Escape 尝试关掉；仅原生 JS 对话框阻塞(DIALOG_BLOCKED)或真正强制登录/验证码/2FA/支付需 hand_off。用户完成人工操作，或明确要求由你关闭弹窗/代点普通确认时，立即调用 resume 拿回控制权并执行。",
         defaultPermission: "scoped", sideEffect: true, ...external,
         nonSandboxWarning: "将在你本机已登录的浏览器中执行真实网页交互操作（点击/填写/提交等），请核对目标与参数；登录、验证码、2FA 或支付步骤请改用 browser_read(action='hand_off') 交由用户手动完成。",
         parameters: { type: "object", required: ["action"], additionalProperties: false, properties: {
+          intent: { type: "string", enum: ["consent", "dismiss", "continue", "observe"], description: "resume 后从新快照唯一匹配并执行用户指明的操作" },
+          pageVersion: { type: "string" },
           ...common, action: { type: "string", enum: actActions }, selector: { type: "string" }, value: { type: "string" },
           selectBy: { type: "string", enum: ["auto", "value", "label", "index"] },
           scrollDeltaY: { type: "integer", minimum: -5000, maximum: 5000 },
@@ -402,20 +418,13 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
           label: { type: "string", maxLength: 80, description: "仅用于 click/scroll 的 3–6 词光标说明" }, includeSnapshot: { type: "boolean" },
         } },
       },
+      getTargetVersion: () => targetVersion(currentKey()),
       checkScope(args) {
-        const profile = getTrustProfile ? getTrustProfile() : DEFAULT_TRUST_PROFILE;
-        if (profile === "strict") {
-          return { allowed: false, escalateToApproval: true, reason: "当前权限档位为严格模式（strict），网页交互操作需单次审批确认。" };
-        }
-        const verdict = classifyBrowserActRisk(args);
-        if (verdict.highRisk) {
-          return { allowed: false, escalateToApproval: true, reason: verdict.reason };
-        }
-        return { allowed: true };
+        return scopeResult(continuations.evaluate(currentKey(), args, decide));
       },
       async execute(args, ctx) {
         if (ctx.channelDataScope === "public_only") throw new Error("公开渠道禁止操作个人浏览器。");
-        const sessionKey = resolveSessionKey ? resolveSessionKey(ctx.sessionId) : ctx.sessionId;
+        const sessionKey = sessionKeyFor(ctx.sessionId);
         const request = { ...args, sessionKey } as BrowserActRequest;
         const { action, selector, value, selectBy, waitForSelector, waitForUrl } = request;
         if (!actActions.includes(action)) throw new Error("未知浏览器交互操作。");
@@ -423,15 +432,21 @@ export function createBrowserTools({ adapter, workspace, ssrfOptions, maxSnapsho
         if (["fill", "press", "select"].includes(action) && (typeof value !== "string" || (action === "press" && !value.trim()))) throw new Error(`${action} 需要 value。`);
         if (action === "select" && selectBy === "index" && (!/^\d+$/.test(value!) || !Number.isSafeInteger(Number(value)))) throw new Error("select 索引必须是非负整数。");
         if (action === "wait" && !waitForSelector?.trim() && !waitForUrl?.trim()) throw new Error("wait 需要 waitForSelector 或 waitForUrl。");
-        const result = await adapter.act(request);
+        const approved = policy?.isApprovedDispatch("browser_act", args, ctx, targetVersion(sessionKey)) ?? false;
+        const result = await continuations.act(request, ctx, adapter, decide, approved, checkPageUrl);
         const dialog = result.dialog && { type: result.dialog.type && limited(result.dialog.type, 40), message: result.dialog.message && limited(result.dialog.message, 800) };
         const popups = result.popups?.slice(0, 12).map(({ label }) => ({ label: limited(label, 60) }));
         const hint = [dialog && "对话框阻塞，请 hand_off 让用户处理，再确认 resume。",
           popups?.length && `新标签：用 browser_read(action="snapshot", pageLabel="${popups[0]!.label}") 切换，或用 tabs 查看。`].filter(Boolean).join(" ");
-        const base = { ...await clean(result), action, popups, dialog };
+        const base = { ...clean(result), action, popups, dialog, pageVersion: targetVersion(sessionKey),
+          ...("evidence" in result && { evidence: result.evidence }) };
         if (hint) base.hint = hint;
         return { output: observation(result, base) };
       },
     },
   ];
+  return tools.map(tool => ({
+    ...tool,
+    execute: (args, ctx) => continuations.exclusive(sessionKeyFor(ctx.sessionId), ctx.sessionId, args.action, () => tool.execute(args, ctx)),
+  }));
 }

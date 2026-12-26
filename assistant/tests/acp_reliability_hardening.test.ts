@@ -151,7 +151,7 @@ rl.on("line", async (raw) => {
   }
 
   if (msg.method === "session/set_mode") {
-    if (REJECT_CONFIG) {
+    if (REJECT_CONFIG && msg.params.modeId !== "workspace-write") {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "mode unsupported" } });
     } else {
       send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
@@ -495,8 +495,8 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       expect(res.handoffMetadata?.baseCommit).toBe(expectedBaseCommit);
       expect(res.changedFiles).toContain("reused_change.txt");
       // Config rejections captured instead of silently swallowed!
-      expect(res.configWarnings?.length).toBeGreaterThanOrEqual(2);
-      expect(res.configWarnings?.some((w) => w.includes("session/set_mode"))).toBe(true);
+      expect(res.configWarnings?.length).toBeGreaterThanOrEqual(1);
+      expect(res.executionBoundary?.negotiatedMode).toBe("workspace-write");
       expect(res.configWarnings?.some((w) => w.includes("session/set_config_option"))).toBe(true);
 
       // Real acp_tool child spans persisted in trace_spans!
@@ -738,14 +738,14 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
               outputText: "Modified forbidden file",
               toolExecutions: [],
               aborted: false,
-              changedFiles: ["M README.md", "M src/allowed.ts"],
+              gitChangedFiles: ["README.md", "src/allowed.ts"],
             };
           }
           return {
             outputText: "Completed cleanly inside scope",
             toolExecutions: [],
             aborted: false,
-            changedFiles: ["M src/allowed.ts"],
+            gitChangedFiles: ["src/allowed.ts"],
           };
         },
       };
@@ -1011,6 +1011,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       const res1 = await executor.execute({
         workSession: ws1,
         prompt: "[READ_OUTSIDE_AND_WRITE_CN]",
+        verifyFileScope: true,
         dataClass: "personal",
         cwd: ignoredWorkspace,
       });
@@ -1018,7 +1019,8 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       expect(res1.error).toBeUndefined();
       expect(res1.worktreePath).toBeNull();
       expect(fs.existsSync(path.join(ignoredWorkspace, "设计灵感库", "配色", "美式海报-6OVwi19EptZ.md"))).toBe(true);
-      expect(res1.changedFiles).toEqual(["设计灵感库/配色/美式海报-6OVwi19EptZ.md"]);
+      expect(res1.changedFiles).toBeUndefined();
+      expect(res1.locationHints).toEqual(["设计灵感库/配色/美式海报-6OVwi19EptZ.md"]);
       expect(evaluateFileScopeGuard(res1.changedFiles ?? [], ["设计灵感库/配色/"])).toBeNull();
 
       // Same scenario in a real tracked repo -> isolated worktree + exact UTF-8 changedFiles + zero read-only pollution
@@ -1026,12 +1028,14 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       const res2 = await executor.execute({
         workSession: ws2,
         prompt: "[READ_OUTSIDE_AND_WRITE_CN]",
+        verifyFileScope: true,
         dataClass: "personal",
         cwd: repoDir,
       });
       expect(res2.aborted).toBe(false);
       expect(res2.error).toBeUndefined();
       expect(res2.worktreePath).toBeTruthy();
+      expect(res2.gitChangedFiles).toEqual(["设计灵感库/配色/美式海报-6OVwi19EptZ.md"]);
       expect(res2.changedFiles?.some((f) => f.includes("SKILL.md") || f.includes("/etc/hosts"))).toBe(false);
       expect(evaluateFileScopeGuard(res2.changedFiles ?? [], ["设计灵感库/配色/"])).toBeNull();
     } finally {

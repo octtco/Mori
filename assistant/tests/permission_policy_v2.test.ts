@@ -10,8 +10,7 @@ import {
   PermissionPolicyManager,
 } from "../src/agent/core/permission_policy.ts";
 import {
-  isHardRedLineAcpShellCommand,
-  isSafeBalancedDevShellCommand,
+  classifyAcpShellRisk,
 } from "../src/agent/orchestration/executors/acp_executor.ts";
 import type { BrowserAdapter } from "../src/agent/extensions/types.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
@@ -138,11 +137,11 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     expect(classifyBrowserActRisk({ action: "click", selector: "button.delete-account", label: "确认" })).toMatchObject({ highRisk: true, category: "delete" });
     expect(classifyBrowserActRisk({ action: "click", selector: "@8", label: "立即支付" })).toMatchObject({ highRisk: true, category: "payment" });
     expect(classifyBrowserActRisk({ action: "click", selector: "#checkout-submit", label: "提交" })).toMatchObject({ highRisk: true, category: "payment" });
-    expect(classifyBrowserActRisk({ action: "click", selector: "@5", label: "登录账号" })).toMatchObject({ highRisk: true, category: "login" });
-    expect(classifyBrowserActRisk({ action: "click", selector: "@5", label: "确认登录" })).toMatchObject({ highRisk: true, category: "login" });
-    expect(classifyBrowserActRisk({ action: "fill", selector: "input[name=password]", value: "abc" })).toMatchObject({ highRisk: true, category: "login" });
-    expect(classifyBrowserActRisk({ action: "fill", selector: "#otp", label: "输入验证码", value: "123456" })).toMatchObject({ highRisk: true, category: "login" });
-    expect(classifyBrowserActRisk({ action: "fill", selector: ".login-modal input", label: "关闭登录弹窗", value: "13800138000" })).toMatchObject({ highRisk: true, category: "login" });
+    expect(classifyBrowserActRisk({ action: "click", selector: "@5", label: "登录账号" })).toMatchObject({ highRisk: true, category: "auth" });
+    expect(classifyBrowserActRisk({ action: "click", selector: "@5", label: "确认登录" })).toMatchObject({ highRisk: true, category: "auth" });
+    expect(classifyBrowserActRisk({ action: "fill", selector: "input[name=password]", value: "abc" })).toMatchObject({ highRisk: true, category: "auth" });
+    expect(classifyBrowserActRisk({ action: "fill", selector: "#otp", label: "输入验证码", value: "123456" })).toMatchObject({ highRisk: true, category: "auth" });
+    expect(classifyBrowserActRisk({ action: "fill", selector: ".login-modal input", label: "关闭登录弹窗", value: "13800138000" })).toMatchObject({ highRisk: true, category: "auth" });
     expect(classifyBrowserActRisk({ action: "click", selector: "button.close-account", label: "close account" })).toMatchObject({ highRisk: true, category: "delete" });
 
     // Benign dismissal of closable login/signup overlays (clicking close/skip or pressing Escape) MUST NOT be blocked as login
@@ -154,6 +153,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     // Balanced dev shell commands (safe local build/test/lint/local-git & 2>&1 / 2>/dev/null)
     for (const safeCmd of [
       "bun test",
+      "bun test > /tmp/out.txt",
       "cd assistant && bun run verify",
       "bun test tests/core_agent_hardening.test.ts",
       "bun run verify",
@@ -169,8 +169,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
       "git add src/app.ts && git commit -m 'fix: update'",
       "git -C /tmp/repo status 2>&1",
     ]) {
-      expect({ safeCmd, ok: isSafeBalancedDevShellCommand(safeCmd) }).toEqual({ safeCmd, ok: true });
-      expect({ safeCmd, red: isHardRedLineAcpShellCommand(safeCmd) }).toEqual({ safeCmd, red: false });
+      expect({ safeCmd, red: classifyAcpShellRisk(safeCmd).level === "hard_red_line" }).toEqual({ safeCmd, red: false });
     }
 
     // Hard red-line commands ALWAYS rejected from auto-approve
@@ -184,14 +183,12 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
       "sudo bun test",
       "bun publish",
       "bun test && rm -rf /tmp/foo",
-      "bun test > /tmp/out.txt",
       "curl -X POST https://example.com -d '{}'",
       "cat ~/.ssh/id_rsa",
       "kill -9 1234",
       "bash -c 'bun test'",
     ]) {
-      expect({ badCmd, ok: isSafeBalancedDevShellCommand(badCmd) }).toEqual({ badCmd, ok: false });
-      expect({ badCmd, red: isHardRedLineAcpShellCommand(badCmd) }).toEqual({ badCmd, red: true });
+      expect({ badCmd, red: classifyAcpShellRisk(badCmd).level === "hard_red_line" }).toEqual({ badCmd, red: true });
     }
 
     // Wildcard pattern matcher & red-line allow-rule refusal
@@ -273,7 +270,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     expect((await fetch(`${base}/api/permissions/rules/${addAsk.rule.id}`, { method: "DELETE" })).status).toBe(404);
   });
 
-  test("3. ACP balanced mode auto-approves workspace edits + dev tests/commits, blocks deletes/pushes/outside edits, and persists remember:true across sessions", async () => {
+  test("3. ACP balanced mode auto-approves workspace edits and gates host execution, blocks deletes/pushes/outside edits, and persists remember:true across sessions", async () => {
     const root = makeTempDir("pa-acp-v2-e2e-");
     const logFile = path.join(root, "acp-v2-log.jsonl");
     const mockBin = createScenarioAcpBinary(root, logFile);
@@ -289,8 +286,8 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
 
     // Session 1 (balanced):
     // 1. in-cwd edit -> AUTO
-    // 2. bun test 2>&1 | tail -n 10 -> AUTO
-    // 3. git commit -m "ok" -> AUTO
+    // 2. bun test 2>&1 | tail -n 10 -> PROMPT
+    // 3. git commit -m "ok" -> PROMPT
     // 4. out-of-cwd edit (/etc/hosts) -> PROMPT (reject)
     // 5. delete tool (kind: delete) -> PROMPT (reject)
     // 6. git push origin main -> PROMPT (reject)
@@ -325,6 +322,8 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     };
 
     const seen = new Set<string>();
+    await rejectNextCard("Run tests", seen);
+    await rejectNextCard("Commit", seen);
     await rejectNextCard("Edit /etc/hosts", seen);
     await rejectNextCard("Delete file", seen);
     await rejectNextCard("Push remote", seen);
@@ -335,16 +334,16 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     );
     seen.add(wfCard.id);
     expect(wfCard.title).toContain("run_workflow");
-    expect((wfCard.details.acpPermission as { rememberablePattern?: string }).rememberablePattern).toBe("acp:other:run_workflow");
+    expect((wfCard.details.acpPermission as { rememberablePattern?: string }).rememberablePattern).toMatch(/^acp:other:run_workflow:[a-f0-9]{32}$/);
     const approveWf = await fetch(`${base}/api/inbox/${encodeURIComponent(wfCard.id)}/approve`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ remember: true }),
     });
     expect(approveWf.status).toBe(200);
     await ws1.completion;
 
-    // Session 1 should have created ONLY 4 cards (the 3 auto-approved steps created ZERO cards)
-    expect(app.toolGateway.ledger.listApprovals().filter((a) => a.sessionId === ws1.workSession.id)).toHaveLength(4);
-    expect(app.permissionPolicy.listRules().some((r) => r.decision === "allow" && r.pattern === "acp:other:run_workflow")).toBe(true);
+    // Session 1 should have created 6 cards (only the in-cwd edit was auto-approved)
+    expect(app.toolGateway.ledger.listApprovals().filter((a) => a.sessionId === ws1.workSession.id)).toHaveLength(6);
+    expect(app.permissionPolicy.listRules().some((r) => r.decision === "allow" && r.pattern.startsWith("acp:other:run_workflow:"))).toBe(true);
 
     // Session 2 (brand new work session!):
     // - `run_workflow` MUST auto-approve with ZERO popup thanks to persisted `remember: true` rule!
@@ -370,7 +369,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
       ["s2_denied_test", "reject_once"],
     ]);
     // Non-isolated host CWD routes through Mori (`set_mode: "default"`) so Mori enforces deny rules & red-lines
-    // while still auto-approving in-cwd edits, bun test, and git commit under balanced!
+    // while still auto-approving in-cwd edits under balanced.
     expect(logs.some((e) => e.event === "set_mode" && e.modeId === "default")).toBe(true);
   });
 
@@ -378,11 +377,12 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     const dataDir = makeTempDir("pa-personal-balanced-");
     const pim = new InMemoryPimBackend();
     const browserActs: unknown[] = [];
+    const snapshot = '@4 button "展开评论"\n@5 button "删除账号"\n@6 button "确认支付"\n@7 textbox "密码" css:input[type=password]';
     const mockBrowser: BrowserAdapter = {
       name: "mock_browser",
       checkStatus: async () => ({ adapter: "mock_browser", available: true, detail: "ok" }),
-      read: async (r) => ({ adapter: "mock_browser", spaceId: "sp_1", pageLabel: "p1", action: r.action, url: "https://example.com", title: "Example", text: "hi" }),
-      act: async (r) => { browserActs.push(r); return { adapter: "mock_browser", spaceId: "sp_1", pageLabel: "p1", action: r.action, url: "https://example.com", title: "Example" }; },
+      read: async (r) => ({ adapter: "mock_browser", spaceId: "sp_1", pageLabel: "p1", action: r.action, url: "about:blank", title: "Example", snapshot, text: "hi" }),
+      act: async (r) => { browserActs.push(r); return { adapter: "mock_browser", spaceId: "sp_1", pageLabel: "p1", action: r.action, url: "about:blank", title: "Example", snapshot }; },
       handOff: async () => ({ adapter: "mock_browser", spaceId: "sp_1", pageLabel: "p1", handedOff: true, reason: "manual" }),
       dispose: () => undefined,
     };
@@ -409,6 +409,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     expect(wsDel.execution.status).toBe("awaiting_approval");
 
     // Browser normal click -> auto-allow; delete / payment / login -> approval!
+    await app.toolGateway.invoke("browser_read", { action: "snapshot" }, ctx);
     const bNormal = await app.toolGateway.invoke("browser_act", { action: "click", selector: "@4", label: "展开评论" }, ctx);
     expect(bNormal.execution.status).toBe("completed");
     for (const risky of [
@@ -417,17 +418,17 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
       { action: "fill", selector: "input[type=password]", value: "secret123", label: "输入密码" },
     ]) {
       const r = await app.toolGateway.invoke("browser_act", risky, ctx);
-      expect(r.execution.status).toBe("awaiting_approval");
+      expect(r.execution.status).toBe(risky.action === "click" && risky.label === "删除账号" ? "awaiting_approval" : "rejected");
     }
 
-    // Calendar create under balanced -> auto-allow; under strict -> approval!
+    // Personal calendar create under balanced -> auto-allow; under strict -> approval!
     const calBalanced = await app.toolGateway.invoke("calendar_create_event", {
-      title: "产品对齐", startIso: "2026-12-22T10:00:00+08:00", endIso: "2026-12-22T11:00:00+08:00",
+      calendarName: "个人", title: "产品对齐", startIso: "2026-12-22T10:00:00+08:00", endIso: "2026-12-22T11:00:00+08:00",
     }, ctx);
     expect(calBalanced.execution.status).toBe("completed");
     app.permissionPolicy.setProfile("strict");
     const calStrict = await app.toolGateway.invoke("calendar_create_event", {
-      title: "严格模式日程", startIso: "2026-12-22T14:00:00+08:00", endIso: "2026-12-22T15:00:00+08:00",
+      calendarName: "个人", title: "严格模式日程", startIso: "2026-12-22T14:00:00+08:00", endIso: "2026-12-22T15:00:00+08:00",
     }, ctx);
     expect(calStrict.execution.status).toBe("awaiting_approval");
     const bStrict = await app.toolGateway.invoke("browser_act", { action: "click", selector: "@4", label: "展开评论" }, ctx);

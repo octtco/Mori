@@ -84,25 +84,26 @@ export class HubPimBackend implements PimBackend {
     return this.invoke<CalendarEventItem>("createCalendarEvent", { ...input }, true);
   }
 
-  public listAgentInboxReminders(): Promise<AgentReminderItem[]> {
-    return this.invoke<AgentReminderItem[]>("listAgentInboxReminders", {}, false);
+  public listAgentInboxReminders(targetList?: string): Promise<AgentReminderItem[]> {
+    return this.invoke<AgentReminderItem[]>("listAgentInboxReminders", { targetList }, false);
   }
 
   public upsertAgentInboxReminder(input: {
     title: string;
+    targetList?: string;
     dueIso?: string | null;
     notes?: string;
     idempotencyKey: string;
   }): Promise<{ item: AgentReminderItem; deduplicated: boolean }> {
-    this.assertNoInlineSecrets([input.title, input.notes]);
+    this.assertNoInlineSecrets([input.title, input.notes, input.targetList]);
     return this.invoke<{ item: AgentReminderItem; deduplicated: boolean }>("upsertAgentInboxReminder", { ...input }, true);
   }
 
-  public completeAgentInboxReminder(agentTag: string): Promise<{ updated: boolean }> {
-    return this.invoke<{ updated: boolean }>("completeAgentInboxReminder", { agentTag }, true);
+  public completeAgentInboxReminder(agentTag: string, targetList?: string): Promise<{ updated: boolean }> {
+    return this.invoke<{ updated: boolean }>("completeAgentInboxReminder", { agentTag, targetList }, true);
   }
 
-  public findAgentInboxByTag(agentTag: string): Promise<AgentReminderItem | null> {
-    return this.invoke<AgentReminderItem | null>("findAgentInboxByTag", { agentTag }, false);
+  public findAgentInboxByTag(agentTag: string, targetList?: string): Promise<AgentReminderItem | null> {
+    return this.invoke<AgentReminderItem | null>("findAgentInboxByTag", { agentTag, targetList }, false);
   }
 }

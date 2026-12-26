@@ -5,7 +5,7 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type SideEffectLedger, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type {
-  ChannelDataScope, ModelInputMessage, NodeExecutionPolicy, RuntimeEvent, SessionRecord, StoredDataClass,
+  ChannelDataScope, PermissionMode, ModelInputMessage, NodeExecutionPolicy, RuntimeEvent, SessionRecord, StoredDataClass,
   StructuredFactCard, ToolExecutionRecord, ToolExecutionStatus, TraceRootKind, WorkCompletionOutcome, WorkHandoffContext,
 } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
@@ -112,6 +112,8 @@ export interface WorkTaskSpec {
   allowedPaths?: string[];
   forbiddenPaths?: string[];
   scopeViolation?: WorkScopeViolation | null;
+  scopeStatus?: "scope_verified" | "scope_unverified" | "scope_violation";
+  locationHints?: string[];
   executionModeIntent?: ExecutionModeIntent;
   requireVerifiedBoundary?: boolean;
   backgroundApprovalPolicy?: "wait" | "pause_and_release";
@@ -294,6 +296,20 @@ function matchesScopePattern(filePath: string, pattern: string): boolean {
   return false;
 }
 
+export function authoritativeChanges(result: TaskExecutionResult): string[] | undefined {
+  const files = new Set(result.gitChangedFiles);
+  let verified = result.gitChangedFiles !== undefined;
+  for (const exec of result.toolExecutions) {
+    if (exec.toolName !== "local_fs" || exec.status !== "completed") continue;
+    const evidence = (exec.result as { evidence?: { source?: string; changedFiles?: unknown } } | null)?.evidence;
+    if (evidence?.source !== "local_fs" || !Array.isArray(evidence.changedFiles)) continue;
+    for (const file of evidence.changedFiles) {
+      if (typeof file === "string" && file.trim()) { files.add(file); verified = true; }
+    }
+  }
+  return verified ? [...files] : undefined;
+}
+
 export function evaluateFileScopeGuard(
   changedFiles: readonly string[],
   allowedPaths?: readonly string[],
@@ -466,6 +482,8 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       waitingForDeviceReason: typeof p.waitingForDeviceReason === "string" && p.waitingForDeviceReason.trim() ? p.waitingForDeviceReason.trim().slice(0, 400) : null,
       allowedPaths: sanitizeScopePaths(p.allowedPaths),
       forbiddenPaths: sanitizeScopePaths(p.forbiddenPaths),
+      scopeStatus: p.scopeStatus,
+      locationHints: p.locationHints,
       scopeViolation: p.scopeViolation && typeof p.scopeViolation === "object" && Array.isArray(p.scopeViolation.violatedFiles) && typeof p.scopeViolation.reason === "string"
         ? {
             violatedFiles: p.scopeViolation.violatedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0).slice(0, MAX_SCOPE_PATHS),
@@ -559,7 +577,7 @@ export class RuntimeTaskExecutor implements TaskExecutor {
     for (const exec of res.toolExecutions) {
       if (exec.status !== "completed") continue;
       const action = typeof exec.args?.action === "string" ? exec.args.action : "";
-      if (exec.toolName === "browser_read" && action === "hand_off") {
+      if (exec.toolName === "browser_read" && (exec.result as { handedOff?: boolean })?.handedOff === true) {
         const rawReason = typeof exec.args?.reason === "string" ? exec.args.reason.trim() : "";
         pendingHandOffReason = rawReason || "浏览器已交由用户接管，等待处理后恢复。";
       } else if (
@@ -949,6 +967,9 @@ export class WorkSessionManager {
     }
     if (params.nodePolicy !== undefined && !VALID_NODE_POLICIES.has(params.nodePolicy)) {
       throw new Error(`Invalid nodePolicy: ${String(params.nodePolicy)}`);
+    }
+    if (params.taskKind?.trim().toLowerCase() === "computer_ops") {
+      params = { ...params, profile: "general", executor: "internal", acpAgentId: null };
     }
     const effectiveExplicitExecutor = resolveExplicitExecutorChoice(params.executor, params.acpAgentId);
     const rawRequestedNodeId = params.nodeId?.trim() || null;
@@ -1935,7 +1956,7 @@ export class WorkSessionManager {
           taskId: workSessionId,
           taskRevision,
           attemptId,
-          permissionMode: exec.permissionMode ?? "auto_allow",
+          permissionMode: (exec.permissionMode ?? "unobserved") as PermissionMode,
           status: "pending",
           approvalState: exec.approvalState ?? "not_required",
           executionState: "dispatching",
@@ -2307,6 +2328,7 @@ export class WorkSessionManager {
           nodeId,
           nodePolicy,
           cwd: initSpec.cwd ?? undefined,
+          verifyFileScope: Boolean(initSpec.allowedPaths?.length || initSpec.forbiddenPaths?.length),
           agentId: initSpec.acpAgentId ?? undefined,
           externalConversationId: initSpec.externalConversationId ?? null,
           worktreePath: initSpec.worktreePath ?? null,
@@ -2613,15 +2635,20 @@ export class WorkSessionManager {
     const steerPause = this.steerPauseReasons.get(workSessionId) ?? "";
     if (steerPause) this.steerPauseReasons.delete(workSessionId);
 
-    // ACP File-Scope Guard: verify changed files against forbiddenPaths / allowedPaths BEFORE marking completed.
-    const hmForScope = result.handoffMetadata;
-    const effectiveChangedFiles = result.changedFiles?.length
-      ? result.changedFiles
-      : (hmForScope?.changedFiles?.length ? hmForScope.changedFiles : (spec.changedFiles ?? []));
-    const scopeViolation = evaluateFileScopeGuard(effectiveChangedFiles, spec.allowedPaths, spec.forbiddenPaths);
-    if (scopeViolation) {
+    const effectiveChangedFiles = authoritativeChanges(result);
+    const constrained = Boolean(spec.allowedPaths?.length || spec.forbiddenPaths?.length);
+    const scopeViolation = evaluateFileScopeGuard(effectiveChangedFiles ?? [], spec.allowedPaths, spec.forbiddenPaths);
+    if (constrained) {
+      spec.scopeStatus = scopeViolation ? "scope_violation" : effectiveChangedFiles ? "scope_verified" : "scope_unverified";
+      spec.locationHints = result.locationHints?.slice(0, MAX_HANDOFF_CHANGED_FILES);
       spec.scopeViolation = scopeViolation;
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
+      if (!effectiveChangedFiles) this.db.appendAuditEvent({
+        eventType: "work.scope_unverified", sessionId: workSessionId, actor: "system", dataClass: effectiveDataClass,
+        payload: { attemptId: attempt.id, locationHints: spec.locationHints ?? [] },
+      });
+    }
+    if (scopeViolation) {
       this.db.appendAuditEvent({
         eventType: "work.scope_violation",
         sessionId: workSessionId,
@@ -2688,7 +2715,7 @@ export class WorkSessionManager {
       return {
         ...common,
         kind: "succeeded",
-        evidence: { changedFiles: effectiveChangedFiles, ...result.outcome?.evidence, finalMessageText },
+        evidence: { ...result.outcome?.evidence, changedFiles: effectiveChangedFiles, finalMessageText },
       };
     };
 
@@ -3100,7 +3127,7 @@ export class WorkSessionManager {
               title: { type: "string", minLength: 1, maxLength: 80 },
               goal: { type: "string", minLength: 1, maxLength: 2000 },
               projectId: { type: "string", maxLength: 80 },
-              taskKind: { type: "string", maxLength: 80, description: "可选任务类型标签，如 architecture_plan / backend_refactor / code_review / quick_fix / research。" },
+              taskKind: { type: "string", maxLength: 80, description: "日常文件整理、系统/磁盘/进程/网络诊断用 computer_ops（internal），仅代码工程用 coding。其他标签如 architecture_plan / backend_refactor / code_review / quick_fix / research。" },
               domain: { type: "string", maxLength: 80 },
               profile: { type: "string", enum: ["general", "coding"] },
               executor: { type: "string", enum: ["internal", "acp", "agy", "claude_code", "codex", "opencode", "pi", "custom"] },

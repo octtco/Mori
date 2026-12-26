@@ -54,7 +54,7 @@ import {
   toolAllowedInSession,
 } from "./agent/core/context_builder.ts";
 import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
-import { PermissionPolicyManager } from "./agent/core/permission_policy.ts";
+import { AgentPolicyStore, AgentToolGateway, PermissionPolicyManager, withToolPolicy } from "./agent/core/permission_policy.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
@@ -69,6 +69,7 @@ import { createCardAuthoringGuideTool, InlineCardsService } from "./agent/cards/
 import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
+import { BrowserContinuations } from "./agent/tools/browser_continuation.ts";
 import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser_tools.ts";
 import { createSegmentedContextTools } from "./agent/tools/context_tools.ts";
 import { createConversationHistoryTools } from "./agent/tools/conversation_history.ts";
@@ -82,12 +83,14 @@ import { TraceQueryService } from "./agent/observability/trace_queries.ts";
 import { cleanupExpiredToolSpills, TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
 import { createSpillReadTool } from "./agent/tools/spill_read.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
+import { createLocalExecTool } from "./agent/tools/local_exec.ts";
+import { createLocalFsTool } from "./agent/tools/local_fs.ts";
 import { createLocalFsReadTool } from "./agent/tools/local_fs_read.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
 import { CredentialBroker, type ProviderSecretName, type SecretStoreBackend } from "./kernel/cred_broker.ts";
 import { BackupService, KernelDatabase, runStartupRecovery } from "./kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "./kernel/gateway.ts";
-import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "./kernel/tool_gateway.ts";
+import { KernelToolGateway, SideEffectLedger } from "./kernel/tool_gateway.ts";
 import type { LocalDeviceIdentity, ModelProvider, RecoveryReport, TopicBoostSlot } from "./types.ts";
 
 export type ProviderMode = "auto" | "openai" | "mock";
@@ -347,15 +350,17 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   if (!overrides.provider) modelSettings.reload();
 
   const sideEffectLedger = new SideEffectLedger(db);
-  const toolGateway = new KernelToolGateway(db, new PermissionPolicyStore(db), sideEffectLedger);
-  toolGateway.setTraceSink(traceStore.createKernelToolTraceSink());
   const permissionPolicy = new PermissionPolicyManager(db);
+  const toolGateway = new AgentToolGateway(db, new AgentPolicyStore(db, permissionPolicy), sideEffectLedger);
+  toolGateway.setTraceSink(traceStore.createKernelToolTraceSink());
   const getTrustProfile = () => permissionPolicy.getProfile();
 
   const repoRoot = overrides.repoRoot ? path.resolve(overrides.repoRoot) : path.resolve(import.meta.dir, "../..");
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(config.dataDir, "workspace"), snapshotsDir: path.join(config.dataDir, "workspace_snapshots") });
-  for (const t of createWorkspaceTools(workspace, { getTrustProfile })) toolGateway.registerTool(t);
-  toolGateway.registerTool(createLocalFsReadTool({ repoRoot, getDynamicSecrets }));
+  for (const t of createWorkspaceTools(workspace, { getTrustProfile })) toolGateway.registerTool(withToolPolicy(t, permissionPolicy));
+  toolGateway.registerTool(withToolPolicy(createLocalFsReadTool({ repoRoot, getDynamicSecrets }), permissionPolicy));
+  toolGateway.registerTool(createLocalFsTool({ policy: permissionPolicy, backupDir: path.join(config.dataDir, ".alcor-undo") }));
+  toolGateway.registerTool(createLocalExecTool({ policy: permissionPolicy, getDynamicSecrets }));
   toolGateway.registerTool(createSpillReadTool(db));
   toolGateway.registerAlias("workspace_list", "workspace_read", (a) => ({ ...a, action: "list" }));
   toolGateway.registerAlias("workspace_delete", "workspace_write", (a) => ({ ...a, action: "delete" }));
@@ -369,7 +374,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     if (sess?.kind === "work" && sess.parentSessionId) return sess.parentSessionId;
     return sessionId;
   };
-  for (const t of createBrowserTools({ adapter: browserAdapter, workspace, getTrustProfile, resolveSessionKey: resolveBrowserSessionKey })) toolGateway.registerTool(t);
+  const continuations = new BrowserContinuations(db);
+  for (const t of createBrowserTools({ adapter: browserAdapter, workspace, policy: permissionPolicy, continuations, resolveSessionKey: resolveBrowserSessionKey })) toolGateway.registerTool(t);
 
   const deviceNodeHub = new DeviceNodeHub(db, overrides.deviceNodeHubOptions);
   const pimBackend: PimBackend = overrides.pimBackend
@@ -380,7 +386,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         : process.platform === "darwin"
           ? new MacOSPimBackend()
           : new HubPimBackend(deviceNodeHub));
-  for (const t of createPimTools(pimBackend, { getTrustProfile })) toolGateway.registerTool(t);
+  for (const t of createPimTools(pimBackend)) toolGateway.registerTool(withToolPolicy(t, permissionPolicy));
   for (const t of createRuntimeInspectTools({ db, sideEffectLedger, traceQueries })) toolGateway.registerTool(t);
   toolGateway.registerTool(createCardAuthoringGuideTool());
 
@@ -771,7 +777,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         : null;
     },
     getBudgetSummary: () => budgetLedger.getSummary(),
-    getTrustProfile,
+    browserResume: (id, message) => continuations.resumeArgs(resolveBrowserSessionKey(id), message),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
     contextContributors: [

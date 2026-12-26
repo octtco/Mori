@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import { proposalPriority, rankCandidates } from "./evolution_candidates.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { ExecutionBlockReason, ExecutionOutcomeKind } from "../execution/outcome.ts";
 import { getCurrentTraceContext, isValidTraceId, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
@@ -11,6 +11,8 @@ import {
   type StructuredReviewFinding,
 } from "./evolution_review.ts";
 import {
+  DIFF_LIMITS,
+  type DiffBudget,
   SelfEvolutionService,
   type SelfEvolutionCategory,
   type SelfEvolutionProposal,
@@ -53,7 +55,6 @@ export interface AutoEvolutionState {
   enabled: boolean;
   maxProposalsPerDay: number;
   dailyCounts: Record<string, number>;
-  processedDraftKeys: Record<string, { proposalId: string; processedAt: string }>;
   lastRunAt: string | null;
   lastSummary: string | null;
 }
@@ -135,6 +136,7 @@ export interface AutoEvolutionReviewerResult {
 }
 
 export interface DirectEvolutionRunInput {
+  budgetExempt?: boolean;
   proposalId?: string;
   title?: string;
   summary?: string;
@@ -290,35 +292,16 @@ const DEFAULT_STATE: AutoEvolutionState = {
   enabled: true,
   maxProposalsPerDay: 1,
   dailyCounts: {},
-  processedDraftKeys: {},
   lastRunAt: null,
   lastSummary: null,
 };
 
 function cloneState(state: AutoEvolutionState): AutoEvolutionState {
-  return {
-    enabled: state.enabled,
-    maxProposalsPerDay: state.maxProposalsPerDay,
-    dailyCounts: { ...state.dailyCounts },
-    processedDraftKeys: Object.fromEntries(
-      Object.entries(state.processedDraftKeys).map(([key, value]) => [key, { ...value }]),
-    ),
-    lastRunAt: state.lastRunAt,
-    lastSummary: state.lastSummary,
-  };
+  return { ...state, dailyCounts: { ...state.dailyCounts } };
 }
 
 function normalizedText(value: unknown): string {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : "";
-}
-
-function draftFingerprint(draft: DreamEvolutionProposalDraft): string {
-  const payload = {
-    category: normalizedText(draft.category),
-    title: normalizedText(draft.title),
-    evidenceRefs: Array.from(new Set(draft.evidenceRefs.map(normalizedText).filter(Boolean))).sort(),
-  };
-  return crypto.createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
 }
 
 function todayKey(now: Date): string {
@@ -337,17 +320,10 @@ function pruneState(state: AutoEvolutionState, now: Date): AutoEvolutionState {
       dailyCounts[key] = count;
     }
   }
-  const processedDraftKeys = Object.fromEntries(
-    Object.entries(state.processedDraftKeys)
-      .filter(([, value]) => value && typeof value.proposalId === "string" && typeof value.processedAt === "string")
-      .sort((a, b) => b[1].processedAt.localeCompare(a[1].processedAt))
-      .slice(0, 100),
-  );
   return {
     enabled: state.enabled,
     maxProposalsPerDay: Math.min(3, Math.max(1, Math.trunc(state.maxProposalsPerDay))),
     dailyCounts,
-    processedDraftKeys,
     lastRunAt: state.lastRunAt,
     lastSummary: state.lastSummary,
   };
@@ -364,9 +340,6 @@ function parseState(raw: string | null, now: Date): AutoEvolutionState {
         : DEFAULT_STATE.maxProposalsPerDay,
       dailyCounts: parsed.dailyCounts && typeof parsed.dailyCounts === "object" && !Array.isArray(parsed.dailyCounts)
         ? Object.fromEntries(Object.entries(parsed.dailyCounts).filter(([, value]) => typeof value === "number" && Number.isInteger(value) && value >= 0)) as Record<string, number>
-        : {},
-      processedDraftKeys: parsed.processedDraftKeys && typeof parsed.processedDraftKeys === "object" && !Array.isArray(parsed.processedDraftKeys)
-        ? Object.fromEntries(Object.entries(parsed.processedDraftKeys).filter(([, value]) => value && typeof value === "object" && typeof (value as { proposalId?: unknown }).proposalId === "string" && typeof (value as { processedAt?: unknown }).processedAt === "string")) as AutoEvolutionState["processedDraftKeys"]
         : {},
       lastRunAt: typeof parsed.lastRunAt === "string" ? parsed.lastRunAt : null,
       lastSummary: typeof parsed.lastSummary === "string" ? parsed.lastSummary : null,
@@ -438,6 +411,7 @@ export class AutoEvolutionRunner {
     evoTraceId: string | null;
     evoRootSpanId: string | null;
     ignoreBackgroundPause?: boolean;
+    checkBudget: () => { ok: false; stage: "path_fence"; reason: string } | undefined;
     initialFeedback?: AutoEvolutionImplementerFeedback;
     phasePrefix?: string;
     previousPatchIdentity?: { headSha: string | null; patchSha256: string | null } | null;
@@ -499,6 +473,8 @@ export class AutoEvolutionRunner {
       }
     }
 
+    const blocked = params.checkBudget();
+    if (blocked) return blocked;
     let verified = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `${prefix}verify`, proposal.id, sessionId, () =>
       this.selfEvolution.verifyWorktree(proposal.id),
     );
@@ -558,6 +534,8 @@ export class AutoEvolutionRunner {
         && (repaired.headSha === verified.headSha || repaired.patchSha256 === verified.patchSha256)) {
         return { ok: false, stage: "verify", reason: "验证修复未产生有效改动，已保留上次验证结果。" };
       }
+      const repairBlocked = params.checkBudget();
+      if (repairBlocked) return repairBlocked;
       verified = await this.runEvolutionPhase(
         evoTraceId,
         evoRootSpanId,
@@ -744,6 +722,7 @@ export class AutoEvolutionRunner {
    * Only confirmed red-line violations or empty pre-edit failures destroy the worktree (`rejected`, `actor: "system"`).
    */
   private async runProposalPipeline(params: {
+    budgetExempt?: boolean;
     mode: "direct" | "auto_dream";
     proposal: SelfEvolutionProposal;
     sessionId: string;
@@ -761,6 +740,9 @@ export class AutoEvolutionRunner {
     error?: string;
   }> {
     const { mode, proposal, sessionId, ignoreBackgroundPause } = params;
+    if (params.budgetExempt) this.db.appendAuditEvent({
+      eventType: "evolution.diff_budget_exempt", sessionId, actor: "user", dataClass: "public", payload: { proposalId: proposal.id },
+    });
     const modeLabel = mode === "direct" ? "主动自进化" : "自动演进";
     const noticePrefix = mode === "direct" ? "direct_evo" : "auto_evo";
 
@@ -818,6 +800,19 @@ export class AutoEvolutionRunner {
       return { proposal: preserved, outcome: "paused_approval" as const, summary };
     };
 
+    let budget: DiffBudget | undefined;
+    const fenceReason = (fence: ReturnType<SelfEvolutionService["inspectWorktreePathFence"]>) =>
+      `Evolution red-line path fence violated: ${fence.violations.map(v => `${v.rawPath} [${v.code}]`).join(", ")}`;
+    const checkBudget = () => {
+      const fence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
+      if (!fence.allowed) return { ok: false, stage: "path_fence", reason: fenceReason(fence) } as const;
+      const result = this.selfEvolution.inspectWorktreeDiffBudget(proposal.id);
+      budget = result;
+      if (result.exceeded.length && !params.budgetExempt) {
+        const issues = result.exceeded.map(k => `${k} ${result[k]} > ${DIFF_LIMITS[k]}`);
+        throw new Error(`${issues.join("，")}。拆分建议：${budget.splitSuggestions.join("；")}`);
+      }
+    };
     const parkNeedsAttention = (
       code: Parameters<SelfEvolutionService["markNeedsAttention"]>[1]["code"],
       errorCode: string,
@@ -825,9 +820,11 @@ export class AutoEvolutionRunner {
       summaryPrefix: string,
       desiredTraceOutcome: "error" | "aborted" = "error",
     ) => {
+      const fence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
+      if (!fence.allowed) return rejectFence(fence);
       traceOutcome = desiredTraceOutcome;
       traceErrorCode = errorCode;
-      const marked = this.selfEvolution.markNeedsAttention(proposal.id, { code, reason, actor: "system" });
+      const marked = this.selfEvolution.markNeedsAttention(proposal.id, { code, reason, actor: "system", diffBudget: budget });
       const patchHint = marked.recoveryPatchPath ? `（已保留分支 ${marked.branchName ?? ""} 与补丁 ${marked.recoveryPatchPath}）` : "";
       summary = `${summaryPrefix}：${reason}${patchHint}`;
       this.dreamingService.enqueueTailNotice({
@@ -869,8 +866,7 @@ export class AutoEvolutionRunner {
     };
 
     const rejectFence = (fence: ReturnType<SelfEvolutionService["inspectWorktreePathFence"]>) => {
-      const paths = fence.violations.map((v) => `${v.rawPath} [${v.code}]`).join(", ");
-      return rejectHard("evolution_path_fence_blocked", `Evolution red-line path fence violated: ${paths}`, `${modeLabel}触发红线围栏已驳回`, "rejected");
+      return rejectHard("evolution_path_fence_blocked", fenceReason(fence), `${modeLabel}触发红线围栏已驳回`, "rejected");
     };
 
     try {
@@ -878,6 +874,7 @@ export class AutoEvolutionRunner {
         this.selfEvolution.prepareWorktree(proposal.id),
       );
       const firstPass = await this.runImplementAndVerifyWithRepair({
+        checkBudget,
         proposal: prepared,
         worktreePath: prepared.worktreePath!,
         sessionId,
@@ -1005,6 +1002,7 @@ export class AutoEvolutionRunner {
         const reviewDetails = previousFindings.map((f, idx) => `${idx + 1}. ${f}`).join("\n");
 
         const revPass = await this.runImplementAndVerifyWithRepair({
+          checkBudget,
           proposal: reviewed,
           worktreePath: currentVerified.worktreePath!,
           sessionId,
@@ -1043,6 +1041,9 @@ export class AutoEvolutionRunner {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       traceOutcome = "error";
+      if (budget?.exceeded.length && !params.budgetExempt) {
+        return parkNeedsAttention("diff_budget_exceeded", "diff_budget_exceeded", message, "超出自动提案预算");
+      }
       traceErrorCode = "evolution_exception";
       let latest = proposal;
       try {
@@ -1090,7 +1091,7 @@ export class AutoEvolutionRunner {
           traceId: evoTraceId,
           status: spanStatus,
           errorCode: traceErrorCode,
-          summaryPatch: { proposalId: proposal.id, summary: summary.slice(0, 240) },
+          summaryPatch: { proposalId: proposal.id, summary: summary.slice(0, 240), diffBudget: budget, budgetExempt: !!params.budgetExempt },
         });
         this.traceStore.finishRun(evoTraceId, spanStatus);
       }
@@ -1227,6 +1228,7 @@ export class AutoEvolutionRunner {
     });
     const completion = this.runProposalPipeline({
       mode: "direct",
+      budgetExempt: input.budgetExempt === true,
       proposal,
       sessionId,
       ignoreBackgroundPause: true,
@@ -1340,12 +1342,18 @@ export class AutoEvolutionRunner {
     });
   }
 
-  public async processDreamReport(report: DreamReport): Promise<AutoEvolutionRunnerResult> {
+  public async processDreamReport(report: DreamReport, options?: { budgetExempt?: boolean }): Promise<AutoEvolutionRunnerResult> {
     const now = this.now();
     const state = parseState(this.db.getState(AUTO_EVOLUTION_STATE_KEY), now);
     if (!state.enabled) return { processed: false, skippedReason: "disabled" };
     if (this.db.getState("restore_paused") === "true") return { processed: false, skippedReason: "restore_paused" };
     if (this.db.getState("pause_all_background") === "true") return { processed: false, skippedReason: "pause_all_background" };
+    let draft: DreamEvolutionProposalDraft | undefined;
+    for (const candidate of rankCandidates(report.evolutionProposals ?? [])) {
+      if (!candidate.evidenceRefs.length || !validateEvolutionPatchPaths(candidate.suggestedFiles).allowed) continue;
+      if (this.selfEvolution.mergeOpenEvidence(candidate.rootCauseKey!, candidate.evidenceRefs)) continue;
+      if (!draft && proposalPriority(candidate) < 4) draft = candidate;
+    }
     if (this.inFlight) return { processed: false, skippedReason: "in_flight" };
 
     const day = todayKey(now);
@@ -1353,19 +1361,10 @@ export class AutoEvolutionRunner {
       return { processed: false, skippedReason: "daily_cap_reached" };
     }
 
-    const eligible: Array<{ draft: DreamEvolutionProposalDraft; fingerprint: string; targetFiles: string[] }> = [];
-    const drafts = Array.isArray(report.evolutionProposals) ? report.evolutionProposals : [];
-    for (const draft of drafts) {
-      const fence = validateEvolutionPatchPaths(draft.suggestedFiles);
-      const fingerprint = draftFingerprint(draft);
-      if (!fence.allowed || state.processedDraftKeys[fingerprint]) continue;
-      eligible.push({ draft, fingerprint, targetFiles: fence.normalizedPaths });
-    }
-    if (eligible.length === 0) return { processed: false, skippedReason: "no_eligible_drafts" };
-
-    const selected = eligible[0]!;
+    if (!draft) return { processed: false, skippedReason: "no_eligible_drafts" };
+    const key = draft.rootCauseKey!;
     const roster = this.acpCapabilityStore.getRosterSnapshot();
-    const pair = this.selectAgentPairHook?.(selected.draft, roster) ?? chooseAgentPair(selected.draft, roster);
+    const pair = this.selectAgentPairHook?.(draft, roster) ?? chooseAgentPair(draft, roster);
     if (!pair || pair.implementerAgentId === pair.reviewerAgentId) {
       return { processed: false, skippedReason: "insufficient_distinct_agents" };
     }
@@ -1376,10 +1375,6 @@ export class AutoEvolutionRunner {
     const claimedState = pruneState({
       ...state,
       dailyCounts: { ...state.dailyCounts, [day]: (state.dailyCounts[day] ?? 0) + 1 },
-      processedDraftKeys: {
-        ...state.processedDraftKeys,
-        [selected.fingerprint]: { proposalId: "pending", processedAt: claimedAt },
-      },
       lastRunAt: claimedAt,
       lastSummary: `Processing Dreaming report ${report.runId}`,
     }, now);
@@ -1387,18 +1382,20 @@ export class AutoEvolutionRunner {
 
     try {
       const proposal = this.selfEvolution.createProposal({
-        title: selected.draft.title,
-        summary: selected.draft.summary,
-        rationale: selected.draft.rationale,
-        category: selected.draft.category,
-        evidenceRefs: selected.draft.evidenceRefs,
+        title: draft.title,
+        summary: draft.summary,
+        rationale: draft.rationale,
+        category: draft.category,
+        evidenceRefs: draft.evidenceRefs,
         implementerAgentId: pair.implementerAgentId,
         reviewerAgentId: pair.reviewerAgentId,
-        targetFiles: selected.targetFiles,
+        targetFiles: draft.suggestedFiles,
+        rootCauseKey: key,
         sessionId: primarySessionId,
       });
       const res = await this.runProposalPipeline({
         mode: "auto_dream",
+        budgetExempt: options?.budgetExempt === true,
         proposal,
         sessionId: primarySessionId,
         ignoreBackgroundPause: false,
@@ -1408,30 +1405,25 @@ export class AutoEvolutionRunner {
           metadata: { dreamRunId: report.runId },
         },
       });
-      return this.finish(selected.fingerprint, proposal.id, res.summary);
+      return this.finish(proposal.id, res.summary);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const summary = `自动演进创建提案失败：${message}`;
       this.dreamingService.enqueueTailNotice({
-        id: `auto_evo_error_${selected.fingerprint.slice(0, 10)}`,
+        id: `auto_evo_error_${key.slice(0, 10)}`,
         source: "evolution",
         text: summary,
       });
-      return this.finish(selected.fingerprint, undefined, summary);
+      return this.finish(undefined, summary);
     } finally {
       this.inFlight = false;
     }
   }
 
-  private finish(fingerprint: string, proposalId: string | undefined, summary: string): AutoEvolutionRunnerResult {
+  private finish(proposalId: string | undefined, summary: string): AutoEvolutionRunnerResult {
     const state = parseState(this.db.getState(AUTO_EVOLUTION_STATE_KEY), this.now());
-    const existing = state.processedDraftKeys[fingerprint];
     const next = pruneState({
       ...state,
-      processedDraftKeys: {
-        ...state.processedDraftKeys,
-        [fingerprint]: { proposalId: proposalId || existing?.proposalId || "unknown", processedAt: existing?.processedAt || this.now().toISOString() },
-      },
       lastRunAt: this.now().toISOString(),
       lastSummary: summary,
     }, this.now());

@@ -1,3 +1,4 @@
+import { causeMetadata } from "./evolution_candidates.ts";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -167,6 +168,8 @@ const AUDITOR_SYSTEM_PROMPT = [
   "    {",
   "      \"title\": \"仅针对当前 HEAD 尚未修复的高价值后端缺陷\",",
   "      \"category\": \"agent_code_fix|memory_or_prompt|acp_routing\",",
+  '      "subsystem": "子系统", "entrypoint": "稳定入口", "invariant": "被破坏的行为约束",',
+  '      "failureClass": "task_blocked|false_success|data_safety|recurring|measured_performance|measured_simplification|style|speculative",',
   "      \"summary\": \"清晰简明的问题与目标改动\",",
   "      \"rationale\": \"一手证据与根因分析\",",
   "      \"evidenceRefs\": [\"trace:...\"],",
@@ -1808,6 +1811,7 @@ export class DreamingAuditAgent {
                 ),
               ).slice(0, 8);
               evolutionProposals.push({
+                ...causeMetadata(obj),
                 title,
                 category,
                 summary: propSummary || title,

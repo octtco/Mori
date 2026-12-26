@@ -1116,7 +1116,7 @@ describe("Phase 3 — Outbound Device Nodes, Offline Queue & 7x24 Linux Hub Inte
 
       const restrictedCreate = await app.toolGateway.invoke(
         "calendar_create_event",
-        { title: "Tax Audit", startIso, endIso },
+        { calendarName: "个人", title: "Tax Audit", startIso, endIso },
         { sessionId: mainSession.id, channel: "web", contextDataClasses: ["restricted"], channelDataScope: "full_trust" },
       );
       expect(restrictedCreate.execution.status).toBe("failed");
@@ -1134,7 +1134,7 @@ describe("Phase 3 — Outbound Device Nodes, Offline Queue & 7x24 Linux Hub Inte
       // Inline secret blocked on mutating call even in personal context.
       const secretCreate = await app.toolGateway.invoke(
         "calendar_create_event",
-        { title: "Rotate Token", notes: `key=${fakeKey}`, startIso, endIso },
+        { calendarName: "个人", title: "Rotate Token", notes: `key=${fakeKey}`, startIso, endIso },
         { sessionId: mainSession.id, channel: "web", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
       );
       expect(secretCreate.execution.status).toBe("failed");
@@ -1143,7 +1143,7 @@ describe("Phase 3 — Outbound Device Nodes, Offline Queue & 7x24 Linux Hub Inte
       // Normal personal turn succeeds cleanly!
       const personalCreate = await app.toolGateway.invoke(
         "calendar_create_event",
-        { title: "Design Review", notes: "Phase 3 follow-up", startIso, endIso },
+        { calendarName: "个人", title: "Design Review", notes: "Phase 3 follow-up", startIso, endIso },
         { sessionId: mainSession.id, channel: "web", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
       );
       expect(personalCreate.execution.status).toBe("completed");

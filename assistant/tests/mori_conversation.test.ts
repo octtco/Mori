@@ -51,9 +51,10 @@ test("depth is per turn and cannot upgrade a work-only slot", async () => {
   expect(db.listMessages(sessionId).length).toBe(n);
 });
 
-test("interactive reminder waits for a valid date; repeated confirmation writes only once", async () => {
+test("explicit reminder draft validates a supplied date; repeated confirmation writes only once", async () => {
   const { db, post, send, sessionId, pimBackend, toolGateway } = setup();
-  expect((await send('/tool reminder_agent_inbox {"action":"add","title":"去散步"}')).ok).toBe(true);
+  await send("start");
+  expect((await post("/api/chat/reminder-draft", { title: "去散步" })).ok).toBe(true);
   const draft = db.listMessages(sessionId).at(-1)?.metadata.inlineApprovals?.[0];
   expect(draft?.details.reminderDraft).toBeDefined();
   const route = `/api/inbox/${draft!.id}/approve`;

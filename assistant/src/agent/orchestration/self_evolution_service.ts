@@ -1,3 +1,4 @@
+import { rootCauseKey, type RootCause } from "./evolution_candidates.ts";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -37,6 +38,7 @@ export const SELF_EVOLUTION_STATUSES = [
 export type SelfEvolutionStatus = (typeof SELF_EVOLUTION_STATUSES)[number];
 
 export type SelfEvolutionAttentionCode =
+  | "diff_budget_exceeded"
   | "revision_cap_reached"
   | "no_change"
   | "revision_no_change"
@@ -131,7 +133,38 @@ export interface SelfEvolutionCrossReview {
   decisionPointSummary?: string;
 }
 
+export const DIFF_LIMITS = { prodFiles: 5, prodNetAdded: 200, totalAdded: 800, newRuntimeDeps: 0 };
+type Metric = keyof typeof DIFF_LIMITS;
+export type DiffBudget = Record<Metric, number> & { exceeded: Metric[]; splitSuggestions: string[] };
+
+const splitAdvice: Record<Metric, string> = {
+  prodFiles: "按模块拆分生产文件",
+  prodNetAdded: "先提取可复用逻辑，再分批实现功能",
+  totalAdded: "按行为拆分实现及配套测试",
+  newRuntimeDeps: "移除新运行时依赖，单独提交依赖评估",
+};
+
+function inspectGit(cwd: string, args: string[]) {
+  const result = runGitText(cwd, args);
+  if (!result.ok) throw new Error(`Cannot inspect evolution worktree: ${result.stderr.trim() || "git inspection failed"}`);
+  return result.stdout;
+}
+
+function runtimeDeps(cwd: string, rev: string, file: string) {
+  const deps = new Set<string>();
+  if (!inspectGit(cwd, ["ls-tree", "-z", rev, "--", file])) return deps;
+  const pkg = JSON.parse(inspectGit(cwd, ["show", `${rev}:${file}`]));
+  for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+    if (pkg[field] === undefined) continue;
+    if (!pkg[field] || typeof pkg[field] !== "object" || Array.isArray(pkg[field])) throw new Error(`Invalid ${file}: ${field}`);
+    for (const name of Object.keys(pkg[field])) deps.add(name);
+  }
+  return deps;
+}
+
 export interface SelfEvolutionProposal {
+  rootCauseKey?: string;
+  diffBudget?: DiffBudget;
   id: string;
   title: string;
   summary: string;
@@ -170,7 +203,7 @@ export interface SelfEvolutionProposal {
   updatedAt: string;
 }
 
-export interface CreateSelfEvolutionProposalInput {
+export interface CreateSelfEvolutionProposalInput extends RootCause {
   title: string;
   summary: string;
   rationale: string;
@@ -237,6 +270,7 @@ function reviewDisplaySummary(summary: string, decisionPointSummary?: string): s
 function cloneProposal(p: SelfEvolutionProposal): SelfEvolutionProposal {
   return {
     ...p,
+    ...(p.diffBudget && { diffBudget: structuredClone(p.diffBudget) }),
     evidenceRefs: [...p.evidenceRefs],
     targetFiles: [...p.targetFiles],
     changedFiles: [...p.changedFiles],
@@ -667,7 +701,7 @@ function inspectWorktreeSymlinkViolations(worktreePath: string, relPaths: readon
       }
       const realRel = path.relative(canonicalRoot, realFull).replace(/\\/g, "/");
       const realFence = validateEvolutionPatchPaths([realRel]);
-      if (!realFence.allowed) {
+      if (realRel !== cleanRel && !realFence.allowed) {
         violations.push({
           rawPath: relPath,
           normalizedPath: realRel,
@@ -1028,6 +1062,21 @@ export class SelfEvolutionService {
     return null;
   }
 
+  public mergeOpenEvidence(key: string, refs: readonly string[]): SelfEvolutionProposal | undefined {
+    for (const p of this.proposals.values()) {
+      if (!["draft", "implementing", "verifying", "reviewing", "awaiting_approval", "needs_attention", "merging"].includes(p.status)
+        || rootCauseKey(p) !== key) continue;
+      const merged = [...new Set([...p.evidenceRefs, ...refs])];
+      if (merged.length !== p.evidenceRefs.length) {
+        p.evidenceRefs = merged;
+        p.rootCauseKey = key;
+        this.saveProposals();
+        this.emitAudit("evolution.evidence_merged", { proposalId: p.id, evidenceCount: merged.length }, p.sessionId);
+      }
+      return cloneProposal(p);
+    }
+  }
+
   public createProposal(input: CreateSelfEvolutionProposalInput): SelfEvolutionProposal {
     const title = typeof input.title === "string" ? input.title.trim() : "";
     const summary = typeof input.summary === "string" ? input.summary.trim() : "";
@@ -1090,8 +1139,14 @@ export class SelfEvolutionService {
     const now = this.nowIso();
     const id = `evo_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
+    const key = rootCauseKey({ ...input, category, targetFiles: normalizedTargetFiles });
+    if (input.rootCauseKey || input.invariant || input.failureClass || input.entrypoint || input.subsystem) {
+      const open = this.mergeOpenEvidence(key, evidenceRefs);
+      if (open) return open;
+    }
     const proposal: SelfEvolutionProposal = {
       id,
+      rootCauseKey: key,
       title,
       summary,
       rationale,
@@ -1222,7 +1277,7 @@ export class SelfEvolutionService {
     }
 
     const { dirtyFiles, changedFiles: allChangedFiles, violations } = this.inspectWorktreePathFence(proposalId);
-    if (violations.length > 0) {
+    if (violations.length) {
       return {
         committed: false,
         changedFiles: allChangedFiles,
@@ -1606,17 +1661,39 @@ export class SelfEvolutionService {
     }
   }
 
+  public inspectWorktreeDiffBudget(proposalId: string): DiffBudget {
+    const { worktreePath: cwd, baseCommitSha: base } = this.requireProposal(proposalId);
+    if (!cwd || !base) throw new Error("Diff budget requires a prepared worktree.");
+    const stats = inspectGit(cwd, ["diff", "--numstat", "-z", "--find-renames", "--no-ext-diff", `${base}..HEAD`]);
+    const counts = { prodFiles: 0, prodNetAdded: 0, totalAdded: 0, newRuntimeDeps: 0 };
+    const rows = parseNulSeparatedPaths(stats);
+    for (let i = 0; i < rows.length; i++) {
+      const [added, removed, name] = rows[i]!.split("\t");
+      // With -z Git emits two extra NUL-delimited names for a rename.
+      const previous = name || rows[++i];
+      const file = name || rows[++i];
+      if (!file || !/^\d+$/.test(added!) || !/^\d+$/.test(removed!)) throw new Error("无法核算二进制或异常 diff，请人工检查。");
+      counts.totalAdded += Number(added);
+      if (!/(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file)) {
+        counts.prodFiles++;
+        counts.prodNetAdded += Number(added) - Number(removed);
+      }
+      if (path.posix.basename(file) === "package.json") {
+        const before = previous && path.posix.basename(previous) === "package.json" ? runtimeDeps(cwd, base, previous) : new Set<string>();
+        for (const name of runtimeDeps(cwd, "HEAD", file)) if (!before.has(name)) counts.newRuntimeDeps++;
+      }
+    }
+    const exceeded = (Object.keys(DIFF_LIMITS) as Metric[]).filter(k => counts[k] > DIFF_LIMITS[k]);
+    return { ...counts, exceeded, splitSuggestions: exceeded.map(k => splitAdvice[k]) };
+  }
+
   /** Inspect each layer separately: a staged symlink can be hidden by a regular file on disk. */
   public inspectWorktreePathFence(proposalId: string) {
     const { worktreePath, baseCommitSha } = this.requireProposal(proposalId);
     if (!worktreePath || !baseCommitSha || !fs.existsSync(worktreePath)) {
       return { hasChanges: false, allowed: true, changedFiles: [], dirtyFiles: [], committedFiles: [], violations: [] };
     }
-    const inspect = (args: string[]) => {
-      const result = runGitText(worktreePath, args);
-      if (!result.ok) throw new Error(`Cannot inspect evolution worktree: ${result.stderr.trim() || "git inspection failed"}`);
-      return result.stdout;
-    };
+    const inspect = (args: string[]) => inspectGit(worktreePath, args);
     const diff = (...args: string[]) => parseGitDiffRawZ(inspect(["diff", "-z", "--raw", "--no-renames", ...args]));
     const committed = diff(`${baseCommitSha}..HEAD`);
     const staged = diff("--cached");
@@ -2473,6 +2550,7 @@ export class SelfEvolutionService {
     proposalId: string,
     params: {
       code: SelfEvolutionAttentionCode;
+      diffBudget?: DiffBudget;
       reason: string;
       actor?: "system" | "user";
       retentionMs?: number;
@@ -2501,6 +2579,7 @@ export class SelfEvolutionService {
     const now = this.now();
     proposal.status = "needs_attention";
     proposal.attentionCode = params.code;
+    if (params.diffBudget) proposal.diffBudget = structuredClone(params.diffBudget);
     proposal.attentionReason = note;
     proposal.failureReason = note;
     proposal.requiresManualIntervention = true;
@@ -2511,6 +2590,7 @@ export class SelfEvolutionService {
     this.emitAudit("evolution.needs_attention", {
       proposalId: proposal.id,
       code: params.code,
+      diffBudget: params.diffBudget,
       reason: note,
       worktreePreserved: Boolean(proposal.worktreePath && fs.existsSync(proposal.worktreePath)),
       branchName: proposal.branchName,

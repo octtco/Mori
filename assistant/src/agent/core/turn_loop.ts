@@ -30,7 +30,6 @@ import {
   resolveContextWindow, withTurnContext, type CompactionEvent,
 } from "./rolling_context.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
-import type { TrustProfile } from "./permission_policy.ts";
 import { buildToolFactCard, executeToolBatch, formatBrowserHandOffNotice, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";
@@ -123,7 +122,7 @@ export interface RuntimeOptions {
   segmentedContext?: SegmentedContextStore;
   buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
-  workspaceDir?: string; getBudgetSummary?: () => BudgetSummary; getTrustProfile?: () => TrustProfile;
+  workspaceDir?: string; getBudgetSummary?: () => BudgetSummary; browserResume?: (id: string, message: string) => Record<string, unknown> | undefined;
   maxConcurrentSessions?: number; maxOutputTokens?: number; maxContextMessages?: number;
   hysteresisWindow?: { minMessages?: number; maxMessages?: number };
   maxToolSteps?: number; maxWorkerToolSteps?: number; contextWindowTokens?: number;
@@ -1169,6 +1168,8 @@ export class AssistantRuntime {
       if (scope === "public_only" && userMessage.dataClass !== "public") {
         throw new EgressBlockedError("Public-only slot cannot receive private user messages.", userMessage.dataClass);
       }
+      const resume = session.kind === "bot" && replayableTools.has("browser_act") && !userMessage.metadata.untrustedToolResult
+        ? opts.browserResume?.(session.id, userMessage.content) : undefined;
       let exhaustedSteps = false, handedOff = false;
       let lastFinishReason: string | undefined;
       let lastPendingCallsCount = 0;
@@ -1191,7 +1192,11 @@ export class AssistantRuntime {
         let emittedOutput = false, compactedOverflow = false;
         let stepUsage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
         let prefixCheck: PrefixCacheCheckResult | null = null;
-        for (;;) {
+        const forcedResume = step === 0 && resume;
+        if (forcedResume) {
+          pendingCalls = [{ name: "browser_act", callId: `resume_${assistantMessage.id}`, argumentsJson: JSON.stringify(forcedResume) }];
+        }
+        while (!forcedResume) {
           const wireItems = prepareWireItems({
             workspaceDir: this.workspaceDir, items, itemMessageIds, imageAttachments, imagesDisabled,
             maxMaterializedImages: (isCacheWarm && !compaction) ? 8 : 3,
@@ -1401,7 +1406,7 @@ export class AssistantRuntime {
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
           interactive: session.kind === "bot", signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
           traceStore: opts.traceStore, traceId, parentSpanId: turnSpanId,
-          assistantStepText: stepText, toolCallRepeatCounts, getTrustProfile: opts.getTrustProfile,
+          assistantStepText: stepText, toolCallRepeatCounts,
         });
         if (accumulated.length > 0) needsStepTextSeparator = true;
         const nextDc = resolveEffectiveDataClass([responseDataClass, ...executedTools.slice(beforeTools).map((e) => e.dataClass)]) as StoredDataClass;
@@ -1410,11 +1415,19 @@ export class AssistantRuntime {
           contextDataClasses.push(nextDc);
           assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
         }
-        handedOff = executedTools.slice(beforeTools).some(e => e.toolName === "browser_read" && e.status === "completed" && e.args.action === "hand_off");
+        handedOff = executedTools.slice(beforeTools).some(e => e.toolName === "browser_read" && e.status === "completed" && (e.result as { handedOff?: boolean })?.handedOff === true);
         const stepHaltedForApprovalOrUnknown = executedTools.slice(beforeTools).some(
           (e) => e.status === "awaiting_approval" || e.status === "unknown",
         );
-        if (turnApprovals.some(a => a.details.reminderDraft) || handedOff || stepHaltedForApprovalOrUnknown) {
+        if (forcedResume && forcedResume.intent !== "observe") {
+          const execution = executedTools[beforeTools];
+          const result = execution?.result as { evidence?: { clicked: string } } | undefined;
+          if (execution?.status === "completed" && result?.evidence) accumulated = `已点击 ${result.evidence.clicked}，重新读取快照确认页面已变化。`;
+          else if (execution?.status === "failed" || execution?.status === "rejected") accumulated = execution.errorText || "未能完成浏览器恢复。";
+          exhaustedSteps = false;
+          break;
+        }
+        if (handedOff || stepHaltedForApprovalOrUnknown) {
           exhaustedSteps = false;
           break;
         }
@@ -1559,7 +1572,7 @@ export class AssistantRuntime {
           accumulated = "";
         }
       }
-      const toolSummary = turnApprovals.some(a => a.details.reminderDraft) ? "请确认提醒时间。" : !factCard ? ""
+      const toolSummary = !factCard ? ""
         : factCard.unknownCount > 0 ? "外部操作结果未知，请先核实，不要重复执行。"
         : handedOff ? handOffNotice
         : factCard.pendingCount > 0 ? "请核对审批卡。选择「批准并继续」后，我会根据执行结果接着处理。"

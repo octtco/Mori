@@ -1,3 +1,4 @@
+import { causeMetadata, rankCandidates, proposalPriority, type RootCause } from "./evolution_candidates.ts";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -154,7 +155,8 @@ export interface DreamAcpLowPassItem {
 
 export type DreamProposalCategory = "memory_or_prompt" | "agent_code_fix" | "acp_routing";
 
-export interface DreamEvolutionProposalDraft {
+export interface DreamEvolutionProposalDraft extends RootCause {
+  occurrences?: number;
   title: string;
   category: DreamProposalCategory;
   summary: string;
@@ -235,6 +237,7 @@ export interface DreamReport {
   acpResearchNeeded: DreamAcpResearchItem[];
   acpLowPassAgents: DreamAcpLowPassItem[];
   evolutionProposals: DreamEvolutionProposalDraft[];
+  suggestions?: DreamEvolutionProposalDraft[];
   uxFrictionEpisodes?: DreamUxFrictionEpisode[];
   uxReflectionSummary?: string | null;
   uxReflectionFindings?: DreamUxReflectionFinding[];
@@ -949,6 +952,9 @@ function renderReportMarkdown(report: DreamReport): string {
   }
   lines.push("");
 
+  if (report.suggestions?.length) {
+    lines.push("## 建议池（仅供审阅）", ...report.suggestions.map(p => `- ${p.title} — ${p.summary} (${p.evidenceRefs.join(", ")})`), "");
+  }
   lines.push("## Evidence-Backed Evolution Proposals");
   if (report.evolutionProposals.length === 0) {
     lines.push("- (none)");
@@ -2789,9 +2795,7 @@ export class DreamingService {
   private buildDeterministicProposals(snapshot: DreamFrozenSnapshot): DreamEvolutionProposalDraft[] {
     const proposals: DreamEvolutionProposalDraft[] = [];
 
-    let emittedTraceProposals = 0;
     for (const tp of snapshot.tracePainPoints) {
-      if (emittedTraceProposals >= 5) break;
       const cls = tp.classification ?? "runtime_bug";
       // NEVER route user config/credential errors, normal approval waits, transient provider flakes,
       // or client connectivity / HTTP 404 noise to `agent_code_fix`!
@@ -2806,8 +2810,11 @@ export class DreamingService {
       const evidenceRefs = tp.traceIds.slice(0, 5).map((id) => `trace:${id}`);
       if (evidenceRefs.length === 0) continue;
 
+      const cause = { subsystem: tp.spanKind, entrypoint: tp.toolName || tp.spanName,
+        failureClass: cls, invariant: tp.errorCode };
       if (cls === "cache_efficiency_issue") {
         proposals.push({
+          ...cause,
           title: sanitizeSingleLine(`优化 Prompt Cache 前缀稳定性（${tp.spanName}）`, 120),
           category: "memory_or_prompt",
           summary: sanitizeText(
@@ -2821,13 +2828,13 @@ export class DreamingService {
           evidenceRefs,
           suggestedFiles: suggestFilesForPainPoint(tp),
         });
-        emittedTraceProposals += 1;
         continue;
       }
 
       const targetLabel = tp.toolName ? `工具 ${tp.toolName}` : `${tp.spanKind}/${tp.spanName}`;
       proposals.push({
-        title: sanitizeSingleLine(`修复高频运行痛点：${tp.errorCode}（${targetLabel}）`, 120),
+        ...cause, occurrences: tp.count,
+        title: sanitizeSingleLine(`修复运行痛点：${tp.errorCode}（${targetLabel}）`, 120),
         category: "agent_code_fix",
         summary: sanitizeText(
           `过去 ${snapshot.windowHours} 小时内在 ${targetLabel} 观测到 ${tp.count} 次 ${tp.errorCode} 异常（关联 ${tp.traceIds.length} 条 trace）。`,
@@ -2842,11 +2849,11 @@ export class DreamingService {
         evidenceRefs,
         suggestedFiles: suggestFilesForPainPoint(tp),
       });
-      emittedTraceProposals += 1;
     }
 
     for (const acp of snapshot.acpResearchNeeded) {
       proposals.push({
+        subsystem: "acp", entrypoint: acp.agentId, failureClass: "research", invariant: "version compatibility",
         title: sanitizeSingleLine(
           `调研 ACP 代理 ${acp.agentId} 版本升级（${acp.previousVersion ?? "unknown"} -> ${acp.version ?? "unknown"}）`,
           120,
@@ -2871,6 +2878,7 @@ export class DreamingService {
     for (const lp of snapshot.acpLowPassAgents) {
       const pct = Math.round(lp.passRate * 100);
       proposals.push({
+        subsystem: "acp", entrypoint: lp.agentId, failureClass: "recurring", invariant: "routing pass rate",
         title: sanitizeSingleLine(`优化低通过率 ACP 代理 ${lp.agentId} 路由与交接策略（通过率 ${pct}%）`, 120),
         category: "acp_routing",
         summary: sanitizeText(
@@ -2898,6 +2906,7 @@ export class DreamingService {
         .filter((n): n is string => Boolean(n))
         .slice(0, 3);
       proposals.push({
+        subsystem: "prompt", entrypoint: "constraint_resolver", failureClass: "feedback", invariant: "follow user constraints",
         title: sanitizeSingleLine(`根据 ${snapshot.recentFeedback.length} 条纠偏/负反馈优化提示与约束解析`, 120),
         category: "memory_or_prompt",
         summary: sanitizeText(
@@ -2952,6 +2961,8 @@ export class DreamingService {
         ),
       );
       out.push({
+        ...causeMetadata(draft),
+        ...(Number.isSafeInteger(draft.occurrences) && { occurrences: draft.occurrences }),
         title,
         category,
         summary: summary || title,
@@ -3430,14 +3441,7 @@ export class DreamingService {
             const synth = await options.synthesizer(snapshot);
             if (synth) {
               if (Array.isArray(synth.evolutionProposals)) {
-                const extra = this.sanitizeProposalDrafts(synth.evolutionProposals);
-                const seenTitles = new Set(evolutionProposals.map((p) => p.title));
-                for (const p of extra) {
-                  if (!seenTitles.has(p.title)) {
-                    seenTitles.add(p.title);
-                    evolutionProposals.push(p);
-                  }
-                }
+                evolutionProposals.push(...synth.evolutionProposals);
               }
               if (synth.oneLineNotice !== undefined) {
                 customNotice = synth.oneLineNotice === null
@@ -3474,16 +3478,7 @@ export class DreamingService {
                   notes.push("Agentic 审计输出触及 token 上限，末尾结构化内容可能不完整。");
                 }
                 if (audit.evolutionProposals.length > 0) {
-                  const prioritized = this.sanitizeProposalDrafts(audit.evolutionProposals);
-                  const seenTitles = new Set(prioritized.map((p) => p.title));
-                  const merged = [...prioritized];
-                  for (const existing of evolutionProposals) {
-                    if (!seenTitles.has(existing.title)) {
-                      seenTitles.add(existing.title);
-                      merged.push(existing);
-                    }
-                  }
-                  evolutionProposals = merged;
+                  evolutionProposals.unshift(...audit.evolutionProposals);
                 }
               } else if (audit.error && audit.error !== "mock_provider" && audit.error !== "public_only_scope" && audit.error !== "gateway_unavailable") {
                 notes.push(`Agentic 深度反思降级为轻量复盘：${sanitizeSingleLine(audit.error, 140)}`);
@@ -3558,7 +3553,9 @@ export class DreamingService {
         throw synthErr;
       }
 
-      evolutionProposals = this.sanitizeProposalDrafts(evolutionProposals);
+      const candidates = rankCandidates(this.sanitizeProposalDrafts(evolutionProposals));
+      const suggestions = candidates.filter(p => proposalPriority(p) === 4);
+      evolutionProposals = candidates.filter(p => proposalPriority(p) < 4);
       const defaultNotice = this.buildOneLineNotice({
         promotedPreferences,
         mergedCandidateGroups: consolidation.mergedGroups,
@@ -3641,6 +3638,7 @@ export class DreamingService {
         feedbackSignals: recentFeedback,
         acpResearchNeeded,
         acpLowPassAgents,
+        suggestions,
         evolutionProposals,
         uxFrictionEpisodes,
         uxReflectionSummary,

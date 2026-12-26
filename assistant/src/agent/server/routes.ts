@@ -1,3 +1,4 @@
+import { causeMetadata } from "../orchestration/evolution_candidates.ts";
 import { cancelReminder, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -1369,11 +1370,11 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 
   // --- Inbox Approvals ---
   if (m === "POST" && p === "/api/chat/reminder-draft") {
-    const b = await readJson<{ title: string; dueIso: string }>(req);
+    const b = await readJson<{ title: string; dueIso?: string; targetList?: string }>(req);
     const session = deps.db.getOrCreatePrimaryBotSession();
-    const approval = proposeReminder(deps.toolGateway, session, { title: b.title, dueIso: b.dueIso }, session.dataClass);
+    const approval = proposeReminder(deps.toolGateway, session, { title: b.title, dueIso: b.dueIso, targetList: b.targetList }, session.dataClass);
     const message = deps.db.insertMessage({ sessionId: session.id, role: "assistant", status: "committed", dataClass: session.dataClass,
-      content: "确认提醒时间", metadata: { inlineApprovals: [approval], manualReminder: true } });
+      content: approval.title, metadata: { inlineApprovals: [approval], manualReminder: true } });
     deps.toolGateway.ledger.updateApprovalDetails(approval.id, { ...approval.details, messageId: message.id });
     deps.runtime.emit({ type: "message.created", sessionId: session.id, message });
     deps.runtime.emit({ type: "inbox.updated", approvalId: approval.id });
@@ -2482,7 +2483,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (!reportId) return err("No Dreaming report is available.", 404);
     const report = deps.dreamingService.getReport(reportId);
     if (!report) return err("Dreaming report not found.", 404);
-    return json(await deps.autoEvolutionRunner.processDreamReport(report));
+    return json(await deps.autoEvolutionRunner.processDreamReport(report, { budgetExempt: b.budgetExempt === true }));
   }
 
   if (p === "/api/evolution/proposals" && m === "GET") {
@@ -2529,6 +2530,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     );
     if (secretBlock) return secretBlock;
     const proposal = deps.selfEvolution.createProposal({
+      ...causeMetadata(b),
       title: b.title,
       summary: b.summary,
       rationale: b.rationale,
@@ -2550,7 +2552,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (body.awaitCompletion !== undefined && typeof body.awaitCompletion !== "boolean") {
       return err("`awaitCompletion` must be a boolean.", 400);
     }
-    const result = deps.autoEvolutionRunner.startDirectProposal({ proposalId: id });
+    const result = deps.autoEvolutionRunner.startDirectProposal({ proposalId: id, budgetExempt: body.budgetExempt === true });
     if (!result.started) {
       return json({ started: false, skippedReason: result.skippedReason, error: result.error }, result.skippedReason === "in_flight" ? 409 : 400);
     }

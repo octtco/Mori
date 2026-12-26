@@ -857,11 +857,12 @@ export class AlcorNodeDaemon {
           break;
         }
         case "listAgentInboxReminders": {
-          data = await this.pimBackend.listAgentInboxReminders();
+          data = await this.pimBackend.listAgentInboxReminders(typeof p.targetList === "string" ? p.targetList : undefined);
           break;
         }
         case "upsertAgentInboxReminder": {
           data = await this.pimBackend.upsertAgentInboxReminder({
+            targetList: typeof p.targetList === "string" ? p.targetList : undefined,
             title: String(p.title ?? ""),
             dueIso: typeof p.dueIso === "string" ? p.dueIso : null,
             ...(typeof p.notes === "string" ? { notes: p.notes } : {}),
@@ -870,11 +871,11 @@ export class AlcorNodeDaemon {
           break;
         }
         case "completeAgentInboxReminder": {
-          data = await this.pimBackend.completeAgentInboxReminder(String(p.agentTag ?? ""));
+          data = await this.pimBackend.completeAgentInboxReminder(String(p.agentTag ?? ""), typeof p.targetList === "string" ? p.targetList : undefined);
           break;
         }
         case "findAgentInboxByTag": {
-          data = await this.pimBackend.findAgentInboxByTag(String(p.agentTag ?? ""));
+          data = await this.pimBackend.findAgentInboxByTag(String(p.agentTag ?? ""), typeof p.targetList === "string" ? p.targetList : undefined);
           break;
         }
       }

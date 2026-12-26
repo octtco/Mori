@@ -1,4 +1,3 @@
-import { proposeReminder } from "./chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { isIP } from "node:net";
@@ -13,7 +12,7 @@ import type {
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
-import { DEFAULT_TRUST_PROFILE, type TrustProfile } from "./permission_policy.ts";
+import { toolTaskContext } from "./permission_policy.ts";
 import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
 export const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
@@ -99,6 +98,8 @@ export function summarizeToolStart(toolName: string, args: Record<string, unknow
     case "memory_search": return `检索记忆：${f("query").slice(0, 60)}`;
     case "memory_write": return `写入长期记忆(${f("kind")})`;
     case "memory_forget": return `遗忘记忆：${(f("matchText") || f("itemId") || "指定记录").slice(0, 60)}`;
+    case "local_fs": return `整理文件：${f("action")} ${f("path")}`;
+    case "local_exec": return `本机诊断或命令：${f("diagnostic") || "argv"}`;
     case "local_fs_read": {
       const a = f("action") || "list";
       const target = (f("query") || f("path") || "~").slice(0, 60);
@@ -175,7 +176,7 @@ export function buildToolFactCard(executions: readonly ToolExecutionRecord[]): S
     const browser = ex.toolName === "browser_read" || ex.toolName === "browser_act";
     const resultObj = ex.result && typeof ex.result === "object" ? (ex.result as Record<string, unknown>) : null;
     const screenshot = typeof resultObj?.screenshotWorkspacePath === "string" ? resultObj.screenshotWorkspacePath : undefined;
-    const handOffReason = ex.toolName === "browser_read" && ex.args.action === "hand_off" && typeof resultObj?.reason === "string" && resultObj.reason.trim()
+    const handOffReason = ex.toolName === "browser_read" && resultObj?.handedOff === true && typeof resultObj?.reason === "string" && resultObj.reason.trim()
       ? `交由用户接管：${resultObj.reason.trim().slice(0, 140)}`
       : undefined;
     const detail = ex.errorText ?? (browser ? screenshot ?? handOffReason ?? summarizeToolStart(ex.toolName, ex.args) : undefined);
@@ -203,7 +204,7 @@ export function formatBrowserHandOffNotice(
   existingText?: string,
 ): string {
   const handOffExec = [...executions].reverse().find(
-    (e) => e.toolName === "browser_read" && e.status === "completed" && e.args.action === "hand_off",
+    (e) => e.toolName === "browser_read" && e.status === "completed" && (e.result as { handedOff?: boolean })?.handedOff === true,
   );
   const handOffResult = handOffExec?.result && typeof handOffExec.result === "object"
     ? (handOffExec.result as Record<string, unknown>)
@@ -275,7 +276,6 @@ export async function executeToolBatch(params: {
   executedTools: ToolExecutionRecord[]; turnApprovals: ApprovalRequestRecord[]; turnToolTrace: PersistedToolTraceEntry[];
   traceStore?: TraceStore; traceId?: string; parentSpanId?: string;
   assistantStepText?: string; toolCallRepeatCounts?: Map<string, ToolRepeatTrackerEntry>;
-  getTrustProfile?: () => TrustProfile;
 }): Promise<void> {
   const { db, toolGateway, rwLock, session, assistantMessageId, scope, responseDataClass, signal, emit, traceStore } = params;
   const activeTrace = getCurrentTraceContext();
@@ -405,37 +405,13 @@ export async function executeToolBatch(params: {
         }
         emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
         const isInteractive = params.interactive ?? (session.kind === "bot");
-        if (isInteractive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
-          const trustProfile = params.getTrustProfile?.() ?? DEFAULT_TRUST_PROFILE;
-          const rawDueIso = typeof parsedArgs.dueIso === "string" ? parsedArgs.dueIso.trim() : "";
-          const dueMs = rawDueIso ? Date.parse(rawDueIso) : NaN;
-          const hasValidFutureDue = Number.isFinite(dueMs) && dueMs > Date.now() && dueMs <= Date.UTC(9999, 11, 31, 23, 59);
-          const customTargetList = typeof parsedArgs.targetList === "string" && parsedArgs.targetList.trim() !== "" && parsedArgs.targetList.trim() !== "Agent Inbox";
-          const reminderDesc = toolGateway.getDescriptor(resolvedName);
-          const reminderRule = reminderDesc ? toolGateway.policy.resolveEffectivePermission(reminderDesc) : null;
-          const shouldUseDraftCard = !customTargetList
-            && (trustProfile === "strict" || !hasValidFutureDue || reminderRule?.mode === "single_approval");
-          if (shouldUseDraftCard) {
-            const approval = proposeReminder(toolGateway, session, parsedArgs, responseDataClass, assistantMessageId);
-            if (traceId && toolSpanId) {
-              const carrier = buildTraceCarrier({ traceId, originSpanId: toolSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
-              toolGateway.ledger.updateApprovalDetails(approval.id, { ...approval.details, _trace: carrier });
-              traceStore?.addRef(traceId, toolSpanId, "approval", approval.id);
-            }
-            const status = "awaiting_approval";
-            res.approval = approval;
-            res.trace = { ...traceCall, status, approvalId: approval.id, dataClass: responseDataClass };
-            setOutput(JSON.stringify({ status, approvalId: approval.id }));
-            emit({ type: "tool.completed", ...activity, status, approval });
-            finishToolSpan("ok", { status, approvalId: approval.id, permissionSource: "reminder_confirmation" });
-            batchHaltedReason = "前置操作等待用户确认，本批后续工具未执行。";
-            return res;
-          }
-        }
-        const outcome = await toolGateway.invoke(call.name, parsedArgs, {
+        const outcome = await toolTaskContext.run({
+          sessionId: session.id, interaction: isInteractive ? "foreground" : "background",
+          authorization: scope === "full_trust" && (isInteractive || session.parentSessionId) ? "task" : "none",
+        }, () => toolGateway.invoke(call.name, parsedArgs, {
           sessionId: session.id, messageId: assistantMessageId, channel: session.channel,
           contextDataClasses: [params.userDataClass, ...params.contextDataClasses], channelDataScope: scope,
-        });
+        }));
         const ex = outcome.execution;
         if (params.toolCallRepeatCounts) {
           const outputHash = createHash("sha256")

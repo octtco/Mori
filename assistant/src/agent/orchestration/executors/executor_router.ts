@@ -862,6 +862,7 @@ export class WorkExecutorRouter implements TaskExecutor {
 
   public resolveNodeRoute(params: {
     profile?: "general" | "coding";
+    taskKind?: string | null;
     explicitExecutor?: string;
     acpAgentId?: string;
     nodeId?: string;
@@ -873,7 +874,7 @@ export class WorkExecutorRouter implements TaskExecutor {
     reason?: string;
   } {
     const settings = this.getSettings();
-    const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings);
+    const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings, params.taskKind);
     if (selected !== this.acpExecutor) {
       return { status: "ready", targetNodeId: DEFAULT_ACP_NODE_ID, isLocal: true };
     }
@@ -914,6 +915,7 @@ export class WorkExecutorRouter implements TaskExecutor {
 
   public resolveExecutionTarget(params: {
     profile?: "general" | "coding";
+    taskKind?: string | null;
     explicitExecutor?: string;
     acpAgentId?: string;
     allowDisabled?: boolean;
@@ -925,7 +927,7 @@ export class WorkExecutorRouter implements TaskExecutor {
     isExternal: boolean;
   } {
     const settings = this.getSettings();
-    const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings);
+    const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings, params.taskKind);
     const isExternal = selected === this.acpExecutor;
     if (isExternal) {
       const route = this.resolveNodeRoute(params);
@@ -953,7 +955,9 @@ export class WorkExecutorRouter implements TaskExecutor {
     explicitExecutor?: string,
     acpAgentId?: string,
     settings = this.getSettings(),
+    taskKind?: string | null,
   ): TaskExecutor {
+    if (taskKind === "computer_ops") return this.internalExecutor;
     if (explicitExecutor === "internal") return this.internalExecutor;
     if (
       explicitExecutor === "acp"
@@ -1000,7 +1004,7 @@ export class WorkExecutorRouter implements TaskExecutor {
 
     const settings = this.getSettings();
     this.syncAcpConfig(settings);
-    const chosen = this.pickExecutor(profile, explicitExecutor, explicitAgentId, settings);
+    const chosen = this.pickExecutor(profile, explicitExecutor, explicitAgentId, settings, request.workSession.taskKind);
     let resolvedAgentId: AcpAgentPresetId | undefined;
     if (chosen === this.acpExecutor) {
       const targetAgentId = this.resolveTargetAcpAgentId(settings, explicitExecutor, explicitAgentId);

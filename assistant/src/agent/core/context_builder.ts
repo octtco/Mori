@@ -125,6 +125,8 @@ const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
 export const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_history", "context_read_range", "context_outline"]);
 export const PRIVATE_SCOPE_TOOLS = new Set([
   "local_fs_read",
+  "local_fs",
+  "local_exec",
   "memory_search",
   "memory_write",
   "memory_forget",

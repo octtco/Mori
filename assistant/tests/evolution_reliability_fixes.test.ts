@@ -7,8 +7,7 @@ import path from "node:path";
 import type { AutoEvolutionImplementerOptions } from "../src/agent/orchestration/auto_evolution_runner.ts";
 import { parseStrictReviewReport } from "../src/agent/orchestration/evolution_review.ts";
 import {
-  isHardRedLineAcpShellCommand,
-  isSafeBalancedDevShellCommand,
+  classifyAcpShellRisk,
 } from "../src/agent/orchestration/executors/acp_executor.ts";
 import type { DreamReport } from "../src/agent/orchestration/dreaming_service.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
@@ -97,12 +96,9 @@ describe("Self-Evolution Reliability Fixes", () => {
       "bun assistant/scripts/verify.ts --only=lint && cd assistant && ASSISTANT_DISABLE_KEYCHAIN=1 bun test tests/arch_guard.test.ts";
     const tzCmd = "cd assistant && TZ=Asia/Shanghai MORI_APPS_DIR=none bun run verify";
 
-    expect(isSafeBalancedDevShellCommand(exactDec24Cmd)).toBe(true);
-    expect(isHardRedLineAcpShellCommand(exactDec24Cmd)).toBe(false);
-    expect(isSafeBalancedDevShellCommand(exactDec22Cmd)).toBe(true);
-    expect(isHardRedLineAcpShellCommand(exactDec22Cmd)).toBe(false);
-    expect(isSafeBalancedDevShellCommand(tzCmd)).toBe(true);
-    expect(isHardRedLineAcpShellCommand(tzCmd)).toBe(false);
+    expect(classifyAcpShellRisk(exactDec24Cmd).level === "hard_red_line").toBe(false);
+    expect(classifyAcpShellRisk(exactDec22Cmd).level === "hard_red_line").toBe(false);
+    expect(classifyAcpShellRisk(tzCmd).level === "hard_red_line").toBe(false);
 
     // Security negative controls MUST remain hard red-lines!
     for (const unsafe of [
@@ -113,8 +109,7 @@ describe("Self-Evolution Reliability Fixes", () => {
       "MORI_APPS_DIR=../../etc bun test",
       "NO_PROXY=127.0.0.1 rm -rf /tmp/x",
     ]) {
-      expect(isSafeBalancedDevShellCommand(unsafe)).toBe(false);
-      expect(isHardRedLineAcpShellCommand(unsafe)).toBe(true);
+      expect(classifyAcpShellRisk(unsafe).level === "hard_red_line").toBe(true);
     }
   });
 
