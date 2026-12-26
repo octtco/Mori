@@ -173,7 +173,7 @@ rl.on("line", async (raw) => {
       appendLog({ event: "perm_reply", stepId: step.stepId, chosen });
       results.push(step.stepId + "=" + chosen);
       if (step.emitToolCall && !step.skipToolUpdate) {
-        const ok = chosen === "allow_once" || chosen === "allow_always";
+        const ok = !step.forceToolFailed && (chosen === "allow_once" || chosen === "allow_always");
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -1543,5 +1543,57 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     }
     const spoofLogs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(spoofLogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
     expect(spoofLogs.some((e) => e.event === "perm_reply" && e.stepId === "spoof_live" && e.chosen === "cancelled")).toBe(true);
+
+    // 9. B10 extended: (a) missing `kind` on `{ optionId: "allow_always" }` MUST NOT default to `allow_once`;
+    // (b) a subsequent approval whose tool FAILS MUST NOT clear earlier denial into `succeeded`!
+    const b10LogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
+    const wsB10 = app.db.createSession({ kind: "work", title: "B10-fail-after-approve", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
+    const b10Promise = spoofExec.execute({
+      workSession: wsB10,
+      prompt: `P1_SCENARIO:${JSON.stringify({
+        steps: [
+          {
+            stepId: "missing_kind_always",
+            emitToolCall: true,
+            options: [
+              { optionId: "allow_always", name: "Allow always missing kind" },
+              { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+            ],
+            toolCall: { toolCallId: "mk1", title: "git push 1", kind: "execute", rawInput: { command: "git push origin missing-kind" } },
+          },
+          {
+            stepId: "later_approved_but_failed",
+            emitToolCall: true,
+            forceToolFailed: true,
+            options: [
+              { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+            ],
+            toolCall: { toolCallId: "mk2", title: "git push 2", kind: "execute", rawInput: { command: "git push origin later-fail" } },
+          },
+        ],
+        finalText: "两次尝试均失败",
+      })}`,
+      dataClass: "personal",
+      cwd: repo,
+      worktreePath: repo,
+    });
+    const b10Apr1 = await waitFor(() =>
+      app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === wsB10.id),
+    );
+    expect(spoofExec.resolvePermission(b10Apr1.id, "approved")).toBe(true);
+    const b10Apr2 = await waitFor(() =>
+      app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === wsB10.id && a.id !== b10Apr1.id),
+    );
+    expect(spoofExec.resolvePermission(b10Apr2.id, "approved")).toBe(true);
+    const b10Res = await b10Promise;
+    expect(b10Res.outcome?.kind).toBe("blocked");
+    if (b10Res.outcome?.kind === "blocked") {
+      expect(b10Res.outcome.reason).toBe("permission_denied");
+    }
+    const b10Logs = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(b10LogOffset).map((l) => JSON.parse(l) as { event: string; stepId?: string; chosen?: string });
+    const b10Replies = Object.fromEntries(b10Logs.filter((e) => e.event === "perm_reply").map((e) => [e.stepId!, e.chosen!]));
+    expect(b10Replies.missing_kind_always).toBe("cancelled");
+    expect(b10Replies.later_approved_but_failed).toBe("allow_once");
   });
 });

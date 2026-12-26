@@ -394,7 +394,7 @@ export class AcpStdioClient {
         .map((o) => ({
           optionId: String(o.optionId ?? o.id ?? ""),
           name: String(o.name ?? o.label ?? o.optionId ?? "Option"),
-          kind: String(o.kind ?? "allow_once"),
+          kind: typeof o.kind === "string" && o.kind.trim() ? o.kind.trim() : "unknown",
         }))
         .filter((o) => Boolean(o.optionId));
 

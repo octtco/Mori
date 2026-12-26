@@ -2451,14 +2451,12 @@ export class AcpExecutor implements TaskExecutor {
     const chosen = choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways, disallowAllowAlways);
     const actuallyApproved = decision === "approved" && chosen.outcome.outcome === "selected";
     const tracker = this.activeTurnTrackers.get(entry.workSessionId);
-    if (actuallyApproved) {
-      if (tracker && (tracker.deniedCount > 0 || tracker.expiredCount > 0)) {
-        tracker.recoveredAfterFailure = true;
-      }
-    } else if (tracker) {
+    if (!actuallyApproved && tracker) {
       // B10: When a live permission response resolves to `rejected` OR `cancelled` (e.g. single approval
       // refused escalation because ACP omitted `kind: "allow_once"`), record permission failure in tracker
       // so the turn can NEVER falsely complete as `succeeded`.
+      // Note: Do NOT set `recoveredAfterFailure = true` upon approval selection alone — ONLY a verified
+      // subsequent non-read-only tool `completed` event (in `onUpdate`) proves recovery succeeded.
       tracker.deniedCount += 1;
       tracker.recoveredAfterFailure = false;
       if (entry.toolCallId) tracker.deniedToolCallIds.add(entry.toolCallId);
