@@ -104,6 +104,7 @@ export interface WorkTaskSpec {
   handoffFromWorkSessionId?: string | null;
   handoffContext?: WorkHandoffContext | null;
   nodeId?: string;
+  requestedNodeId?: string | null;
   nodePolicy?: NodeExecutionPolicy;
   waitingForNodeId?: string | null;
   waitingForDeviceSince?: string | null;
@@ -446,6 +447,7 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       handoffFromWorkSessionId: typeof p.handoffFromWorkSessionId === "string" && p.handoffFromWorkSessionId.trim() ? p.handoffFromWorkSessionId.trim() : null,
       handoffContext: parseHandoffContext(p.handoffContext),
       nodeId: parsedNodeId,
+      requestedNodeId: typeof p.requestedNodeId === "string" && p.requestedNodeId.trim() ? p.requestedNodeId.trim() : null,
       nodePolicy: rawNodePolicy,
       waitingForNodeId: typeof p.waitingForNodeId === "string" && p.waitingForNodeId.trim() ? p.waitingForNodeId.trim().slice(0, 80) : null,
       waitingForDeviceSince: typeof p.waitingForDeviceSince === "string" && p.waitingForDeviceSince.trim() ? p.waitingForDeviceSince.trim() : null,
@@ -917,6 +919,7 @@ export class WorkSessionManager {
       throw new Error(`Invalid nodePolicy: ${String(params.nodePolicy)}`);
     }
     const effectiveExplicitExecutor = resolveExplicitExecutorChoice(params.executor, params.acpAgentId);
+    const rawRequestedNodeId = params.nodeId?.trim() || null;
     const nodeId = normalizeWorkNodeId(params.nodeId);
     const nodePolicy: NodeExecutionPolicy = params.nodePolicy ?? (nodeId !== "local" ? "pinned_node" : "local");
     const target = this.executor.resolveExecutionTarget?.({
@@ -990,6 +993,7 @@ export class WorkSessionManager {
       projectId, taskKind, domain, temporaryOverrides, sharedSideChatRuleIds: params.sharedSideChatRuleIds ?? [],
       profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true,
       nodeId: resolvedNodeId,
+      requestedNodeId: rawRequestedNodeId,
       nodePolicy,
       ...(waitingOffline && waitingTargetNodeId
         ? {
@@ -2658,6 +2662,7 @@ export class WorkSessionManager {
 
     const initialOutcome = resolveEffectiveOutcome(reason, state);
     const initialReduced = reduceExecutionOutcome(initialOutcome);
+    const initialPauseReason = reason || initialReduced.pauseReason || "";
     const attemptFinalStatus = initialReduced.attemptStatus === "cancelled" || initialReduced.attemptStatus === "superseded"
       ? "paused"
       : initialReduced.attemptStatus;
@@ -2670,7 +2675,9 @@ export class WorkSessionManager {
       ));
     let savedArtifact: ArtifactRecord | null = null;
     if (!result.aborted && !result.error && result.outputText.trim()) {
-      const deliverableStatus: "completed" | "paused" = reason ? "paused" : "completed";
+      const deliverableStatus: "completed" | "paused" = (initialReduced.attemptStatus === "completed" && !initialPauseReason)
+        ? "completed"
+        : "paused";
       const commit = this.commitAttemptDeliverable({
         taskId: workSessionId, attemptId: attempt.id, expectedTaskRevision: taskRevision,
         expectedOwnerGeneration: ownerGeneration, title: `${latest.title} · 产出报告`,
@@ -2683,7 +2690,7 @@ export class WorkSessionManager {
       savedArtifact = commit.artifact ?? null;
     } else {
       this.db.updateWorkAttempt(attempt.id, {
-        status: reason ? attemptFinalStatus : "completed",
+        status: (initialReduced.attemptStatus === "completed" && !initialPauseReason) ? "completed" : attemptFinalStatus,
         errorText: result.error ?? scopeViolation?.reason ?? (isHardFailureAttempt ? initialReduced.errorText : null),
         finishedAt: new Date().toISOString(),
       });
@@ -2704,7 +2711,7 @@ export class WorkSessionManager {
       handoffTraceId: string | null;
       handoffSpanId: string | null;
     } | null = null;
-    if (parent && !reason) {
+    if (parent && !initialPauseReason && initialReduced.sessionStatus === "completed") {
       digested = await this.digestForParent(
         parent,
         { ...latest, dataClass: effectiveDataClass },
@@ -2727,19 +2734,57 @@ export class WorkSessionManager {
         return this.runWorkPass(workSessionId, token);
       }
     }
-    const finalOutcome = resolveEffectiveOutcome(reason, state);
+    let finalOutcome = resolveEffectiveOutcome(reason, state);
+    // B5 early-approval race compensation: if the user already approved the background approval
+    // during the release window before pause persisted, continue immediately instead of stranding in paused!
+    if (finalOutcome.kind === "blocked" && finalOutcome.reason === "approval_required") {
+      const blockedApprovalId = finalOutcome.approvalId ?? result.pendingApprovalId ?? null;
+      const liveApproval = blockedApprovalId ? this.sideEffects.getApproval(blockedApprovalId) : null;
+      if (liveApproval?.status === "approved" && !this.backgroundPaused()) {
+        const curSpec = parseTaskSpec(this.db.getSession(workSessionId)!.taskSpecJson);
+        this.db.updateSessionTaskSpec(
+          workSessionId,
+          JSON.stringify({ ...curSpec, pauseReason: undefined, pendingApprovalId: null, lastOutcome: null }),
+        );
+        if (this.activeAttempts.get(workSessionId) === attempt.id) {
+          this.activeAttempts.delete(workSessionId);
+        }
+        finishAttemptTrace("ok", {
+          continuedAfterEarlyApproval: true,
+          approvalId: blockedApprovalId,
+          stopReason: result.stopReason ?? null,
+        });
+        return this.runWorkPass(workSessionId, token);
+      }
+      if (liveApproval?.status === "rejected") {
+        finalOutcome = {
+          kind: "blocked",
+          taskId: workSessionId,
+          attemptId: attempt.id,
+          taskRevision,
+          reason: "permission_denied",
+          approvalId: blockedApprovalId,
+          detail: "用户已拒绝该后台审批请求，任务已暂停。",
+        };
+        reason = finalOutcome.detail;
+      }
+    }
     const finalReduced = reduceExecutionOutcome(finalOutcome);
-    if (reason) {
+    const effectivePauseReason = reason || finalReduced.pauseReason || "";
+    if (effectivePauseReason) {
       digested = {
         text: scopeViolation
           ? `「${latest.title}」因文件修改越界已暂停（未标记完成）：${scopeViolation.reason}`
-          : `「${latest.title}」已暂停：${reason}`,
+          : `「${latest.title}」已暂停：${effectivePauseReason}`,
         digestedByCompanion: false,
         handoffTraceId: null,
         handoffSpanId: null,
       };
     }
-    const sessionStatus = reason ? "paused" : "completed";
+    // B1: Session status is strictly governed by reducer (`succeeded` only -> `completed`).
+    const sessionStatus = finalReduced.sessionStatus === "completed" && !effectivePauseReason
+      ? "completed"
+      : "paused";
     const finalStatus = state.unknownCount ? "unknown" : sessionStatus;
     const updated: SessionRecord = { ...latest, status: sessionStatus, dataClass: effectiveDataClass };
     const factCard = this.buildWorkFactCard(updated, state, this.listArtifacts(workSessionId));
@@ -2751,7 +2796,7 @@ export class WorkSessionManager {
       workSessionId,
       JSON.stringify({
         ...currentSpec,
-        ...(reason ? { pauseReason: reason } : { pauseReason: undefined }),
+        ...(effectivePauseReason ? { pauseReason: effectivePauseReason } : { pauseReason: undefined }),
         ...(scopeViolation ? { scopeViolation } : {}),
         lastOutcome: finalOutcome,
         lastFinalMessageText: nextFinalMessageText,
@@ -2776,7 +2821,7 @@ export class WorkSessionManager {
           _trace: buildTraceCarrier({ traceId: messageTraceId, originSpanId: messageSpanId, rootKind: messageRootKind }),
           workerDigest: {
             workSessionId, title: latest.title, finalStatus, artifactId: savedArtifact?.id ?? null,
-            pauseReason: reason || null, digestedByCompanion: digested.digestedByCompanion,
+            pauseReason: effectivePauseReason || null, digestedByCompanion: digested.digestedByCompanion,
             handoffTraceId: digested.handoffTraceId ?? null,
             ...(scopeViolation ? { scopeViolation } : {}),
           },
@@ -2813,7 +2858,7 @@ export class WorkSessionManager {
     });
     const attemptTraceStatus = finalReduced.traceStatus === "error"
       ? "error"
-      : finalReduced.traceStatus === "aborted"
+      : (finalReduced.traceStatus === "aborted" || finalReduced.traceStatus === "paused")
         ? "aborted"
         : "ok";
     finishAttemptTrace(
@@ -2824,13 +2869,13 @@ export class WorkSessionManager {
         stopReason: result.stopReason ?? null,
         artifactId: savedArtifact?.id ?? null,
         toolCount: result.toolExecutions.length,
-        pauseReason: reason ? reason.slice(0, 240) : null,
+        pauseReason: effectivePauseReason ? effectivePauseReason.slice(0, 240) : null,
         ...(scopeViolation ? { scopeViolation: scopeViolation.violatedFiles } : {}),
         ...(digested?.handoffTraceId ? { handoffTraceId: digested.handoffTraceId } : {}),
       },
       scopeViolation
         ? "work_scope_violation"
-        : (finalReduced.traceStatus === "error" ? (finalReduced.traceErrorCode ?? "work_attempt_failed") : null),
+        : (finalReduced.traceStatus !== "ok" ? (finalReduced.traceErrorCode ?? "work_attempt_failed") : null),
     );
   }
 
@@ -3079,6 +3124,7 @@ export class WorkSessionManager {
               return trimmed ? path.resolve(trimmed) : "";
             };
             const incomingCwd = normalizeDedupCwd(rawIncomingCwd);
+            const incomingRequestedNodeId = evolutionWorktreePath ? "local" : (nodeId ?? "");
             const incomingNodeId = evolutionWorktreePath ? "local" : normalizeWorkNodeId(nodeId);
             const incomingNodePolicy: NodeExecutionPolicy = evolutionWorktreePath
               ? "local"
@@ -3088,10 +3134,12 @@ export class WorkSessionManager {
             const inferredScope = (!explicitAllowed || !explicitForbidden)
               ? extractScopeConstraintsFromGoal(goal)
               : {};
+            // B7: Preserve exact path casing (matching `evaluateFileScopeGuard`) and serialize safely.
             const normalizeScopeKey = (paths: readonly string[] | undefined): string =>
-              Array.from(new Set((paths ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean))).sort().join("|");
+              JSON.stringify(Array.from(new Set((paths ?? []).map((p) => p.trim()).filter(Boolean))).sort());
             const incomingAllowedKey = normalizeScopeKey(explicitAllowed ?? inferredScope.allowedPaths);
             const incomingForbiddenKey = normalizeScopeKey(explicitForbidden ?? inferredScope.forbiddenPaths);
+            const incomingWorktreeKey = normalizeDedupCwd(evolutionWorktreePath);
 
             // Prevent duplicate parallel spawns when a main-chat turn retries shortly after spawning a running worker,
             // while NEVER swallowing distinct tasks across different projects, cwds, nodes, or file scopes.
@@ -3124,13 +3172,21 @@ export class WorkSessionManager {
                 if ((spec.profile ?? "general") !== profile) return false;
                 if (executor && spec.executor && spec.executor !== executor) return false;
                 if (acpAgentId && spec.acpAgentId && spec.acpAgentId !== acpAgentId) return false;
-                if (evolutionWorktreePath && spec.worktreePath === evolutionWorktreePath) return true;
+                // B7: Compare worktree, project, cwd, scope, and goal — never short-circuit on worktree alone.
+                if (normalizeDedupCwd(spec.worktreePath) !== incomingWorktreeKey) return false;
                 if ((spec.projectId ?? "") !== incomingProjectId) return false;
                 if ((spec.domain ?? "") !== incomingDomain) return false;
                 if ((spec.taskKind ?? "") !== incomingTaskKind) return false;
                 if (normalizeDedupCwd(spec.cwd) !== incomingCwd) return false;
-                if ((spec.nodeId ?? "local") !== incomingNodeId) return false;
-                if ((spec.nodePolicy ?? "local") !== incomingNodePolicy) return false;
+                // B8: Compare requested routing intent (not post-route resolved nodeId) so `any_online` retries dedup cleanly.
+                const existingNodePolicy = spec.nodePolicy ?? "local";
+                if (existingNodePolicy !== incomingNodePolicy) return false;
+                if (incomingNodePolicy === "any_online") {
+                  if ((spec.requestedNodeId ?? "") !== incomingRequestedNodeId) return false;
+                } else {
+                  const existingTargetNode = spec.requestedNodeId ?? spec.nodeId ?? "local";
+                  if (existingTargetNode !== incomingNodeId) return false;
+                }
                 if (normalizeScopeKey(spec.allowedPaths) !== incomingAllowedKey) return false;
                 if (normalizeScopeKey(spec.forbiddenPaths) !== incomingForbiddenKey) return false;
                 return normText(w.title) === normText(title)

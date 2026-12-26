@@ -964,7 +964,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         ?? detail.artifacts[0]?.content
         ?? "";
       const latestAttempt = db.listWorkAttempts(workSessionId, 1)[0] ?? null;
-      const outcomeKind = detail.spec.lastOutcome?.kind;
+      const lastOutcome = detail.spec.lastOutcome ?? null;
+      const outcomeKind = lastOutcome?.kind;
+      const blockReason = lastOutcome?.kind === "blocked" ? lastOutcome.reason : null;
+      const pendingApprovalId = lastOutcome?.kind === "blocked"
+        ? (lastOutcome.approvalId ?? detail.spec.pendingApprovalId ?? null)
+        : (detail.spec.pendingApprovalId ?? null);
       const ok = detail.session.status === "completed"
         && (!outcomeKind || outcomeKind === "succeeded")
         && latestAttempt?.status !== "cancelled"
@@ -987,6 +992,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         summary: output.slice(-1000),
         error,
         outcomeKind,
+        blockReason,
+        pendingApprovalId,
         workSessionStatus: detail.session.status,
         attemptStatus: latestAttempt?.status ?? null,
       };
@@ -1039,7 +1046,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       await spawned.completion;
       const detail = workSessions.getWorkSessionDetail(workSessionId);
       const latestAttempt = db.listWorkAttempts(workSessionId, 1)[0] ?? null;
-      const outcomeKind = detail.spec.lastOutcome?.kind;
+      const lastOutcome = detail.spec.lastOutcome ?? null;
+      const outcomeKind = lastOutcome?.kind;
+      const blockReason = lastOutcome?.kind === "blocked" ? lastOutcome.reason : null;
+      const pendingApprovalId = lastOutcome?.kind === "blocked"
+        ? (lastOutcome.approvalId ?? detail.spec.pendingApprovalId ?? null)
+        : (detail.spec.pendingApprovalId ?? null);
       const sessionCompleted = detail.session.status === "completed"
         && (!outcomeKind || outcomeKind === "succeeded")
         && latestAttempt?.status !== "cancelled"
@@ -1062,6 +1074,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           findings: ["review_session_not_completed"],
           workSessionId,
           outcomeKind: outcomeKind ?? "failed",
+          blockReason,
+          pendingApprovalId,
           workSessionStatus: detail.session.status,
           attemptStatus: latestAttempt?.status ?? null,
         };

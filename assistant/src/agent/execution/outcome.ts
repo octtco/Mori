@@ -118,7 +118,12 @@ export function reduceExecutionOutcome(outcome: ExecutionOutcome): ReducedAttemp
       return {
         attemptStatus: "paused",
         sessionStatus: "paused",
-        traceStatus: outcome.reason === "approval_expired" || outcome.reason === "permission_denied" ? "error" : "paused",
+        traceStatus: (
+          outcome.reason === "approval_expired"
+          || outcome.reason === "permission_denied"
+          || outcome.reason === "isolation_unavailable"
+          || outcome.reason === "scope_violation"
+        ) ? "error" : "paused",
         traceErrorCode: `work_blocked_${outcome.reason}`,
         pauseReason: outcome.detail,
         errorText: outcome.detail,
@@ -179,7 +184,8 @@ export interface AcpOutcomeDerivationInput {
   headSha?: string | null;
   toolSucceededCount: number;
   toolFailedCount: number;
-  approvedPermissionCount?: number;
+  /** True ONLY when a real tool execution or permission recovery succeeded AFTER the last permission denial/expiry. */
+  recoveredAfterPermissionFailure?: boolean;
   finalMessageText: string;
   negotiatedMode?: string | null;
   isolationVerified?: boolean;
@@ -274,14 +280,11 @@ export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): Exe
     };
   }
 
-  // Guard against silent false-completion: an approval expired or permission was denied
-  // and the agent exited `end_turn` without producing any code changes or successful work.
-  const approvedCount = input.approvedPermissionCount ?? 0;
-  const noSuccessfulWork = input.changedFiles.length === 0 && input.toolSucceededCount === 0 && approvedCount === 0;
-  const expiredWithNoDelivery = input.permissionExpiredCount > 0 && input.changedFiles.length === 0 && !input.finalMessageText.trim();
-  const deniedWithNoDelivery = input.permissionDeniedCount > 0 && noSuccessfulWork && (input.toolFailedCount > 0 || !input.finalMessageText.trim());
-  if (expiredWithNoDelivery || (input.permissionExpiredCount > 0 && noSuccessfulWork) || deniedWithNoDelivery) {
-    const expired = input.permissionExpiredCount > 0 || input.lastPermissionFailure?.kind === "expired";
+  // Guard against silent false-completion (B1): once a permission is denied or expires,
+  // earlier read-only approvals or plain-text refusal prose MUST NOT mask the failure into `succeeded`.
+  // Only verified work succeeding AFTER the last permission failure can recover `succeeded`.
+  if ((input.permissionExpiredCount > 0 || input.permissionDeniedCount > 0) && !input.recoveredAfterPermissionFailure) {
+    const expired = input.permissionExpiredCount > 0 && input.lastPermissionFailure?.kind !== "denied";
     const toolLabel = input.lastPermissionFailure?.toolTitle ? `「${input.lastPermissionFailure.toolTitle}」` : "";
     return {
       ...base,
@@ -289,8 +292,8 @@ export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): Exe
       reason: expired ? "approval_expired" : "permission_denied",
       approvalId: input.lastPermissionFailure?.approvalId ?? null,
       detail: expired
-        ? `权限审批${toolLabel}已过期，代理未产生有效交付即结束，已阻止误判完成。`
-        : `操作${toolLabel}权限被拒绝，代理未产生有效交付即结束，已阻止误判完成。`,
+        ? `权限审批${toolLabel}已过期，代理未在后续完成有效交付即结束，已阻止误判完成。`
+        : `操作${toolLabel}权限被拒绝，代理未在后续完成有效交付即结束，已阻止误判完成。`,
     };
   }
 

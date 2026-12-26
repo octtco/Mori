@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import type { ExecutionOutcomeKind } from "../execution/outcome.ts";
+import type { ExecutionBlockReason, ExecutionOutcomeKind } from "../execution/outcome.ts";
 import { getCurrentTraceContext, isValidTraceId, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore, AcpRosterEntry } from "./acp_capability_store.ts";
@@ -187,6 +187,8 @@ export interface AutoEvolutionImplementerResult {
   summary?: string;
   error?: string;
   outcomeKind?: ExecutionOutcomeKind;
+  blockReason?: ExecutionBlockReason | null;
+  pendingApprovalId?: string | null;
   workSessionStatus?: string | null;
   attemptStatus?: string | null;
 }
@@ -209,6 +211,8 @@ export interface AutoEvolutionReviewerResult {
   findings?: string[];
   workSessionId?: string;
   outcomeKind?: ExecutionOutcomeKind;
+  blockReason?: ExecutionBlockReason | null;
+  pendingApprovalId?: string | null;
   workSessionStatus?: string | null;
   attemptStatus?: string | null;
 }
@@ -434,7 +438,7 @@ export class AutoEvolutionRunner {
     previousPatchIdentity?: { headSha: string | null; patchSha256: string | null } | null;
   }): Promise<
     | { ok: true; verified: SelfEvolutionProposal }
-    | { ok: false; stage: "implement" | "verify" | "no_change"; reason: string }
+    | { ok: false; stage: "implement" | "verify" | "no_change" | "blocked_approval"; reason: string; pendingApprovalId?: string | null }
   > {
     const { proposal, worktreePath, sessionId, evoTraceId, evoRootSpanId, ignoreBackgroundPause } = params;
     const prefix = params.phasePrefix ?? "";
@@ -446,6 +450,15 @@ export class AutoEvolutionRunner {
       }),
     );
     if (!impl.ok) {
+      // B6: When background execution paused awaiting human Inbox approval, preserve worktree, branch & approval!
+      if (impl.outcomeKind === "blocked" && impl.blockReason === "approval_required") {
+        return {
+          ok: false,
+          stage: "blocked_approval",
+          reason: impl.error || "等待人工审批，已保留隔离工作树与现场。",
+          pendingApprovalId: impl.pendingApprovalId ?? null,
+        };
+      }
       return { ok: false, stage: "implement", reason: impl.error || "Implementer failed." };
     }
 
@@ -503,6 +516,14 @@ export class AutoEvolutionRunner {
         };
       }
       if (!repairImpl.ok) {
+        if (repairImpl.outcomeKind === "blocked" && repairImpl.blockReason === "approval_required") {
+          return {
+            ok: false,
+            stage: "blocked_approval",
+            reason: repairImpl.error || "验证修复阶段等待人工审批，已保留隔离工作树与现场。",
+            pendingApprovalId: repairImpl.pendingApprovalId ?? null,
+          };
+        }
         return {
           ok: false,
           stage: "verify",
@@ -621,9 +642,11 @@ export class AutoEvolutionRunner {
         if (isCancelled) {
           spanStatus = "aborted";
           spanErrorCode = "evolution_review_aborted";
-        } else if (resultObj.verdict !== "approved") {
+        } else if (!this.isReviewApprovalAllowed(resultObj as unknown as AutoEvolutionReviewerResult)) {
           spanStatus = "error";
-          spanErrorCode = "evolution_review_changes_requested";
+          spanErrorCode = resultObj.verdict === "approved"
+            ? "evolution_review_invalid_approval"
+            : "evolution_review_changes_requested";
         }
       }
 
@@ -931,6 +954,13 @@ export class AutoEvolutionRunner {
         ignoreBackgroundPause: true,
       });
       if (!firstPass.ok) {
+        if (firstPass.stage === "blocked_approval") {
+          traceErrorCode = "evolution_awaiting_permission_approval";
+          const preserved = this.selfEvolution.getProposal(proposal.id) ?? prepared;
+          summary = `主动自进化暂停等待人工审批（${firstPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${firstPass.reason}`;
+          this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
+          return { started: true, proposal: preserved, message: summary };
+        }
         traceErrorCode = firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
         const rejected = this.selfEvolution.rejectProposal(proposal.id, firstPass.reason, { actor: "system" });
         const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
@@ -948,6 +978,13 @@ export class AutoEvolutionRunner {
           reviewContext: { round: 1, maxRevisions: this.maxReviewRevisions },
         }),
       );
+      if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
+        traceErrorCode = "evolution_awaiting_permission_approval";
+        const preserved = this.selfEvolution.getProposal(proposal.id) ?? currentVerified;
+        summary = `主动自进化独立评审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
+        this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
+        return { started: true, proposal: preserved, message: summary };
+      }
       let mergedReviewSummary = dpEval
         ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
         : (review.summary || "Malformed review output.");
@@ -976,6 +1013,13 @@ export class AutoEvolutionRunner {
           previousPatchIdentity: { headSha: currentVerified.headSha, patchSha256: currentVerified.patchSha256 },
         });
         if (!revPass.ok) {
+          if (revPass.stage === "blocked_approval") {
+            traceErrorCode = "evolution_awaiting_permission_approval";
+            const preserved = this.selfEvolution.getProposal(proposal.id) ?? reviewed;
+            summary = `主动自进化修订暂停等待人工审批（${revPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${revPass.reason}`;
+            this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
+            return { started: true, proposal: preserved, message: summary };
+          }
           traceErrorCode = revPass.stage === "no_change"
             ? "evolution_revision_no_change"
             : revPass.stage === "implement"
@@ -996,6 +1040,13 @@ export class AutoEvolutionRunner {
             reviewContext: { round: revisionRound + 1, maxRevisions: this.maxReviewRevisions, previousFindings },
           }),
         );
+        if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
+          traceErrorCode = "evolution_awaiting_permission_approval";
+          const preserved = this.selfEvolution.getProposal(proposal.id) ?? currentVerified;
+          summary = `主动自进化复审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
+          this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
+          return { started: true, proposal: preserved, message: summary };
+        }
         mergedReviewSummary = dpEval
           ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
           : (review.summary || "Malformed review output.");
@@ -1174,6 +1225,16 @@ export class AutoEvolutionRunner {
         evoRootSpanId,
       });
       if (!firstPass.ok) {
+        if (firstPass.stage === "blocked_approval") {
+          traceErrorCode = "evolution_awaiting_permission_approval";
+          const summary = `自动演进暂停等待人工审批（${firstPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${firstPass.reason}`;
+          this.dreamingService.enqueueTailNotice({
+            id: `auto_evo_blocked_${proposal.id}`,
+            source: "evolution",
+            text: `自动演进 ${proposal.id} 等待人工审批，已保留工作树：${firstPass.reason}`,
+          });
+          return this.finish(selected.fingerprint, proposal.id, summary);
+        }
         traceErrorCode = firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
         const rejected = this.selfEvolution.rejectProposal(proposal.id, firstPass.reason, { actor: "system" });
         const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
@@ -1201,6 +1262,16 @@ export class AutoEvolutionRunner {
           reviewContext: { round: 1, maxRevisions: this.maxReviewRevisions },
         }),
       );
+      if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
+        traceErrorCode = "evolution_awaiting_permission_approval";
+        const summary = `自动演进独立评审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
+        this.dreamingService.enqueueTailNotice({
+          id: `auto_evo_blocked_${proposal.id}`,
+          source: "evolution",
+          text: `自动演进 ${proposal.id} 独立评审等待人工审批，已保留工作树：${review.summary}`,
+        });
+        return this.finish(selected.fingerprint, proposal.id, summary);
+      }
       let mergedReviewSummary = dpEval
         ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
         : (review.summary || "Malformed or empty review output.");
@@ -1231,6 +1302,16 @@ export class AutoEvolutionRunner {
           previousPatchIdentity: { headSha: currentVerified.headSha, patchSha256: currentVerified.patchSha256 },
         });
         if (!revPass.ok) {
+          if (revPass.stage === "blocked_approval") {
+            traceErrorCode = "evolution_awaiting_permission_approval";
+            const summary = `自动演进修订暂停等待人工审批（${revPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${revPass.reason}`;
+            this.dreamingService.enqueueTailNotice({
+              id: `auto_evo_blocked_${proposal.id}`,
+              source: "evolution",
+              text: `自动演进 ${proposal.id} 修订等待人工审批，已保留工作树：${revPass.reason}`,
+            });
+            return this.finish(selected.fingerprint, proposal.id, summary);
+          }
           traceErrorCode = revPass.stage === "no_change"
             ? "evolution_revision_no_change"
             : revPass.stage === "implement"
@@ -1261,6 +1342,16 @@ export class AutoEvolutionRunner {
             reviewContext: { round: revisionRound + 1, maxRevisions: this.maxReviewRevisions, previousFindings },
           }),
         );
+        if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
+          traceErrorCode = "evolution_awaiting_permission_approval";
+          const summary = `自动演进复审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
+          this.dreamingService.enqueueTailNotice({
+            id: `auto_evo_blocked_${proposal.id}`,
+            source: "evolution",
+            text: `自动演进 ${proposal.id} 复审等待人工审批，已保留工作树：${review.summary}`,
+          });
+          return this.finish(selected.fingerprint, proposal.id, summary);
+        }
         mergedReviewSummary = dpEval
           ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
           : (review.summary || "Malformed or empty review output.");

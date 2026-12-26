@@ -15,7 +15,8 @@ import {
   type AcpUsageMetrics,
 } from "./acp_client.ts";
 import {
-  classifyUnparsedAcpShellRisk, selectNegotiatedAcpMode,
+  classifyUnparsedAcpShellRisk, extractShellRedirectionTargets, extractUnparsedCommandFamilyKeys,
+  isVerifiedIsolatedWriteModeId, isVerifiedReadonlyModeId, selectNegotiatedAcpMode,
   type AcpPermissionDecisionSource, type AcpShellRiskVerdict, type ExecutionBoundary, type ExecutionModeIntent,
 } from "../../execution/execution_boundary.ts";
 import { deriveAcpExecutionOutcome } from "../../execution/outcome.ts";
@@ -134,11 +135,13 @@ interface PooledAcpSession {
 }
 
 interface AcpTurnPermissionTracker {
-  approvedCount: number;
   expiredCount: number;
   deniedCount: number;
+  recoveredAfterFailure: boolean;
+  deniedToolCallIds: Set<string>;
   lastFailure: { kind: "expired" | "denied"; toolTitle: string; approvalId?: string | null } | null;
   backgroundBlocked: { approvalId: string; toolTitle: string } | null;
+  backgroundReleaseTimer: ReturnType<typeof setTimeout> | null;
   decisionSourceByToolCallId: Map<string, AcpPermissionDecisionSource>;
 }
 
@@ -147,6 +150,7 @@ interface PendingPermissionEntry {
   workSessionId: string;
   agentId: AcpAgentPresetId;
   toolTitle: string;
+  toolCallId?: string | null;
   options: AcpPermissionOption[];
   permissionFamilyKey: string | null;
   resolve: (response: AcpPermissionResponse) => void;
@@ -1630,9 +1634,28 @@ export function classifyAcpShellRisk(command: string): AcpShellRiskVerdict {
 }
 
 function isTempOrInsideCwd(rawPath: string, execCwd: string): boolean {
+  // Reject unexpanded shell variables or command substitutions in redirection/file paths.
+  if (rawPath.includes("$") || rawPath.includes("`")) return false;
   return isPathInsideBaseDir(rawPath, execCwd)
     || isPathInsideBaseDir(rawPath, "/tmp")
     || isPathInsideBaseDir(rawPath, "/private/tmp");
+}
+
+function computeAcpExactActionFingerprint(params: {
+  toolKind: string;
+  toolName: string;
+  command: string | null;
+  paths: readonly string[];
+  rawInput?: Record<string, unknown>;
+}): string {
+  const payload = {
+    toolKind: params.toolKind,
+    toolName: params.toolName,
+    command: params.command ? params.command.trim() : null,
+    paths: [...params.paths].sort(),
+    rawInput: params.command ? null : (params.rawInput ?? null),
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
 
 function isDeleteAcpRequest(req: AcpPermissionRequest, toolKind: string, toolName: string): boolean {
@@ -2109,6 +2132,7 @@ export class AcpExecutor implements TaskExecutor {
   private readonly pool = new Map<string, PooledAcpSession>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly sessionAllowedKeys = new Map<string, Set<string>>();
+  private readonly oneShotApprovalFingerprints = new Map<string, Set<string>>();
   private readonly activeTurnTrackers = new Map<string, AcpTurnPermissionTracker>();
 
   constructor(
@@ -2309,13 +2333,25 @@ export class AcpExecutor implements TaskExecutor {
 
   public grantSessionApprovalKey(workSessionId: string, permissionFamilyKey: string): void {
     const key = permissionFamilyKey.trim();
-    if (!key) return;
+    if (!key || isHardRedLineAllowPattern(`acp:${key}`)) return;
     let allowed = this.sessionAllowedKeys.get(workSessionId);
     if (!allowed) {
       allowed = new Set<string>();
       this.sessionAllowedKeys.set(workSessionId, allowed);
     }
     allowed.add(key);
+  }
+
+  public grantOneShotApproval(workSessionId: string, exactActionFingerprint: string, taskRevision?: number | null): void {
+    const fp = exactActionFingerprint.trim();
+    if (!fp) return;
+    const token = taskRevision != null ? `rev:${taskRevision}:${fp}` : fp;
+    let set = this.oneShotApprovalFingerprints.get(workSessionId);
+    if (!set) {
+      set = new Set<string>();
+      this.oneShotApprovalFingerprints.set(workSessionId, set);
+    }
+    set.add(token);
   }
 
   public resolvePermission(
@@ -2335,7 +2371,12 @@ export class AcpExecutor implements TaskExecutor {
 
     const selectedOption = optionId ? entry.options.find((o) => o.optionId === optionId) : undefined;
     const requestedAllowAlways = options?.allowSimilar === true || selectedOption?.kind === "allow_always";
-    if (decision === "approved" && requestedAllowAlways && entry.permissionFamilyKey) {
+    if (
+      decision === "approved"
+      && requestedAllowAlways
+      && entry.permissionFamilyKey
+      && !isHardRedLineAllowPattern(`acp:${entry.permissionFamilyKey}`)
+    ) {
       let allowed = this.sessionAllowedKeys.get(entry.workSessionId);
       if (!allowed) {
         allowed = new Set<string>();
@@ -2378,11 +2419,15 @@ export class AcpExecutor implements TaskExecutor {
     const chosen = choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways);
     if (decision === "approved") {
       const tracker = this.activeTurnTrackers.get(entry.workSessionId);
-      if (tracker) tracker.approvedCount += 1;
+      if (tracker && (tracker.deniedCount > 0 || tracker.expiredCount > 0)) {
+        tracker.recoveredAfterFailure = true;
+      }
     } else if (decision === "rejected") {
       const tracker = this.activeTurnTrackers.get(entry.workSessionId);
       if (tracker) {
         tracker.deniedCount += 1;
+        tracker.recoveredAfterFailure = false;
+        if (entry.toolCallId) tracker.deniedToolCallIds.add(entry.toolCallId);
         tracker.lastFailure = { kind: "denied", toolTitle: entry.toolTitle, approvalId };
       }
     }
@@ -2443,6 +2488,8 @@ export class AcpExecutor implements TaskExecutor {
     const tracker = this.activeTurnTrackers.get(entry.workSessionId);
     if (tracker) {
       tracker.expiredCount += 1;
+      tracker.recoveredAfterFailure = false;
+      if (entry.toolCallId) tracker.deniedToolCallIds.add(entry.toolCallId);
       tracker.lastFailure = { kind: "expired", toolTitle: entry.toolTitle, approvalId };
     }
     if (this.traceStore && entry.traceId && entry.spanId) {
@@ -2567,6 +2614,7 @@ export class AcpExecutor implements TaskExecutor {
   public cancel(workSessionId: string): boolean {
     let matched = false;
     this.sessionAllowedKeys.delete(workSessionId);
+    this.oneShotApprovalFingerprints.delete(workSessionId);
     const starting = this.starting.get(workSessionId);
     if (starting) {
       matched = true;
@@ -2594,6 +2642,7 @@ export class AcpExecutor implements TaskExecutor {
 
   public async dispose(): Promise<void> {
     this.sessionAllowedKeys.clear();
+    this.oneShotApprovalFingerprints.clear();
     for (const [id, starting] of Array.from(this.starting.entries())) {
       starting.cancelled = true;
       this.starting.delete(id);
@@ -2654,9 +2703,6 @@ export class AcpExecutor implements TaskExecutor {
     };
 
     const recordImmediatePerm = (decisionSource: string, decision: "approved" | "cancelled") => {
-      if (decision === "approved" && tracker) {
-        tracker.approvedCount += 1;
-      }
       if (!this.traceStore || !traceId) return;
       const now = new Date().toISOString();
       const sp = this.traceStore.startSpan({
@@ -2699,17 +2745,51 @@ export class AcpExecutor implements TaskExecutor {
         const segKey = computeSegmentFamilyKey(seg);
         if (segKey) ruleTargets.push(`acp:${segKey}`);
       }
+    } else if (isShell && policy.extractedCommand) {
+      // B2: Complex/unparsed shell commands (e.g. `bun test > /tmp/log`) MUST still evaluate
+      // persistent `deny` / `ask` command-family rules so redirections never bypass user policy.
+      for (const fallbackKey of extractUnparsedCommandFamilyKeys(policy.extractedCommand)) {
+        ruleTargets.push(`acp:${fallbackKey}`);
+      }
     }
     const persistentVerdict = this.permissionPolicy?.evaluateTargets(ruleTargets) ?? null;
     if (persistentVerdict?.decision === "deny") {
       recordDecisionSource("host_policy");
       if (tracker) {
         tracker.deniedCount += 1;
+        tracker.recoveredAfterFailure = false;
+        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
         tracker.lastFailure = { kind: "denied", toolTitle };
       }
       recordImmediatePerm("persistent_deny", "cancelled");
       return choosePermissionResponse(req.options, "rejected");
     }
+
+    // B3: Readonly execution boundaries MUST block mutating tools/shells BEFORE dangerouslySkipPermissions,
+    // persistent allow rules, or session grants.
+    if (
+      boundary?.environment === "readonly"
+      && (isEditAcpRequest(toolKind, toolName) || isDeleteAcpRequest(req, toolKind, toolName) || (isShell && !policy.autoApproved))
+    ) {
+      recordDecisionSource("host_policy");
+      if (tracker) {
+        tracker.deniedCount += 1;
+        tracker.recoveredAfterFailure = false;
+        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
+        tracker.lastFailure = { kind: "denied", toolTitle };
+      }
+      recordImmediatePerm("readonly_write_blocked", "cancelled");
+      return choosePermissionResponse(req.options, "rejected");
+    }
+
+    const requestPaths = extractRequestPaths(req);
+    const exactActionFingerprint = computeAcpExactActionFingerprint({
+      toolKind,
+      toolName,
+      command: policy.extractedCommand,
+      paths: requestPaths,
+      rawInput: req.toolCall?.rawInput,
+    });
 
     const shellRisk: AcpShellRiskVerdict | null = isShell
       ? (policy.extractedCommand !== null
@@ -2723,10 +2803,28 @@ export class AcpExecutor implements TaskExecutor {
     // On un-isolated host, unknown syntax stays gated; only explicit hard red-lines block verified isolation.
     const isRedLine = isHardRedLine || isUnknownShellSyntax;
 
-    if (dangerouslySkipPermissions && !isHardRedLine) {
+    if (dangerouslySkipPermissions && !isHardRedLine && boundary?.environment !== "readonly") {
       recordDecisionSource("host_policy");
       recordImmediatePerm("dangerously_skip", "approved");
       return choosePermissionResponse(req.options, "approved");
+    }
+
+    // 1.5 One-shot exact-action grant from an explicit prior single human approval (B4):
+    // Bound to workSessionId + taskRevision + exactActionFingerprint, consumed ONCE.
+    // Checked BEFORE `forcedAsk` so approving an `ask`-ruled action executes once instead of looping.
+    const oneShotSet = this.oneShotApprovalFingerprints.get(workSessionId);
+    if (oneShotSet && oneShotSet.size > 0) {
+      const revScopedToken = `rev:${taskRevision}:${exactActionFingerprint}`;
+      const matchedToken = oneShotSet.has(revScopedToken)
+        ? revScopedToken
+        : (oneShotSet.has(exactActionFingerprint) ? exactActionFingerprint : null);
+      if (matchedToken) {
+        oneShotSet.delete(matchedToken);
+        if (oneShotSet.size === 0) this.oneShotApprovalFingerprints.delete(workSessionId);
+        recordDecisionSource("explicit_approval");
+        recordImmediatePerm("one_shot_approved", "approved");
+        return choosePermissionResponse(req.options, "approved");
+      }
     }
 
     const forcedAsk = persistentVerdict?.decision === "ask";
@@ -2759,9 +2857,9 @@ export class AcpExecutor implements TaskExecutor {
         }
       }
 
-      // 2c. Per-work-session `allowSimilar` memory
+      // 2c. Per-work-session `allowSimilar` memory (B4: NEVER bypasses hard red-lines)
       const sessionSet = this.sessionAllowedKeys.get(workSessionId);
-      if (sessionSet && sessionSet.size > 0) {
+      if (!isHardRedLine && sessionSet && sessionSet.size > 0) {
         const allowedBySession = policy.isShell
           ? isCommandAllowedBySessionKeys(policy.extractedCommand, sessionSet)
           : (permissionFamilyKey !== null && sessionSet.has(permissionFamilyKey));
@@ -2783,8 +2881,10 @@ export class AcpExecutor implements TaskExecutor {
         && trustProfile !== "strict"
         && effectiveMode !== "plan"
       ) {
-        const paths = extractRequestPaths(req);
-        const pathsSafe = paths.length === 0 || paths.every((p) => isTempOrInsideCwd(p, execCwd));
+        const redirectTargets = policy.extractedCommand ? extractShellRedirectionTargets(policy.extractedCommand) : [];
+        const allPaths = [...requestPaths, ...redirectTargets];
+        const pathsSafe = allPaths.length === 0
+          || allPaths.every((p) => !hasSensitivePathArg(p) && isTempOrInsideCwd(p, execCwd));
         if (pathsSafe) {
           recordDecisionSource("isolated_execution");
           recordImmediatePerm("isolated_execution", "approved");
@@ -2808,8 +2908,7 @@ export class AcpExecutor implements TaskExecutor {
         }
         // Autonomous profile: auto-approve remaining non-red-line local tools/commands
         if (trustProfile === "autonomous") {
-          const paths = extractRequestPaths(req);
-          const pathsSafe = paths.length === 0 || paths.every((p) => isPathInsideBaseDir(p, execCwd));
+          const pathsSafe = requestPaths.length === 0 || requestPaths.every((p) => isPathInsideBaseDir(p, execCwd));
           if (pathsSafe) {
             recordDecisionSource(boundary?.verified && boundary.environment === "isolated" ? "isolated_execution" : "host_policy");
             recordImmediatePerm("autonomous_auto", "approved");
@@ -2823,6 +2922,8 @@ export class AcpExecutor implements TaskExecutor {
       recordDecisionSource("host_policy");
       if (tracker) {
         tracker.deniedCount += 1;
+        tracker.recoveredAfterFailure = false;
+        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
         tracker.lastFailure = { kind: "denied", toolTitle };
       }
       recordImmediatePerm("no_bridge", "cancelled");
@@ -2873,6 +2974,7 @@ export class AcpExecutor implements TaskExecutor {
           worktreePath: runtimeContext?.worktreePath ?? null,
           permissionFamilyKey,
           rememberablePattern,
+          exactActionFingerprint,
           trustProfile,
           effectiveMode,
           resumableBackground: isBackgroundPauseRelease,
@@ -2936,6 +3038,15 @@ export class AcpExecutor implements TaskExecutor {
         } catch (cancelErr) {
           void cancelErr;
         }
+        // B5: Guarantee bounded child-process release even if an agent ignores `session/cancel`.
+        if (tracker && !tracker.backgroundReleaseTimer) {
+          tracker.backgroundReleaseTimer = setTimeout(() => {
+            if (pooled.client.isAlive()) {
+              void pooled.client.close(500);
+            }
+          }, 1500);
+          tracker.backgroundReleaseTimer.unref?.();
+        }
       }
       return { outcome: { outcome: "cancelled" } };
     }
@@ -2950,6 +3061,7 @@ export class AcpExecutor implements TaskExecutor {
         workSessionId,
         agentId,
         toolTitle,
+        toolCallId: req.toolCall?.toolCallId ?? null,
         options: req.options,
         permissionFamilyKey,
         resolve,
@@ -3033,8 +3145,14 @@ export class AcpExecutor implements TaskExecutor {
       }
       execCwd = explicitWorktreePath;
       starting.externallyManagedWorktree = true;
-      const reusedBaseCommit = await readWorktreeHeadCommitAsync(explicitWorktreePath);
-      worktree = { isolated: true, repoRoot: requestedCwd, worktreePath: explicitWorktreePath, baseCommit: reusedBaseCommit };
+      const isActualGitWorktree = fs.existsSync(path.join(explicitWorktreePath, ".git"));
+      const reusedBaseCommit = isActualGitWorktree ? await readWorktreeHeadCommitAsync(explicitWorktreePath) : null;
+      worktree = {
+        isolated: isActualGitWorktree,
+        repoRoot: requestedCwd,
+        worktreePath: explicitWorktreePath,
+        baseCommit: reusedBaseCommit,
+      };
     } else if (agentConfig.worktreeIsolation) {
       if (!fs.existsSync(requestedCwd) || !fs.statSync(requestedCwd).isDirectory()) {
         throw new Error(`工作目录不存在，无法创建隔离工作树：${requestedCwd}。`);
@@ -3170,23 +3288,38 @@ export class AcpExecutor implements TaskExecutor {
         ? "readonly"
         : (worktree?.isolated ? "isolated" : "host");
       const modeVerified = Boolean(modePlan.matchedModeId) && !modeSetFailed;
+      const hasGitBoundary = Boolean(worktree?.isolated) && fs.existsSync(path.join(execCwd, ".git"));
+      // B3: Sandbox is only verified when either the CLI actually received `--sandbox`
+      // (`preset.supportsSandboxFlag && agentConfig.sandbox`) OR the agent negotiated a true
+      // provider-sandboxed mode (`workspace-write` / verified readonly mode) from `availableModes`.
+      const cliSandboxActive = launch.args.includes("--sandbox");
+      const modeSandboxActive = modeVerified && modePlan.fromAvailableModes && isVerifiedIsolatedWriteModeId(negotiatedMode);
+      const readonlyModeVerified = modeVerified && isVerifiedReadonlyModeId(negotiatedMode);
+      const effectiveSandboxed = boundaryEnv === "readonly"
+        ? readonlyModeVerified
+        : (cliSandboxActive || modeSandboxActive);
       const boundaryVerified = boundaryEnv === "readonly"
-        ? modeVerified
+        ? readonlyModeVerified
         : boundaryEnv === "isolated"
-          ? Boolean(worktree?.isolated) && modeVerified
+          ? (hasGitBoundary && modeVerified && (cliSandboxActive || modeSandboxActive))
           : false;
+      const verificationDetail = modeSetFailed
+        ? `mode_negotiation_failed:${modeErrorDetail ?? modePlan.reason}`
+        : boundaryEnv === "isolated" && !hasGitBoundary
+          ? "git_boundary_missing"
+          : boundaryEnv === "isolated" && !cliSandboxActive && !modeSandboxActive
+            ? `sandbox_unverified:${negotiatedMode ?? "none"}`
+            : `${modePlan.reason}:${negotiatedMode ?? "none"}`;
       const boundary: ExecutionBoundary = {
         environment: boundaryEnv,
         readRoots: [execCwd],
         writeRoots: boundaryEnv === "readonly" ? [] : [execCwd, "/tmp", "/private/tmp"],
         network: "restricted",
         credentials: "none",
-        sandboxed: agentConfig.sandbox,
+        sandboxed: effectiveSandboxed,
         verified: boundaryVerified,
         negotiatedMode,
-        verificationDetail: modeSetFailed
-          ? `mode_negotiation_failed:${modeErrorDetail ?? modePlan.reason}`
-          : `${modePlan.reason}:${negotiatedMode ?? "none"}`,
+        verificationDetail,
       };
 
       if (request.requireVerifiedBoundary === true && !boundary.verified) {
@@ -3491,11 +3624,13 @@ export class AcpExecutor implements TaskExecutor {
 
     pooled.busy = true;
     const turnTracker: AcpTurnPermissionTracker = {
-      approvedCount: 0,
       expiredCount: 0,
       deniedCount: 0,
+      recoveredAfterFailure: false,
+      deniedToolCallIds: new Set(),
       lastFailure: null,
       backgroundBlocked: null,
+      backgroundReleaseTimer: null,
       decisionSourceByToolCallId: new Map(),
     };
     this.activeTurnTrackers.set(workSessionId, turnTracker);
@@ -3703,7 +3838,9 @@ export class AcpExecutor implements TaskExecutor {
           || DELETE_TOOL_KINDS.has(toolKind)
           || DELETE_TOOL_NAME_RE.test(effectiveToolName)
         );
-        if (status !== "rejected") {
+        // B1: Only count mutating file locations AFTER the tool actually succeeded (`status === "completed"`),
+        // never when still `pending`, `failed`, or `rejected`.
+        if (status === "completed") {
           if (isMutatingFileTool && Array.isArray(u.locations)) {
             for (const loc of u.locations) {
               if (!loc.path) continue;
@@ -3718,6 +3855,13 @@ export class AcpExecutor implements TaskExecutor {
                 if (normalized) diffPaths.add(normalized);
               }
             }
+          }
+          if (
+            (turnTracker.deniedCount > 0 || turnTracker.expiredCount > 0)
+            && !turnTracker.deniedToolCallIds.has(tcId)
+            && !isReadOnly
+          ) {
+            turnTracker.recoveredAfterFailure = true;
           }
         }
 
@@ -3851,19 +3995,39 @@ export class AcpExecutor implements TaskExecutor {
       }
     } finally {
       pooled.busy = false;
+      if (turnTracker.backgroundReleaseTimer) {
+        clearTimeout(turnTracker.backgroundReleaseTimer);
+        turnTracker.backgroundReleaseTimer = null;
+      }
       this.activeTurnTrackers.delete(workSessionId);
       this.cancelPendingPermissionsForSession(workSessionId, "ACP turn ended.");
     }
 
     // Finalize any tool calls that emitted only an initial `pending` event before turn completion.
-    const finalizePendingStatus: ToolExecutionStatus = (!promptError && !pooled.cancelled && !turnTracker.backgroundBlocked && stopReason === "end_turn")
+    // B1: Never auto-upgrade a pending tool to `completed` if its permission was denied/expired
+    // or if the turn suffered an unrecovered permission denial/expiry.
+    const defaultFinalizePendingStatus: ToolExecutionStatus = (
+      !promptError
+      && !pooled.cancelled
+      && !turnTracker.backgroundBlocked
+      && stopReason === "end_turn"
+      && turnTracker.deniedCount === 0
+      && turnTracker.expiredCount === 0
+    )
       ? "completed"
       : "failed";
-    const finalizeErrorText = finalizePendingStatus === "failed"
-      ? redactAcpPreviewText(promptError || (pooled.cancelled ? "ACP session cancelled." : `ACP turn ended (${stopReason}).`), MAX_ACP_RESULT_PREVIEW_CHARS)
-      : null;
     for (const [tcId, rec] of toolMap.entries()) {
       if (rec.status !== "pending") continue;
+      const toolWasDenied = turnTracker.deniedToolCallIds.has(tcId);
+      const finalizePendingStatus: ToolExecutionStatus = toolWasDenied ? "rejected" : defaultFinalizePendingStatus;
+      const finalizeErrorText = finalizePendingStatus !== "completed"
+        ? redactAcpPreviewText(
+            toolWasDenied
+              ? "ACP tool permission was denied or expired."
+              : (promptError || (pooled.cancelled ? "ACP session cancelled." : `ACP turn ended (${stopReason}).`)),
+            MAX_ACP_RESULT_PREVIEW_CHARS,
+          )
+        : null;
       const finalized: ToolExecutionRecord = {
         ...rec,
         status: finalizePendingStatus,
@@ -3880,12 +4044,14 @@ export class AcpExecutor implements TaskExecutor {
     for (const [tcId, spanInfo] of toolSpans.entries()) {
       if (!spanInfo.finished && this.traceStore && traceId) {
         spanInfo.finished = true;
+        const toolWasDenied = turnTracker.deniedToolCallIds.has(tcId);
+        const finalStatus = toolWasDenied ? "rejected" : defaultFinalizePendingStatus;
         this.traceStore.finishSpan({
           spanId: spanInfo.spanId,
           traceId,
-          status: finalizePendingStatus === "completed" ? "ok" : "error",
-          errorCode: finalizePendingStatus === "completed" ? null : "acp_tool_incomplete",
-          summaryPatch: { status: finalizePendingStatus, decisionSource: resolveToolDecisionSource(tcId, false), errorText: finalizeErrorText },
+          status: finalStatus === "completed" ? "ok" : finalStatus === "rejected" ? "aborted" : "error",
+          errorCode: finalStatus === "completed" ? null : (toolWasDenied ? "acp_tool_rejected" : "acp_tool_incomplete"),
+          summaryPatch: { status: finalStatus, decisionSource: resolveToolDecisionSource(tcId, false) },
         });
       }
     }
@@ -3934,7 +4100,7 @@ export class AcpExecutor implements TaskExecutor {
       headSha: resolvedHeadSha,
       toolSucceededCount,
       toolFailedCount,
-      approvedPermissionCount: turnTracker.approvedCount,
+      recoveredAfterPermissionFailure: turnTracker.recoveredAfterFailure,
       finalMessageText,
       negotiatedMode: pooled.negotiatedMode,
       isolationVerified: pooled.boundary.verified,

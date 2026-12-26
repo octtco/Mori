@@ -1616,6 +1616,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         agentId?: string;
         permissionFamilyKey?: string | null;
         rememberablePattern?: string | null;
+        exactActionFingerprint?: string | null;
         resumableBackground?: boolean;
         cwd?: string | null;
         worktreePath?: string | null;
@@ -1631,15 +1632,47 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         const targetDir = acpMeta.worktreePath?.trim() || acpMeta.cwd?.trim() || "";
         const revisionMatches = pending.taskRevision == null || (ws?.taskRevision ?? 1) === pending.taskRevision;
         const dirExists = !targetDir || (fs.existsSync(targetDir) && fs.statSync(targetDir).isDirectory());
-        if (!ws || ws.status !== "paused") {
+        let wsPendingApprovalId: string | null = null;
+        if (ws?.taskSpecJson) {
+          try {
+            const parsedSpec = JSON.parse(ws.taskSpecJson) as { pendingApprovalId?: unknown };
+            if (typeof parsedSpec.pendingApprovalId === "string" && parsedSpec.pendingApprovalId.trim()) {
+              wsPendingApprovalId = parsedSpec.pendingApprovalId.trim();
+            }
+          } catch (parseErr) {
+            void parseErr;
+          }
+        }
+        const latestAttempt = ws ? (deps.db.listWorkAttempts(acpMeta.workSessionId, 1)[0] ?? null) : null;
+        const attemptMatches = !pending.attemptId || !latestAttempt || latestAttempt.id === pending.attemptId;
+        const canGrantAndResume = Boolean(ws && (ws.status === "paused" || ws.status === "active"));
+        if (!ws || !canGrantAndResume) {
           resumeBlockedReason = ws ? `工作会话当前状态为 ${ws.status}，无法自动恢复。` : "关联工作会话已不存在。";
         } else if (!revisionMatches) {
           resumeBlockedReason = "任务版本已变化，旧审批授权无法自动恢复。";
+        } else if (!attemptMatches) {
+          resumeBlockedReason = "执行轮次（attempt）已推进，旧审批授权无法自动恢复。";
         } else if (!dirExists) {
           resumeBlockedReason = `原执行目录已不存在（${targetDir}），无法自动恢复。`;
+        } else if (ws.status === "paused" && wsPendingApprovalId !== id) {
+          resumeBlockedReason = wsPendingApprovalId
+            ? `工作会话当前等待另一条审批（${wsPendingApprovalId}），旧审批无法自动恢复。`
+            : "工作会话当前并未处于该审批的等待状态，无法自动恢复。";
         } else {
-          if (acpMeta.permissionFamilyKey) {
+          // B4: Single approval grants strictly a revision-scoped one-shot exact-action fingerprint;
+          // ONLY explicit `allowSimilar` expands to a non-red-line command family.
+          const effectiveRevision = pending.taskRevision ?? ws.taskRevision ?? 1;
+          if (
+            allowSimilar === true
+            && acpMeta.permissionFamilyKey
+            && !isHardRedLineAllowPattern(`acp:${acpMeta.permissionFamilyKey}`)
+          ) {
             deps.executorRouter?.acpExecutor.grantSessionApprovalKey(acpMeta.workSessionId, acpMeta.permissionFamilyKey);
+            if (acpMeta.exactActionFingerprint) {
+              deps.executorRouter?.acpExecutor.grantOneShotApproval(acpMeta.workSessionId, acpMeta.exactActionFingerprint, effectiveRevision);
+            }
+          } else if (acpMeta.exactActionFingerprint) {
+            deps.executorRouter?.acpExecutor.grantOneShotApproval(acpMeta.workSessionId, acpMeta.exactActionFingerprint, effectiveRevision);
           }
           if (remember && acpMeta.rememberablePattern && !isHardRedLineAllowPattern(acpMeta.rememberablePattern)) {
             try {
@@ -1653,15 +1686,21 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
               void ruleErr;
             }
           }
-          try {
-            deps.workSessions.controlWorkSession(
-              acpMeta.workSessionId,
-              "resume",
-              `用户已批准操作「${acpMeta.toolTitle ?? id}」，请继续完成原任务。`,
-            );
+          if (ws.status === "paused") {
+            try {
+              deps.workSessions.controlWorkSession(
+                acpMeta.workSessionId,
+                "resume",
+                `用户已批准操作「${acpMeta.toolTitle ?? id}」，请继续完成原任务。`,
+              );
+              resumedWorkSessionId = acpMeta.workSessionId;
+            } catch (resumeErr) {
+              resumeBlockedReason = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+            }
+          } else {
+            // B5 early-approval race: worker is still finalizing pause_and_release; grant is now armed
+            // and WorkSessionManager's finalize check will detect `approval.status === "approved"` and auto-continue.
             resumedWorkSessionId = acpMeta.workSessionId;
-          } catch (resumeErr) {
-            resumeBlockedReason = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
           }
         }
       }

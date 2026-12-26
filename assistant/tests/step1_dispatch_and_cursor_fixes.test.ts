@@ -168,6 +168,141 @@ describe("Step 1 — Deterministic Micro-Fixes (Scoped Dedup, Single-Layer Dispa
     expect(diffNode.execution.status).toBe("completed");
     expect((diffNode.execution.result as Record<string, unknown>).reused).toBeUndefined();
     expect((diffNode.execution.result as Record<string, unknown>).workSessionId).not.toBe(existing.id);
+
+    // B7: Case-sensitive file scopes (`src/A.ts` vs `src/a.ts`) MUST NOT be merged by 180s dedup.
+    const caseExisting = app.db.createSession({
+      kind: "work",
+      channel: "internal",
+      title: "单测检查",
+      dataClass: "personal",
+      taskSpecJson: JSON.stringify({
+        goal: "检查文件变更",
+        parentSessionId: primary.id,
+        projectId: "project-case",
+        profile: "general",
+        executor: "internal",
+        cwd: repoA,
+        nodeId: "local",
+        nodePolicy: "local",
+        allowedPaths: ["src/A.ts"],
+        forbiddenPaths: ["src/Keep.ts"],
+        pendingUpdates: [],
+      }),
+    });
+    const diffCaseAllowed = await app.toolGateway.invoke(
+      "work_session",
+      {
+        action: "spawn",
+        title: "单测检查",
+        goal: "检查文件变更",
+        projectId: "project-case",
+        profile: "general",
+        executor: "internal",
+        cwd: repoA,
+        allowedPaths: ["src/a.ts"],
+        forbiddenPaths: ["src/Keep.ts"],
+      },
+      ctx,
+    );
+    expect(diffCaseAllowed.execution.status).toBe("completed");
+    expect((diffCaseAllowed.execution.result as Record<string, unknown>).reused).toBeUndefined();
+    expect((diffCaseAllowed.execution.result as Record<string, unknown>).workSessionId).not.toBe(caseExisting.id);
+
+    const diffCaseForbidden = await app.toolGateway.invoke(
+      "work_session",
+      {
+        action: "spawn",
+        title: "单测检查",
+        goal: "检查文件变更",
+        projectId: "project-case",
+        profile: "general",
+        executor: "internal",
+        cwd: repoA,
+        allowedPaths: ["src/A.ts"],
+        forbiddenPaths: ["src/keep.ts"],
+      },
+      ctx,
+    );
+    expect(diffCaseForbidden.execution.status).toBe("completed");
+    expect((diffCaseForbidden.execution.result as Record<string, unknown>).reused).toBeUndefined();
+    expect((diffCaseForbidden.execution.result as Record<string, unknown>).workSessionId).not.toBe(caseExisting.id);
+
+    // B8: `any_online` routed to `remote-1` (`nodeId: "remote-1"`, `requestedNodeId: null`) MUST still
+    // deduplicate an identical retry within 180s where incoming `nodeId` is omitted!
+    const remoteRouted = app.db.createSession({
+      kind: "work",
+      channel: "internal",
+      title: "远端节点构建",
+      dataClass: "personal",
+      taskSpecJson: JSON.stringify({
+        goal: "在任意在线节点执行构建",
+        parentSessionId: primary.id,
+        projectId: "project-remote",
+        profile: "general",
+        executor: "internal",
+        cwd: repoA,
+        nodeId: "remote-1",
+        requestedNodeId: null,
+        nodePolicy: "any_online",
+        allowedPaths: ["src/"],
+        pendingUpdates: [],
+      }),
+    });
+    const anyOnlineRetry = await app.toolGateway.invoke(
+      "work_session",
+      {
+        action: "spawn",
+        title: "远端节点构建",
+        goal: "在任意在线节点执行构建",
+        projectId: "project-remote",
+        profile: "general",
+        executor: "internal",
+        cwd: repoA,
+        allowedPaths: ["src/"],
+        nodePolicy: "any_online",
+      },
+      ctx,
+    );
+    expect(anyOnlineRetry.execution.status).toBe("completed");
+    expect((anyOnlineRetry.execution.result as Record<string, unknown>).reused).toBe(true);
+    expect((anyOnlineRetry.execution.result as Record<string, unknown>).workSessionId).toBe(remoteRouted.id);
+
+    // B7.2: Same worktreePath with distinct goal & allowedPaths MUST NOT be unconditionally reused!
+    const wtDir = makeTempDir("pa-dedup-evo-wt-");
+    const wtExisting = app.db.createSession({
+      kind: "work",
+      channel: "internal",
+      title: "演进任务 A",
+      dataClass: "personal",
+      taskSpecJson: JSON.stringify({
+        goal: "修改模块 A",
+        parentSessionId: primary.id,
+        profile: "coding",
+        executor: "internal",
+        cwd: wtDir,
+        worktreePath: wtDir,
+        nodeId: "local",
+        nodePolicy: "local",
+        allowedPaths: ["src/a.ts"],
+        pendingUpdates: [],
+      }),
+    });
+    const wtDistinct = await app.toolGateway.invoke(
+      "work_session",
+      {
+        action: "spawn",
+        title: "演进任务 B",
+        goal: "修改模块 B",
+        profile: "coding",
+        executor: "internal",
+        cwd: wtDir,
+        allowedPaths: ["src/b.ts"],
+      },
+      ctx,
+    );
+    expect(wtDistinct.execution.status).toBe("completed");
+    expect((wtDistinct.execution.result as Record<string, unknown>).reused).toBeUndefined();
+    expect((wtDistinct.execution.result as Record<string, unknown>).workSessionId).not.toBe(wtExisting.id);
   });
 
   test("2. Single-layer worker dispatch is locked in COMPANION_ONLY_TOOLS, toolAllowedInSession, tool execute, and spawnWorkSession", async () => {
