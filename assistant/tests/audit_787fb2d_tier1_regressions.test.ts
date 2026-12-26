@@ -449,6 +449,7 @@ describe("Audit 787fb2d Tier-1 regressions (S01 / S04 / S05 / S06 / S07 / S08)",
         parentSessionId: main.id, title: "截断汇报验证", goal: "输出完整报告", profile: "general",
       });
       await completion;
+      await app.workSessions.flushPendingDeliveries();
       const digestMsg = app.db.listMessages(main.id).reverse().find((m) => Boolean(m.metadata.workerDigest));
       const digestMeta = digestMsg?.metadata.workerDigest as { digestedByCompanion?: boolean } | undefined;
       expect(digestMeta?.digestedByCompanion).toBe(false);

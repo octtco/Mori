@@ -133,11 +133,13 @@ describe("Step 1 identity, Muse and coding", () => {
     const firstClar = manager.requestClarification(workSession.id, { question: "用什么语言？", objective: true,
       reversible: true, answerFromContext: "TypeScript" });
     expect(firstClar).toEqual({ status: "paused", suggestedAnswer: "TypeScript" });
+    await manager.waitForDelivery(workSession.id);
     manager.controlWorkSession(workSession.id, "update", "TypeScript", { clearPendingClarification: true });
     expect(manager.requestClarification(workSession.id, { question: "用什么语言？", objective: true,
       reversible: true, answerFromContext: "TypeScript" })).toEqual({ status: "answered", answer: "TypeScript" });
     expect(manager.requestClarification(workSession.id, { question: "可删除旧项目吗？", objective: false,
       reversible: false, introducesNewIntent: true }).status).toBe("paused");
+    await manager.waitForDelivery(workSession.id);
     expect(db.listMessages(primary.id).at(-1)?.metadata.workClarification).toBeTruthy();
     await completion;
     expect(user.content).toContain("TypeScript");

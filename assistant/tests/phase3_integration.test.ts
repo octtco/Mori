@@ -277,6 +277,7 @@ describe("Phase 3 — Outbound Device Nodes, Offline Queue & 7x24 Linux Hub Inte
       expect(finalDetail.artifacts[0]!.content).toContain("Remote mac-studio build succeeded!");
       expect(app.db.listAuditEvents(50).some((e) => e.eventType === "work.device_resumed" && e.sessionId === spawned.workSession.id)).toBe(true);
 
+      await app.workSessions.waitForDelivery(spawned.workSession.id);
       const mainMsgsAfter = app.db.listMessages(mainSession.id);
       expect(mainMsgsAfter.some((m) => Boolean(m.metadata.workerDigest && (m.metadata.workerDigest as { workSessionId?: string }).workSessionId === spawned.workSession.id))).toBe(true);
     } finally {

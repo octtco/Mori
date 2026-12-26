@@ -127,6 +127,7 @@ test("R01 + R02: approval cannot answer an open question; large results are boun
 test("R02: real bot context exposes waiting question; unrelated chat and ambiguous references do not resume", async () => {
   const app = setup();
   const one = waiting(app, "旅行计划");
+  await app.workSessions.waitForDelivery(one);
   const before = app.db.getSession(one);
   await app.runtime.sendMessage({ sessionId: app.parent.id, content: "换个话题，帮我解释月食" }).completion;
   expect(app.db.getSession(one)).toEqual(before);
@@ -197,6 +198,7 @@ test("R04: timeout stays unknown until resolve-unknown, then explicit resume doe
   registerWrite(app, () => { attempts++; throw new IndeterminateSideEffectError("timeout"); });
   const { workSession: { id }, completion } = app.spawn();
   await completion;
+  await app.workSessions.waitForDelivery(id);
   const detail = app.workSessions.getWorkSessionDetail(id);
   expect(detail.session.status).toBe("paused");
   expect(detail.factCard).toMatchObject({ status: "unknown", unknownCount: 1 });
@@ -334,10 +336,12 @@ test("R08 + R01: updates during the pass and during digest each run once, stale 
     return { outputText: `第${prompts.length}份结果`, aborted: false, toolExecutions: [] };
   } });
   const run = app.spawn();
+  const delivery = app.workSessions.waitForDelivery(run.workSession.id);
   await started.promise;
   app.workSessions.controlWorkSession(run.workSession.id, "update", "加上外滩");
   release.resolve();
   await run.completion;
+  await delivery;
   expect(prompts).toHaveLength(3);
   expect(prompts[1]).toContain("不去博物馆");
   for (const text of ["安排上海三日游", "不去博物馆", "加上外滩"]) expect(prompts[2]).toContain(text);
@@ -355,11 +359,13 @@ for (const event of ["cancel", "unknown"]) {
       return "过期的成功消息";
     });
     const { workSession: { id }, completion } = app.spawn();
+    const delivery = app.workSessions.waitForDelivery(id);
     await started.promise;
     if (event === "cancel") app.workSessions.controlWorkSession(id, "cancel");
     else app.toolGateway.ledger.createApproval({ sessionId: id, kind: "unknown_side_effect", title: "核实", summary: "?", details: {}, bindingHash: "x" });
     release.resolve();
     await completion;
+    await delivery;
     expect(app.db.getSession(id)?.status).toBe(event === "cancel" ? "cancelled" : "paused");
     const messages = app.db.listMessages(app.parent.id);
     if (event === "cancel") expect(messages).toHaveLength(0);
@@ -399,6 +405,7 @@ test("Artifact: only the digest input is truncated; /api/work exposes the comple
   const output = "文".repeat(14_000) + "END-唯一标记";
   const app = setup((r) => worker(r) ? output : "报告摘要");
   const run = app.spawn();
+  await app.workSessions.waitForDelivery(run.workSession.id);
   await run.completion;
   const marker = `[注：以上摘要输入已截断，完整正文共 ${output.length} 字符，请在「待处理与事务」查看对应产物版本]`;
   const input = last(app.requests.find(handoff)!);

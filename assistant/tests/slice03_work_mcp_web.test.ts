@@ -110,6 +110,7 @@ describe("Slice 03: SSRF guard, Web reader, Two-tier MCP stdio client & Work Ses
     });
 
     await completion;
+    await workMgr.flushPendingDeliveries();
     const detail = workMgr.getWorkSessionDetail(workSession.id);
     expect(detail.session.status).toBe("completed");
     expect(detail.artifacts.length).toBe(1);

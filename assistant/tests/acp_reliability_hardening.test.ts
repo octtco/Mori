@@ -44,6 +44,7 @@ function makeTestApp(tmpDir: string) {
   const cfg = loadConfig(["--data-dir", tmpDir, "--port", "0", "--provider", "mock"], {});
   return bootstrapAssistant(cfg, {
     secretStore: new LocalFileSecretStore(tmpDir),
+    disableHttpServer: true,
     disableBackgroundTimers: true,
   });
 }
@@ -758,6 +759,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
         goal: "只修改 src/allowed.ts",
       });
       await okSpawn.completion;
+      await app.workSessions.waitForDelivery(okSpawn.workSession.id);
       unsub();
 
       expect(progressReceived.length).toBeGreaterThanOrEqual(1);
@@ -779,6 +781,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       for (let i = 0; i < 60 && app.workSessions.isRunning(okSpawn.workSession.id); i += 1) {
         await Bun.sleep(25);
       }
+      await app.workSessions.waitForDelivery(okSpawn.workSession.id);
       app.traceStore.flush();
       const traceDb = app.traceStore.getReadableDb()!;
       const followupRuns = traceDb
@@ -797,6 +800,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
         goal: "修改 src/allowed.ts，不要修改 README.md",
       });
       await violSpawn.completion;
+      await app.workSessions.waitForDelivery(violSpawn.workSession.id);
 
       const finalViol = app.db.getSession(violSpawn.workSession.id)!;
       expect(finalViol.status).toBe("paused");

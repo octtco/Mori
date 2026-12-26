@@ -291,6 +291,7 @@ describe("Audit 78d7ebc hardcoded-rules & NL shortcuts regressions (A / B / C1 /
         taskSpecJson: JSON.stringify({ parentSessionId: main, goal: "写报告", pendingUpdates: [], clarificationCount: 0 }),
       }).id;
       app.workSessions.requestClarification(wConfirmed, { question: "给客户的报告用什么语言？", objective: true, reversible: true });
+      await app.workSessions.waitForDelivery(wConfirmed);
       app.workSessions.controlWorkSession(wConfirmed, "update", "英文", { clearPendingClarification: true });
       const reused = app.workSessions.requestClarification(wConfirmed, {
         question: "给客户的报告用什么语言？", objective: true, reversible: true, answerFromContext: "英文",
@@ -318,6 +319,7 @@ describe("Audit 78d7ebc hardcoded-rules & NL shortcuts regressions (A / B / C1 /
         taskSpecJson: JSON.stringify({ parentSessionId: main, goal: "安排行程", pendingUpdates: [], clarificationCount: 0 }),
       }).id;
       app.workSessions.requestClarification(w, { question: "几个人，哪天出发？", objective: false, reversible: true });
+      await app.workSessions.waitForDelivery(w);
 
       // 1. Default update with partial answer ("两个人") keeps pendingClarification alive & visible in LIVE WORK MAP with 0 runs!
       await app.toolGateway.invoke("work_session", { action: "update", workSessionId: w, note: "两个人" }, { sessionId: main, channel: "native", contextDataClasses: ["personal"] });

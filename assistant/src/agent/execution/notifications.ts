@@ -218,6 +218,7 @@ export class NotificationManager {
   }
 
   private async onEvent(event: RuntimeEvent) {
+    if (this.deps.db.getState("restore_paused") === "true") return;
     if (event.type === "tool.completed" && event.approval?.status === "pending") {
       const origin = this.extractOriginFromContainer(event.approval.details);
       return this.automatic("approval_required", `approval:${event.approval.id}`, {
@@ -234,6 +235,7 @@ export class NotificationManager {
       if (!row || row.status !== "pending") return;
       let details: Record<string, unknown> = {};
       try { details = JSON.parse(row.details_json || "{}") as Record<string, unknown>; } catch { /* ignore malformed details */ }
+      if (details.approvalAlreadyNotified === true) return;
       if (details.acpPermission || row.kind === "unknown_side_effect" || details.docKey) {
         return this.automatic("approval_required", `approval:${row.id}`, {
           origin: this.extractOriginFromContainer(details),
@@ -247,6 +249,13 @@ export class NotificationManager {
     if (event.type !== "message.created") return;
     const { id, sessionId, metadata } = event.message;
     const msgOrigin = this.extractOriginFromContainer(metadata);
+    if (metadata.workerDeliveryBatch) {
+      const batch = metadata.workerDeliveryBatch as { deliveryBatchId: string; items: Array<{ workSessionId: string; finalStatus: string }> };
+      if (!batch.items.length || !batch.items.every((item) => item.finalStatus === "completed")) return;
+      return this.automatic("work_completed", "batch:" + batch.deliveryBatchId, {
+        origin: msgOrigin, sessionId, messageId: id, taskId: batch.items[0]!.workSessionId,
+      });
+    }
     if (metadata.workClarification) {
       const wc = metadata.workClarification as { workSessionId?: string };
       return this.automatic("clarification", `clarification:${id}`, {
@@ -256,7 +265,11 @@ export class NotificationManager {
         taskId: wc?.workSessionId ?? null,
       });
     }
-    const digest = metadata.workerDigest as { workSessionId?: string; finalStatus?: string } | undefined;
+    const digest = metadata.workerDigest as { workSessionId?: string; finalStatus?: string; approvalId?: string; approvalAlreadyNotified?: boolean } | undefined;
+    if (digest?.approvalAlreadyNotified) return;
+    if (digest?.approvalId) return this.automatic("approval_required", "approval:" + digest.approvalId, {
+      origin: msgOrigin, sessionId, messageId: id, taskId: digest.workSessionId, approvalId: digest.approvalId,
+    });
     const status = digest?.finalStatus;
     if (!status || !["completed", "paused", "unknown", "failed"].includes(status)) return;
     let origin = msgOrigin;
@@ -351,6 +364,11 @@ export class NotificationManager {
       // Reserve before awaiting fetch so bursts cannot bypass either limit.
       this.recent.set(key, time);
       this.attempts.push(time);
+      // The work pause can race the network response. Reserve this approval before dispatch.
+      if (ctx.approvalId) {
+        this.deps.db.raw.query(`UPDATE approvals_executions SET details_json=json_set(details_json,'$.approvalAlreadyNotified',json('true'))
+          WHERE id=? AND record_kind='approval' AND status='pending'`).run(ctx.approvalId);
+      }
       try {
         const res = await this.deliver(settings, kind);
         finishNotifTrace("sent", { httpStatus: res.httpStatus ?? 200 });

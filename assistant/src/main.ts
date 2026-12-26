@@ -201,6 +201,7 @@ export interface BootstrapOverrides {
   disableAutoEvolution?: boolean;
   learningIntervalMs?: number;
   watchdogIntervalMs?: number;
+  deliveryCoalesceMs?: number;
   deviceIdentity?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>;
   suppressPushWhenDeviceFocused?: boolean;
   hysteresisWindow?: { minMessages?: number; maxMessages?: number };
@@ -274,6 +275,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     platform: overrides.deviceIdentity?.platform,
   });
   const backupService = new BackupService(db, config.maxBackups);
+  const interrupted = db.raw.query<{ id: string }, []>("SELECT id FROM sessions WHERE kind='work' AND status='active'").all();
   const recoveryReport = runStartupRecovery(db);
   const credBroker = new CredentialBroker(env, { store: overrides.secretStore, dataDir: config.dataDir });
 
@@ -841,13 +843,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const workSessions = new WorkSessionManager(
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger, traceStore,
     {
-      worktreesBaseDir,
+      worktreesBaseDir, deliveryCoalesceMs: overrides.deliveryCoalesceMs,
       onWorkCompleted: (outcome) => {
         acpCapabilityStore.recordWorkOutcome(outcome);
       },
     },
   );
-  workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
   workSessions.reconcileDeletedEvolutionWorktreeSessions(path.join(config.dataDir, "evolution", "worktrees"));
   const decisionPointStore = new DecisionPointStore(config.dataDir, db);
   const dreamingAuditor = new DreamingAuditAgent({
@@ -1454,6 +1455,10 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     db, credBroker, runtime, fetchImpl: overrides.fetchImpl, traceStore,
     isAnyDeviceFocused: overrides.suppressPushWhenDeviceFocused ? () => serverRef?.hasFocusedDevice() ?? false : undefined,
   });
+  // Remote recovery needs the running attempt before generic orphan handling closes it.
+  workSessions.reconcileInterruptedRemoteWorkSessions("检测到远程后台任务在 Hub 重启时中断，等待目标设备重新上线后自动续跑。");
+  for (const { id } of interrupted) workSessions.pauseOrphan(id, true);
+  workSessions.recoverPendingDeliveries();
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime, traceStore });
   routinesRef = routines;
   const inlineCards = new InlineCardsService(db, runtime, traceStore);

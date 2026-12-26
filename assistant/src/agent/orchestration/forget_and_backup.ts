@@ -114,7 +114,7 @@ export class ForgetAndBackupService {
     private readonly workSessions?: WorkSessionManager,
   ) {}
 
-  private scrubWorkReviews(tokens: string[] = []): void {
+  private scrubWorkState(tokens: string[] = [], restoring = false): void {
     this.db.raw.transaction(() => {
       const revokedItems = new Set(this.cognitiveIndex.vault.readRevocations()
         .filter((t) => t.scopeKind !== "source" && !t.itemId.startsWith("source:")).map((t) => t.itemId));
@@ -128,15 +128,48 @@ export class ForgetAndBackupService {
       for (const session of this.db.listSessions("work")) {
         if (!session.taskSpecJson) continue;
         const spec = JSON.parse(session.taskSpecJson) as WorkTaskSpec;
-        if (!spec.lastAcceptance && !spec.shadowReview && !spec.internalReworkInstruction) continue;
-        const review = JSON.stringify([spec.lastAcceptance, spec.shadowReview, spec.internalReworkInstruction]);
+        if (restoring && spec.deliveryIntent?.state === "claimed") {
+          Object.assign(spec.deliveryIntent, { state: "pending", batchId: null, leaseUntil: null, updatedAt: new Date().toISOString() });
+          this.db.updateSessionTaskSpec(session.id, JSON.stringify(spec));
+        }
+        const deliveredId = spec.deliveryIntent?.deliveredMessageId;
+        if (deliveredId && isWorkSourceRevoked(this.cognitiveIndex.vault, "", [deliveredId])) affectedTasks.add(session.id);
+        const review = JSON.stringify([spec.lastAcceptance, spec.shadowReview, spec.internalReworkInstruction, spec.deliveryIntent]);
         if (!affectedTasks.has(session.id) && !isWorkSourceRevoked(this.cognitiveIndex.vault, session.id, [])
           && !isWorkSourceRevoked(this.cognitiveIndex.vault, session.parentSessionId ?? "", spec.sourceMessageIds ?? [])
           && !tokens.some((token) => review.includes(token))) continue;
+        affectedTasks.add(session.id);
+        delete spec.deliveryIntent;
         delete spec.lastAcceptance;
         delete spec.shadowReview;
         delete spec.internalReworkInstruction;
         this.db.updateSessionTaskSpec(session.id, JSON.stringify(spec));
+      }
+      const messages = this.db.raw.query<{ id: string }, []>(`SELECT id FROM messages WHERE json_valid(metadata_json)
+        AND (json_type(metadata_json,'$.workerDeliveryBatch') IS NOT NULL OR json_type(metadata_json,'$.workerDigest') IS NOT NULL
+          OR json_type(metadata_json,'$.workClarification') IS NOT NULL OR json_type(metadata_json,'$.waitingForDevice') IS NOT NULL)`).all();
+      for (const { id } of messages) {
+        const msg = this.db.getMessage(id)!;
+        const meta = msg.metadata;
+        type Entry = { workSessionId: string; title: string };
+        const batch = meta.workerDeliveryBatch as { items: Entry[] } | undefined;
+        const single = (meta.workerDigest ?? meta.workClarification ?? meta.waitingForDevice) as Entry;
+        const entries = batch?.items ?? (single ? [single] : []);
+        const revoked = isWorkSourceRevoked(this.cognitiveIndex.vault, msg.sessionId, [id]);
+        const remaining = entries.filter((item) => !revoked && !affectedTasks.has(item.workSessionId)
+          && !tokens.some((t) => JSON.stringify(item).includes(t)));
+        if (remaining.length === entries.length && !tokens.some((t) => msg.content.includes(t))) continue;
+        // A free-form digest cannot be split safely. Rebuild from surviving items only.
+        const first = batch ? remaining[0] : undefined;
+        this.db.updateMessage(id, {
+          content: first ? remaining.map((item) => "「" + item.title + "」已完成。").join("\n") : "此后台任务汇报已清除。",
+          metadata: {
+            workerDeliveryBatch: batch && first ? { ...batch, items: remaining } : undefined, workerDigest: first,
+            workSessionCard: first ? { workSessionId: first.workSessionId, title: first.title, status: "completed" } : undefined,
+            workClarification: undefined, waitingForDevice: undefined, factCard: undefined,
+          },
+        });
+        this.cognitiveIndex.removeMessageIndex(id);
       }
     }).immediate();
   }
@@ -199,7 +232,8 @@ export class ForgetAndBackupService {
     let clearedCompactions = 0;
     let scrubbedTaskBriefs = 0;
     const tokensArr = Array.from(matchTokens).filter((t) => t.length >= 3);
-    this.scrubWorkReviews(tokensArr);
+    this.scrubWorkState(tokensArr);
+    this.workSessions?.recoverPendingDeliveries();
     if (tokensArr.length > 0) {
       this.db.raw.transaction(() => {
         for (const row of this.db.raw.query<{ id: string; compaction_json: string | null }, []>("SELECT id, compaction_json FROM sessions WHERE compaction_json IS NOT NULL").all()) {
@@ -485,7 +519,7 @@ export class ForgetAndBackupService {
     // CRITICAL (R11 / A10 / V1.1 §4.2): Apply union of external revocations.jsonl + trace tombstones.jsonl BEFORE rebuilding index!
     const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
     const revocations = this.cognitiveIndex.vault.readRevocations();
-    this.scrubWorkReviews(revocations.map((t) => t.itemId));
+    this.scrubWorkState(revocations.map((t) => t.itemId), true);
     const auditScrubTokens = new Set<string>();
     for (const tomb of revocations) {
       const kind = tomb.scopeKind ?? (tomb.itemId.startsWith("source:") ? "source" : "item");
@@ -625,7 +659,7 @@ export class ForgetAndBackupService {
     this.db.setState("restore_paused", "true");
     const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
     const revocations = this.cognitiveIndex.vault.readRevocations();
-    this.scrubWorkReviews(revocations.map((t) => t.itemId));
+    this.scrubWorkState(revocations.map((t) => t.itemId), true);
     const auditTokens = new Set<string>();
     for (const tomb of revocations) {
       if (tomb.itemId && !tomb.itemId.startsWith("source:")) auditTokens.add(tomb.itemId);

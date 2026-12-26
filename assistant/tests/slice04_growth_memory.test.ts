@@ -223,6 +223,7 @@ describe("Slice 2.2: FileMemory V1, Legacy Cold-Backup Migration & Extension Slo
       fromCompanionTool: true,
     });
     await completion;
+    await workMgr.flushPendingDeliveries();
 
     expect(externalCalls).toBe(1);
     expect(db.getSession(workSession.id)?.status).toBe("completed");

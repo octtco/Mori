@@ -52,10 +52,11 @@ function fixture(wait?: Promise<void>) {
 }
 
 describe("worker lifecycle", () => {
-  test("clarification publishes paused before the targeted parent question", () => {
+  test("clarification publishes paused before the targeted parent question", async () => {
     const { db, workSessions, sessionId, events } = fixture();
     const { id } = db.createSession({ kind: "work", taskSpecJson: JSON.stringify({ parentSessionId: sessionId, goal: "plan" }) });
     workSessions.requestClarification(id, { question: "何时出发？", objective: false, reversible: true });
+    await workSessions.waitForDelivery(id);
     expect(db.getSession(id)?.status).toBe("paused");
     expect(events[0]).toEqual({ type: "work.updated", sessionId: id, status: "paused" });
     expect(events[1]).toMatchObject({ type: "message.created", sessionId, message: { metadata: { workClarification: { workSessionId: id } } } });
@@ -70,6 +71,7 @@ describe("worker lifecycle", () => {
       } });
       const { workSession, completion } = workSessions.spawnWorkSession({ parentSessionId: sessionId, title: "行程", goal: "plan", fromCompanionTool: true });
       await completion;
+      await workSessions.waitForDelivery(workSession.id);
       const { detail } = await (await api(`/api/work/${workSession.id}`)).json();
       expect(detail.session.status).toBe(status === "completed" ? "completed" : "paused");
       expect(detail.artifacts).toHaveLength(status === "error" ? 0 : 1);

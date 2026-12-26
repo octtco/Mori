@@ -148,6 +148,7 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
         fromCompanionTool: true,
       });
       await workerA.completion;
+      await workSessions.flushPendingDeliveries();
 
       // Save an oversized second artifact to test strict bounded excerpts
       workSessions.saveArtifact({
@@ -179,6 +180,7 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
         fromCompanionTool: true,
       });
       await workerB.completion;
+      await workSessions.flushPendingDeliveries();
 
       expect(executor.requests).toHaveLength(2);
       const reviewReq = executor.requests[1]!;
@@ -396,6 +398,7 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
         fromCompanionTool: true,
       });
       await safeFollower.completion;
+      await workSessions.flushPendingDeliveries();
       const lastReq = executor.requests.at(-1)!;
       expect(lastReq.prompt).toContain("[redacted sensitive content]");
       expect(lastReq.prompt).not.toContain("sk-proj-1234567890abcdef1234567890abcdef");
@@ -530,6 +533,7 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
         fromCompanionTool: true,
       });
       await pausedRun.completion;
+      await workSessions.flushPendingDeliveries();
       const pausedRec = await pausedOutcome.promise;
       expect(pausedRec).toMatchObject({
         workSessionId: pausedRun.workSession.id,

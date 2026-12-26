@@ -110,6 +110,24 @@ export interface ApiRouterDeps {
 const json = (data: unknown, status = 200, extraHeaders?: Record<string, string>) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", ...extraHeaders } });
 const err = (message: string, status = 400) => json({ error: message }, status);
+
+async function withRestorePause(deps: ApiRouterDeps, restore: () => Response): Promise<Response> {
+  const wasRestorePaused = deps.db.getState("restore_paused") === "true";
+  deps.db.setState("restore_paused", "true");
+  let started = false;
+  try {
+    const [rtIdle, wkIdle] = await Promise.all([deps.runtime.quiesce(5000), deps.workSessions.quiesce(5000)]);
+    if (!rtIdle || !wkIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
+    started = true;
+    return restore();
+  } finally {
+    deps.runtime.resumeAccepting();
+    if (!started && !wasRestorePaused) {
+      deps.db.setState("restore_paused", "false");
+      deps.workSessions.recoverPendingDeliveries();
+    }
+  }
+}
 const parseClass = (v: unknown): StoredDataClass | undefined => (v === "public" || v === "personal" || v === "restricted" ? v : undefined);
 const sha256Text = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
@@ -739,6 +757,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (m === "POST" && p === "/api/system/clear-restore-pause") {
     deps.db.clearRestorePause();
+    deps.workSessions.recoverPendingDeliveries();
     deps.runtime.emit({ type: "system.status", status: { restorePaused: false } });
     return json({ ok: true, restorePaused: false });
   }
@@ -1345,10 +1364,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "POST" && p === "/api/backups/restore") {
     const b = await readJson<{ filename?: string }>(req);
     if (!b.filename) return err("`filename` is required.");
-    const [rtIdle, wkIdle] = await Promise.all([deps.runtime.quiesce(5000), deps.workSessions.quiesce(5000)]);
-    if (!rtIdle || !wkIdle) { deps.runtime.resumeAccepting(); return err("Active tasks did not stop in time; restore aborted.", 409); }
+    let backupPath: string;
     try {
-      const result = deps.backupService.restoreFromBackup(deps.backupService.resolveManagedBackup(b.filename));
+      backupPath = deps.backupService.resolveManagedBackup(b.filename);
+      if (!fs.lstatSync(backupPath, { throwIfNoEntry: false })?.isFile()) return err("Backup file not found.");
+    } catch (e) { return err(e instanceof Error ? e.message : String(e), 400); }
+    return withRestorePause(deps, () => {
+      const result = deps.backupService.restoreFromBackup(backupPath);
       // R02: Enforce T5 revocations, rebuild derived cognitive_index, and reload in-memory caches after SQLite restore!
       const reconciled = deps.forgetAndBackup
         ? deps.forgetAndBackup.reconcileAfterSqliteRestore()
@@ -1361,7 +1383,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           })();
       deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
       return json({ result, reconciled, backups: deps.backupService.listBackups() });
-    } finally { deps.runtime.resumeAccepting(); }
+    });
   }
   if (m === "GET" && p === "/api/audit") {
     const limit = Number(url.searchParams.get("limit") ?? 50);
@@ -2223,13 +2245,12 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     let resolvedDir: string;
     try { resolvedDir = deps.forgetAndBackup.resolveManagedManifestBackup(rawTarget); }
     catch (e) { return err(e instanceof Error ? e.message : String(e), 400); }
-    const [rtIdle, wkIdle] = await Promise.all([deps.runtime.quiesce(5000), deps.workSessions.quiesce(5000)]);
-    if (!rtIdle || !wkIdle) { deps.runtime.resumeAccepting(); return err("Active tasks did not stop in time; restore aborted.", 409); }
-    try {
-      const result = deps.forgetAndBackup.restoreFromManifestBackup(resolvedDir);
+    const backups = deps.forgetAndBackup;
+    return withRestorePause(deps, () => {
+      const result = backups.restoreFromManifestBackup(resolvedDir);
       deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: path.basename(resolvedDir) } });
-      return json({ result, snapshots: deps.forgetAndBackup.listManifestBackups() }, result.ok ? 200 : 400);
-    } finally { deps.runtime.resumeAccepting(); }
+      return json({ result, snapshots: backups.listManifestBackups() }, result.ok ? 200 : 400);
+    });
   }
 
   // --- Phase 1.5 1C Cognitive Vault Docs, Conflict Resolution & Durable Right-Rail Prefs ---

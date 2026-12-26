@@ -124,6 +124,7 @@ describe("Identity Factuality Regression & Companion/Worker Split", () => {
       fromCompanionTool: true,
     });
     await completion;
+    await workMgr.flushPendingDeliveries();
 
     expect(captured).toHaveLength(2);
     expect(captured[0]!.instructions).toContain("[WORK SESSION MODE — NEUTRAL EXECUTION]");
@@ -226,6 +227,7 @@ describe("Identity Factuality Regression & Companion/Worker Split", () => {
       profile: "coding",
     });
     await completion;
+    await workMgr.flushPendingDeliveries();
     expect(received).toHaveLength(1);
     expect(received[0]!.agentsContract).toBe(customAgents.trim());
     db.close();

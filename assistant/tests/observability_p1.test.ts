@@ -409,6 +409,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
         goal: "测试工作会话控制链",
       });
       await spawned.completion;
+      await app.workSessions.waitForDelivery(spawned.workSession.id);
       app.db.updateSessionStatus(spawned.workSession.id, "paused");
       const ctrlRes = await fetch(`${app.server.url}/api/work/${spawned.workSession.id}/control`, {
         method: "POST",
@@ -490,6 +491,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
       const resolveTraceId = apprRes.headers.get("X-Trace-Id")!;
 
       await completion;
+      await app.workSessions.waitForDelivery(workSession.id);
 
       // After terminal state: live .acp.ndjson is archived into gzipped `acp_frames` blob and removed from `trace/runs/`
       expect(fs.existsSync(liveNdjsonFiles[0]!)).toBe(false);
@@ -554,6 +556,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
       secretStore: new LocalFileSecretStore(dataDir),
+      disableHttpServer: true,
       disableBackgroundTimers: true,
       learningProposalExtractor: async (packet) => ({
         decisions: [
@@ -642,6 +645,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
       secretStore: new LocalFileSecretStore(dataDir),
+      disableHttpServer: true,
       disableBackgroundTimers: true,
       debugWireCapture: "24h",
     });
@@ -887,6 +891,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
       secretStore: new LocalFileSecretStore(dataDir),
+      disableHttpServer: true,
       disableBackgroundTimers: true,
       debugWireCapture: "24h",
     });
@@ -1181,6 +1186,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
           goal: "Finish worker output then trigger handoff error",
         });
         await spawned.completion;
+        await app.workSessions.waitForDelivery(spawned.workSession.id);
         expect(callCount).toBeGreaterThanOrEqual(2);
         const handoffRuns = app.traceQueries.findTraces({ taskId: spawned.workSession.id, limit: 10 }).filter((t) => t.rootKind === "work_handoff");
         expect(handoffRuns.length).toBe(1);

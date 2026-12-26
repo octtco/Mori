@@ -227,9 +227,10 @@ export class RecoveryWatchdog {
     stalledActiveWorkPaused += reconciledRemote.length;
     for (const w of this.db.listSessions("work")) {
       if (w.status !== "active" || this.workSessions.isRunning(w.id)) continue;
-      this.db.updateSessionStatus(w.id, "paused");
-      stalledActiveWorkPaused += 1;
+      if (this.workSessions.pauseOrphan(w.id)) stalledActiveWorkPaused += 1;
     }
+
+    this.workSessions.recoverPendingDeliveries();
 
     // Re-verify unknown side effects without blind retries (C03)
     const unknowns = this.toolGateway.ledger.listUnknownExecutions();

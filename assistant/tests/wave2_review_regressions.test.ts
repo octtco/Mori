@@ -158,6 +158,7 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     });
     // Allow restricted model egress for the 2nd step after workspace_read returns restricted
     await completion;
+    await app.workSessions.waitForDelivery(personalWork.id);
     const execs = app.toolGateway.ledger.listExecutions(personalWork.id, 10);
     expect(execs.some((e) => e.toolName === "workspace_read" && e.dataClass === "restricted")).toBe(true);
     const parentMsgs = app.db.listMessages(primary.id);
@@ -501,7 +502,7 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(verified.execution.status).toBe("completed");
     expect(app.toolGateway.ledger.getApproval(unk.approval!.id)?.status).toBe("resolved");
 
-    // P2-4: Cancelling while digestForParent is awaiting does not leak late completion message or completed event
+    // P2-4: Cancelling while digestDeliveriesForParent is awaiting does not leak late completion message or completed event
     let releaseDigest!: () => void;
     let enteredDigest!: () => void;
     const digestGate = new Promise<void>((r) => { releaseDigest = r; });
@@ -514,20 +515,22 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
       name: "quick_done_exec",
       async execute() { return { outputText: "done output", toolExecutions: [], aborted: false }; },
     });
-    const origDigest = (app.workSessions as unknown as { digestForParent: (...a: unknown[]) => Promise<{ text: string; digestedByCompanion: boolean }> }).digestForParent;
-    (app.workSessions as unknown as { digestForParent: (...a: unknown[]) => Promise<{ text: string; digestedByCompanion: boolean }> }).digestForParent = async () => {
+    const origDigest = (app.workSessions as unknown as { digestDeliveriesForParent: (...a: unknown[]) => Promise<{ text: string; digestedByCompanion: boolean }> }).digestDeliveriesForParent;
+    (app.workSessions as unknown as { digestDeliveriesForParent: (...a: unknown[]) => Promise<{ text: string; digestedByCompanion: boolean }> }).digestDeliveriesForParent = async () => {
       enteredDigest();
       await digestGate;
       return { text: "迟到的完成汇报", digestedByCompanion: false };
     };
     const beforeMsgCount = app.db.listMessages(primary.id).length;
     const wRace = app.workSessions.spawnWorkSession({ parentSessionId: primary.id, title: "Digest Race", goal: "race", fromCompanionTool: true });
+    const delivery = app.workSessions.waitForDelivery(wRace.workSession.id);
     await digestStarted;
     app.workSessions.controlWorkSession(wRace.workSession.id, "cancel");
     releaseDigest();
     await wRace.completion;
+    await delivery;
     unsub();
-    (app.workSessions as unknown as { digestForParent: typeof origDigest }).digestForParent = origDigest;
+    (app.workSessions as unknown as { digestDeliveriesForParent: typeof origDigest }).digestDeliveriesForParent = origDigest;
     expect(app.db.getSession(wRace.workSession.id)?.status).toBe("cancelled");
     expect(events.some((e) => e.status === "completed")).toBe(false);
     expect(app.db.listMessages(primary.id).length).toBe(beforeMsgCount);
@@ -736,10 +739,7 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(worker.dataClass).toBe("personal");
     expect(worker.title).toBe("创建问题记录");
     await app.runtime.waitForSessionIdle(worker.id);
-    // Allow digest handoff microtask to settle
-    for (let i = 0; i < 20 && app.db.getSession(worker.id)?.status === "active"; i += 1) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    await app.workSessions.waitForDelivery(worker.id);
     expect(app.db.getSession(worker.id)?.status).toBe("completed");
     expect(app.workspace.readFile("问题记录.md").content).toContain("模板已创建");
   });
