@@ -1,3 +1,4 @@
+import { completedReview } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -392,7 +393,7 @@ describe("Fix #2 — Self-Evolution visibility (main-chat outcome, tail notice, 
     const seenReviewers: string[] = [];
     const observedOutcomes: AutoEvolutionOutcomeEvent[] = [];
 
-    const app = bootstrapAssistant(
+    const app: BootstrappedAssistant<any> = bootstrapAssistant(
       { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR },
       {
         repoRoot: repo,
@@ -414,7 +415,7 @@ describe("Fix #2 — Self-Evolution visibility (main-chat outcome, tail notice, 
         },
         autoEvolutionReviewerRunner: async (proposal) => {
           seenReviewers.push(proposal.reviewerAgentId ?? "");
-          return { verdict: "approved", summary: "Clean retry patch", findings: [] };
+          return completedReview(app.db, proposal, "Clean retry patch");
         },
         onEvolutionOutcome: (ev) => observedOutcomes.push(ev),
       },
@@ -528,7 +529,7 @@ describe("Fix #2 — Self-Evolution visibility (main-chat outcome, tail notice, 
     let mode: "verify_fail" | "throw_err" | "ok" = "verify_fail";
     const outcomes: AutoEvolutionOutcomeEvent[] = [];
 
-    const app = bootstrapAssistant(
+    const app: BootstrappedAssistant<any> = bootstrapAssistant(
       { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR },
       {
         repoRoot: repo,
@@ -548,7 +549,7 @@ describe("Fix #2 — Self-Evolution visibility (main-chat outcome, tail notice, 
           git(worktreePath, ["commit", "-m", "branch test commit"]);
           return { ok: true, summary: "done" };
         },
-        autoEvolutionReviewerRunner: async () => ({ verdict: "approved", summary: "ok", findings: [] }),
+        autoEvolutionReviewerRunner: async (proposal) => completedReview(app.db, proposal, "ok"),
         onEvolutionOutcome: (ev) => outcomes.push(ev),
       },
     );
@@ -558,11 +559,11 @@ describe("Fix #2 — Self-Evolution visibility (main-chat outcome, tail notice, 
 
     const primary = app.db.getOrCreatePrimaryBotSession();
 
-    // Branch A: verify failure
+    // Branch A: verify failure with valid committed edits now parks in `needs_attention` (preserving branch/worktree) while emitting notices!
     const verifyFailRes = await app.autoEvolutionRunner.processDreamReport(makeDreamReport("Verify fail case"));
     expect(verifyFailRes.processed).toBe(true);
-    expect(outcomes.at(-1)?.outcome).toBe("failed");
-    expect(app.dreamingService.peekPendingTailNotices(primary.id).some((n) => n.includes("验证失败"))).toBe(true);
+    expect(outcomes.at(-1)?.outcome).toBe("needs_attention");
+    expect(app.dreamingService.peekPendingTailNotices(primary.id).some((n) => n.includes("verify_failed"))).toBe(true);
     expect(app.db.listMessages(primary.id).at(-1)?.content).toContain("Verify fail case");
 
     // Branch B: implementer exception

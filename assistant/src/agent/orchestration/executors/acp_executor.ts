@@ -4170,7 +4170,9 @@ export class AcpExecutor implements TaskExecutor {
     const toolExecutions = Array.from(toolMap.values());
     const toolSucceededCount = toolExecutions.filter((t) => t.status === "completed").length;
     const toolFailedCount = toolExecutions.filter((t) => t.status === "failed" || t.status === "rejected").length;
-    const finalMessageText = finalTurnTextParts.join("").trim() || textParts.join("").trim();
+    // A2 / Phase 2: Keep `finalMessageText` strictly bound to text emitted after the last tool call
+    // (never fall back to earlier process narration `textParts`), so structured consumers never parse narration.
+    const finalMessageText = finalTurnTextParts.join("").trim();
     const effectivePromptError = promptError || (!pooled.cancelled && !turnTracker.backgroundBlocked && !pooled.client.isAlive()
       ? "ACP agent exited before completing turn."
       : undefined);

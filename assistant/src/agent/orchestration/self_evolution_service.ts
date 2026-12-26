@@ -7,9 +7,17 @@ import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type SideEffectLedger, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord, StoredDataClass } from "../../types.ts";
 import { redactSecretString } from "../observability/redaction.ts";
+import {
+  evaluateStructuredReview,
+  formatStructuredFindingLine,
+  validateStructuredReviewReport,
+  type StructuredReviewFinding,
+} from "./evolution_review.ts";
 
 export const SELF_EVOLUTION_STATE_KEY = "self_evolution_proposals_v1";
 export const SELF_EVOLUTION_APPROVAL_KIND = "self_evolution_merge";
+export const DEFAULT_NEEDS_ATTENTION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_NEEDS_ATTENTION_RETAINED = 10;
 
 export const SELF_EVOLUTION_STATUSES = [
   "draft",
@@ -17,6 +25,7 @@ export const SELF_EVOLUTION_STATUSES = [
   "verifying",
   "reviewing",
   "awaiting_approval",
+  "needs_attention",
   "merging",
   "applied",
   "rolled_back",
@@ -26,6 +35,16 @@ export const SELF_EVOLUTION_STATUSES = [
 ] as const;
 
 export type SelfEvolutionStatus = (typeof SELF_EVOLUTION_STATUSES)[number];
+
+export type SelfEvolutionAttentionCode =
+  | "revision_cap_reached"
+  | "no_change"
+  | "revision_no_change"
+  | "review_protocol_error"
+  | "review_incomplete"
+  | "approval_required"
+  | "implement_failed"
+  | "verify_failed";
 
 export const SELF_EVOLUTION_CATEGORIES = [
   "agent_code_fix",
@@ -99,9 +118,17 @@ export interface SelfEvolutionCrossReview {
   verdict: "approved" | "changes_requested";
   summary: string;
   findings: string[];
+  structuredFindings?: StructuredReviewFinding[];
+  blockerCount?: number;
+  advisoryCount?: number;
+  headSha?: string | null;
+  patchSha256?: string | null;
+  readonlyBoundaryVerified?: boolean;
+  reviewAttemptId?: string | null;
   workSessionId: string | null;
   allowSameAgentFallback: boolean;
   reviewedAt: string;
+  decisionPointSummary?: string;
 }
 
 export interface SelfEvolutionProposal {
@@ -133,6 +160,9 @@ export interface SelfEvolutionProposal {
   rollbackReason: string | null;
   rollbackBlockedReason: string | null;
   requiresManualIntervention: boolean;
+  attentionCode?: SelfEvolutionAttentionCode | null;
+  attentionReason?: string | null;
+  retentionExpiresAt?: string | null;
   recoveryPatchPath?: string | null;
   rejectionReason: string | null;
   failureReason: string | null;
@@ -157,8 +187,14 @@ export interface RecordCrossReviewInput {
   verdict: "approved" | "changes_requested";
   summary: string;
   findings?: string[];
+  structuredFindings?: StructuredReviewFinding[];
+  headSha?: string | null;
+  patchSha256?: string | null;
+  readonlyBoundaryVerified?: boolean;
+  reviewAttemptId?: string | null;
   workSessionId?: string;
   allowSameAgentFallback?: boolean;
+  decisionPointSummary?: string;
 }
 
 export interface SelfEvolutionDeps {
@@ -194,6 +230,10 @@ const MAX_VERIFY_PREVIEW_CHARS = 4000;
 const DEFAULT_VERIFY_TIMEOUT_MS = 300_000;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
+function reviewDisplaySummary(summary: string, decisionPointSummary?: string): string {
+  return decisionPointSummary ? `${summary} | 决策点回归：${decisionPointSummary}` : summary;
+}
+
 function cloneProposal(p: SelfEvolutionProposal): SelfEvolutionProposal {
   return {
     ...p,
@@ -202,7 +242,15 @@ function cloneProposal(p: SelfEvolutionProposal): SelfEvolutionProposal {
     changedFiles: [...p.changedFiles],
     pathFenceViolations: p.pathFenceViolations.map((v) => ({ ...v })),
     verifySummary: p.verifySummary ? { ...p.verifySummary } : null,
-    crossReview: p.crossReview ? { ...p.crossReview, findings: [...p.crossReview.findings] } : null,
+    crossReview: p.crossReview
+      ? {
+          ...p.crossReview,
+          findings: [...p.crossReview.findings],
+          ...(p.crossReview.structuredFindings
+            ? { structuredFindings: p.crossReview.structuredFindings.map((f) => ({ ...f })) }
+            : {}),
+        }
+      : null,
   };
 }
 
@@ -520,8 +568,12 @@ function inspectGitDiffModeViolations(gitDir: string, diffArgs: string[]): PathF
       reason: `Failed to inspect git diff modes (${diffArgs.join(" ")}): ${rawRes.stderr.trim() || "git diff failed"}`,
     }];
   }
+  return gitModeViolations(parseGitDiffRawZ(rawRes.stdout));
+}
+
+function gitModeViolations(entries: GitDiffRawEntry[]): PathFenceViolation[] {
   const violations: PathFenceViolation[] = [];
-  for (const entry of parseGitDiffRawZ(rawRes.stdout)) {
+  for (const entry of entries) {
     if (entry.oldMode === "120000" || entry.newMode === "120000") {
       violations.push({
         rawPath: entry.filePath,
@@ -811,6 +863,7 @@ export class SelfEvolutionService {
     this.getDynamicSecrets = deps.getDynamicSecrets;
     this.now = deps.now ?? (() => new Date());
     this.loadProposals();
+    this.pruneNeedsAttentionRetention();
   }
 
   private readDynamicSecrets(): readonly string[] {
@@ -1159,6 +1212,7 @@ export class SelfEvolutionService {
     headSha?: string;
     changedFiles: string[];
     blockedReason?: string;
+    pathFenceBlocked?: boolean;
   } {
     const proposal = this.requireProposal(proposalId);
     const worktreePath = proposal.worktreePath;
@@ -1167,42 +1221,16 @@ export class SelfEvolutionService {
       return { committed: false, changedFiles: [] };
     }
 
-    const untrackedRes = runGitText(worktreePath, ["ls-files", "-z", "--others", "--exclude-standard"]);
-    const unstagedRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames"]);
-    const stagedRes = runGitText(worktreePath, ["diff", "-z", "--cached", "--name-only", "--no-renames"]);
-    const committedRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames", `${baseCommitSha}..HEAD`]);
-    if (!untrackedRes.ok || !unstagedRes.ok || !stagedRes.ok || !committedRes.ok) {
-      return { committed: false, changedFiles: [], blockedReason: "Failed to inspect git status in evolution worktree." };
-    }
-
-    const untrackedFiles = parseNulSeparatedPaths(untrackedRes.stdout);
-    const unstagedFiles = parseNulSeparatedPaths(unstagedRes.stdout);
-    const stagedFiles = parseNulSeparatedPaths(stagedRes.stdout);
-    const committedFiles = parseNulSeparatedPaths(committedRes.stdout);
-    const dirtyFiles = Array.from(new Set([...untrackedFiles, ...unstagedFiles, ...stagedFiles])).sort();
-    if (dirtyFiles.length === 0) {
-      return { committed: false, changedFiles: committedFiles };
-    }
-
-    const allChangedFiles = Array.from(new Set([...dirtyFiles, ...committedFiles])).sort();
-    const pathFence = validateEvolutionPatchPaths(allChangedFiles);
-    const gitModeViolations = [
-      ...inspectGitDiffModeViolations(worktreePath, [`${baseCommitSha}..HEAD`]),
-      ...inspectGitDiffModeViolations(worktreePath, [baseCommitSha]),
-    ];
-    const fsSymlinkViolations = inspectWorktreeSymlinkViolations(worktreePath, allChangedFiles);
-    const allViolations = deduplicateViolations([
-      ...pathFence.violations,
-      ...gitModeViolations,
-      ...fsSymlinkViolations,
-    ]);
-    if (allViolations.length > 0) {
+    const { dirtyFiles, changedFiles: allChangedFiles, violations } = this.inspectWorktreePathFence(proposalId);
+    if (violations.length > 0) {
       return {
         committed: false,
         changedFiles: allChangedFiles,
-        blockedReason: `Path fence blocked auto-commit: ${allViolations.map((v) => `${v.rawPath} [${v.code}]`).join(", ")}`,
+        pathFenceBlocked: true,
+        blockedReason: `Path fence blocked auto-commit: ${violations.map((v) => `${v.rawPath} [${v.code}]`).join(", ")}`,
       };
     }
+    if (!dirtyFiles.length) return { committed: false, changedFiles: allChangedFiles };
 
     // Refuse auto-commit if any dirty file contains inline secrets.
     for (const relPath of dirtyFiles) {
@@ -1218,7 +1246,7 @@ export class SelfEvolutionService {
           };
         }
       } catch (readErr) {
-        void readErr;
+        return { committed: false, changedFiles: allChangedFiles, blockedReason: `Cannot inspect ${relPath}: ${String(readErr)}` };
       }
     }
 
@@ -1405,42 +1433,11 @@ export class SelfEvolutionService {
       }
       const headSha = wtHeadRes.stdout.trim();
 
-      const untrackedRes = runGitText(worktreePath, ["ls-files", "-z", "--others", "--exclude-standard"]);
-      const unstagedRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames"]);
-      const stagedRes = runGitText(worktreePath, ["diff", "-z", "--cached", "--name-only", "--no-renames"]);
-      const committedRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames", `${baseCommitSha}..HEAD`]);
-      const baseToWorktreeRes = runGitText(worktreePath, ["diff", "-z", "--name-only", "--no-renames", baseCommitSha]);
-
-      if (!untrackedRes.ok || !unstagedRes.ok || !stagedRes.ok || !committedRes.ok || !baseToWorktreeRes.ok) {
-        return failVerify("Failed to inspect git diff or untracked files in evolution worktree.");
-      }
-
-      const untrackedFiles = parseNulSeparatedPaths(untrackedRes.stdout);
-      const unstagedFiles = parseNulSeparatedPaths(unstagedRes.stdout);
-      const stagedFiles = parseNulSeparatedPaths(stagedRes.stdout);
-      const committedFiles = parseNulSeparatedPaths(committedRes.stdout);
-      const baseToWorktreeFiles = parseNulSeparatedPaths(baseToWorktreeRes.stdout);
-
-      const allChangedFiles = Array.from(
-        new Set([...untrackedFiles, ...unstagedFiles, ...stagedFiles, ...committedFiles, ...baseToWorktreeFiles]),
-      ).sort();
-
+      const { dirtyFiles, committedFiles, changedFiles: allChangedFiles, violations: allViolations } =
+        this.inspectWorktreePathFence(proposalId);
       if (allChangedFiles.length === 0) {
         return failVerify("No changed files detected in evolution worktree.", { changedFiles: [] });
       }
-
-      // Hard red-line path fence + git symlink/submodule mode check + physical worktree symlink walk.
-      const pathFence = validateEvolutionPatchPaths(allChangedFiles);
-      const gitModeViolations = [
-        ...inspectGitDiffModeViolations(worktreePath, [`${baseCommitSha}..HEAD`]),
-        ...inspectGitDiffModeViolations(worktreePath, [baseCommitSha]),
-      ];
-      const fsSymlinkViolations = inspectWorktreeSymlinkViolations(worktreePath, allChangedFiles);
-      const allViolations = deduplicateViolations([
-        ...pathFence.violations,
-        ...gitModeViolations,
-        ...fsSymlinkViolations,
-      ]);
 
       if (allViolations.length > 0) {
         const summaryMsg = allViolations.map((v) => `${v.rawPath} [${v.code}]`).join(", ");
@@ -1454,10 +1451,8 @@ export class SelfEvolutionService {
 
       // Reject uncommitted or untracked files so the exact verified/approved commit SHA is immutable.
       const porcelainRes = runGitText(worktreePath, ["status", "--porcelain=v1", "-uall"]);
-      const hasDirtyFiles = untrackedFiles.length > 0
-        || unstagedFiles.length > 0
-        || stagedFiles.length > 0
-        || (porcelainRes.ok && porcelainRes.stdout.trim().length > 0);
+      if (!porcelainRes.ok) return failVerify("Failed to inspect git status in evolution worktree.");
+      const hasDirtyFiles = dirtyFiles.length > 0 || porcelainRes.stdout.trim().length > 0;
 
       if (hasDirtyFiles) {
         return failVerify(
@@ -1594,8 +1589,9 @@ export class SelfEvolutionService {
     if (!headRes.ok) return null;
     const headSha = headRes.stdout.trim();
     if (!headSha) return null;
-    const statusRes = runGitText(proposal.worktreePath, ["status", "--porcelain"]);
-    const hasUncommittedChanges = statusRes.ok && statusRes.stdout.trim().length > 0;
+    const statusRes = runGitText(proposal.worktreePath, ["status", "--porcelain=v1", "-uall"]);
+    if (!statusRes.ok) return null;
+    const hasUncommittedChanges = statusRes.stdout.trim().length > 0;
     try {
       const patchSha256 = computePatchSha256(proposal.worktreePath, proposal.baseCommitSha, headSha);
       return {
@@ -1610,12 +1606,134 @@ export class SelfEvolutionService {
     }
   }
 
+  /** Inspect each layer separately: a staged symlink can be hidden by a regular file on disk. */
+  public inspectWorktreePathFence(proposalId: string) {
+    const { worktreePath, baseCommitSha } = this.requireProposal(proposalId);
+    if (!worktreePath || !baseCommitSha || !fs.existsSync(worktreePath)) {
+      return { hasChanges: false, allowed: true, changedFiles: [], dirtyFiles: [], committedFiles: [], violations: [] };
+    }
+    const inspect = (args: string[]) => {
+      const result = runGitText(worktreePath, args);
+      if (!result.ok) throw new Error(`Cannot inspect evolution worktree: ${result.stderr.trim() || "git inspection failed"}`);
+      return result.stdout;
+    };
+    const diff = (...args: string[]) => parseGitDiffRawZ(inspect(["diff", "-z", "--raw", "--no-renames", ...args]));
+    const committed = diff(`${baseCommitSha}..HEAD`);
+    const staged = diff("--cached");
+    const unstaged = diff();
+    const untracked = parseNulSeparatedPaths(inspect(["ls-files", "-z", "--others", "--exclude-standard"]));
+    const committedFiles = committed.map((entry) => entry.filePath);
+    const dirtyFiles = [...new Set([...untracked, ...staged.map((e) => e.filePath), ...unstaged.map((e) => e.filePath)])].sort();
+    const changedFiles = [...new Set([...dirtyFiles, ...committedFiles])].sort();
+    const violations = deduplicateViolations([
+      ...validateEvolutionPatchPaths(changedFiles).violations,
+      ...gitModeViolations([...committed, ...staged, ...unstaged]),
+      ...inspectWorktreeSymlinkViolations(worktreePath, changedFiles),
+    ]);
+    return { hasChanges: changedFiles.length > 0, allowed: !violations.length, changedFiles, dirtyFiles, committedFiles, violations };
+  }
+
+  public assertVerifiedPatchCurrent(proposal: SelfEvolutionProposal): void {
+    const live = this.getWorktreePatchIdentity(proposal.id);
+    if (!live || live.hasUncommittedChanges || live.headSha !== proposal.headSha || live.patchSha256 !== proposal.patchSha256) {
+      throw new Error("Review worktree drifted from the verified patch.");
+    }
+  }
+
+  public readReviewSession(proposalId: string, workSessionId: string, reviewerAgentId: string) {
+    const proposal = this.requireProposal(proposalId);
+    const sess = this.db.getSession(workSessionId);
+    if (!sess || sess.kind !== "work") {
+      throw new Error(`Unverified review rejected: workSessionId '${workSessionId}' does not reference a valid work session.`);
+    }
+    if (sess.status !== "completed") {
+      throw new Error(`Unverified review rejected: review work session '${workSessionId}' has status '${sess.status}' (must be 'completed').`);
+    }
+    // B1: Require an actual completed WorkAttempt matching `lastOutcome.attemptId` (0-attempt sessions rejected).
+    const latestAttempt = this.db.listWorkAttempts(workSessionId, 1)[0] ?? null;
+    if (!latestAttempt || latestAttempt.status !== "completed") {
+      throw new Error(
+        `Unverified review rejected: review work session '${workSessionId}' lacks a completed WorkAttempt (got '${latestAttempt?.status ?? "none"}').`,
+      );
+    }
+    const spec = JSON.parse(sess.taskSpecJson || "{}") as Record<string, unknown>;
+    const brief = JSON.parse(latestAttempt.briefJson) as Record<string, unknown>;
+    const sessionAgent = (
+      (typeof spec.acpAgentId === "string" && spec.acpAgentId.trim())
+      || (typeof spec.executor === "string" && spec.executor.trim())
+      || ""
+    ).toLowerCase();
+    if (!sessionAgent || sessionAgent !== reviewerAgentId.toLowerCase()
+      || (proposal.reviewerAgentId && proposal.reviewerAgentId.toLowerCase() !== sessionAgent)
+      || brief.agentId !== sessionAgent || latestAttempt.executorName !== "acp_orchestrator") {
+      throw new Error(
+        `Unverified review rejected: review session agent ('${sessionAgent || "missing"}') does not match reviewerAgentId ('${reviewerAgentId}').`,
+      );
+    }
+    const sessionWt = typeof spec.worktreePath === "string" && spec.worktreePath.trim() ? path.resolve(spec.worktreePath.trim()) : "";
+    const proposalWt = proposal.worktreePath ? path.resolve(proposal.worktreePath) : "";
+    if (!proposalWt || !sessionWt || sessionWt !== proposalWt || brief.worktreePath !== spec.worktreePath) {
+      throw new Error("Unverified review rejected: review work session is not bound to this proposal's isolated worktree.");
+    }
+    const lastOutcome = spec.lastOutcome as { kind?: unknown; taskId?: unknown; taskRevision?: unknown; attemptId?: unknown } | undefined;
+    if (!lastOutcome || lastOutcome.kind !== "succeeded") {
+      throw new Error(`Unverified review rejected: review work session outcome is '${String(lastOutcome?.kind ?? "missing")}' (must be 'succeeded').`);
+    }
+    if (lastOutcome.attemptId !== latestAttempt.id || lastOutcome.taskId !== workSessionId
+      || lastOutcome.taskRevision !== latestAttempt.taskRevision || latestAttempt.taskRevision !== (sess.taskRevision ?? 1)) {
+      throw new Error("Unverified review rejected: review session lastOutcome.attemptId does not match latest completed attempt.");
+    }
+    const boundary = spec.lastExecutionBoundary as { environment?: unknown; verified?: unknown; agentId?: unknown } | undefined;
+    const readonlyBoundaryVerified = boundary?.environment === "readonly" && boundary?.verified === true;
+    if (!readonlyBoundaryVerified || boundary.agentId !== sessionAgent || spec.executionModeIntent !== "readonly" || spec.requireVerifiedBoundary !== true) {
+      throw new Error("Unverified review rejected: review work session did not execute inside a verified 'readonly' boundary.");
+    }
+    // B1: Read immutable patch identity strictly from the review session's own `reviewBinding` (NEVER backfill from `proposal`!).
+    const binding = spec.reviewBinding as { proposalId?: unknown; headSha?: unknown; patchSha256?: unknown } | undefined;
+    const boundProposalId = typeof binding?.proposalId === "string" ? binding.proposalId.trim() : "";
+    const boundHeadSha = typeof binding?.headSha === "string" ? binding.headSha.trim() : "";
+    const boundPatchSha256 = typeof binding?.patchSha256 === "string" ? binding.patchSha256.trim() : "";
+    const original = brief.reviewBinding as typeof binding;
+    if (!boundProposalId || !boundHeadSha || !boundPatchSha256 || original?.proposalId !== boundProposalId
+      || original.headSha !== boundHeadSha || original.patchSha256 !== boundPatchSha256) {
+      throw new Error("Unverified review rejected: review work session is missing immutable 'reviewBinding' (proposalId/headSha/patchSha256).");
+    }
+    if (boundProposalId !== proposal.id || boundHeadSha !== proposal.headSha || boundPatchSha256 !== proposal.patchSha256) {
+      throw new Error(
+        `Unverified review rejected: review session patch binding (${boundProposalId}@${boundHeadSha.slice(0, 8)}) does not match current verified patch (${proposal.id}@${(proposal.headSha ?? "none").slice(0, 8)}).`,
+      );
+    }
+    const finalMessageText = typeof spec.lastFinalMessageText === "string" ? spec.lastFinalMessageText : null;
+    const evaluated = evaluateStructuredReview({
+      finalMessageText,
+      executionOk: true,
+      requireFile: true,
+      provenance: {
+        reviewerAgentId,
+        implementerAgentId: proposal.implementerAgentId,
+        workSessionId,
+        attemptId: latestAttempt.id,
+        headSha: boundHeadSha,
+        patchSha256: boundPatchSha256,
+        readonlyBoundaryVerified,
+      },
+      requirements: {
+        implementerAgentId: proposal.implementerAgentId,
+        expectedHeadSha: proposal.headSha,
+        expectedPatchSha256: proposal.patchSha256,
+        requireIndependentReviewer: true,
+        requireReadonlyVerified: true,
+      },
+    });
+    return { attemptId: latestAttempt.id, readonlyBoundaryVerified, boundHeadSha, boundPatchSha256, evaluated };
+  }
+
   public recordCrossReview(proposalId: string, review: RecordCrossReviewInput): SelfEvolutionProposal {
     const proposal = this.requireProposal(proposalId);
     if (proposal.status !== "reviewing") {
       throw new Error(`Cannot record cross-review while proposal '${proposalId}' is in status '${proposal.status}' (must be 'reviewing').`);
     }
-    if (!proposal.verifyPassed || !proposal.pathFencePassed) {
+    if (!proposal.verifyPassed || !proposal.pathFencePassed || proposal.pathFenceViolations.length > 0) {
       throw new Error(`Proposal '${proposalId}' must pass path fence and verification before cross-review.`);
     }
 
@@ -1626,8 +1744,8 @@ export class SelfEvolutionService {
     if (review.verdict !== "approved" && review.verdict !== "changes_requested") {
       throw new Error(`Invalid cross-review verdict: ${String(review.verdict)}`);
     }
-    const summary = typeof review.summary === "string" ? review.summary.trim() : "";
-    if (!summary) {
+    const rawSummary = typeof review.summary === "string" ? review.summary.trim() : "";
+    if (!rawSummary) {
       throw new Error("Cross-review requires a non-empty 'summary'.");
     }
 
@@ -1650,27 +1768,63 @@ export class SelfEvolutionService {
       );
     }
 
+    const workSessionId = review.workSessionId?.trim();
+    // HTTP submits a session reference only. When a runner also submits parsed fields,
+    // validate them against the exact same contract and the original session below.
+    const referenceOnly = workSessionId && review.structuredFindings === undefined && review.reviewAttemptId === undefined
+      && review.headSha === undefined && review.patchSha256 === undefined && review.readonlyBoundaryVerified === undefined;
+    let submitted: StructuredReviewFinding[] | undefined;
+    if (!referenceOnly) {
+      const parsed = validateStructuredReviewReport({ version: 1, summary: rawSummary, findings: review.structuredFindings }, { requireFile: true });
+      if (!parsed.ok) throw new Error(`Invalid structuredFindings: ${parsed.error}`);
+      submitted = parsed.report.findings;
+      if (review.verdict === "approved" && submitted.some((f) => f.severity === "blocker")) {
+        throw new Error("Cannot approve a review with blocker findings.");
+      }
+      if (review.readonlyBoundaryVerified !== true) throw new Error("Cross-review requires readonlyBoundaryVerified === true.");
+      if (!review.headSha || review.headSha !== proposal.headSha) throw new Error("Cross-review headSha missing or mismatch.");
+      if (!review.patchSha256 || review.patchSha256 !== proposal.patchSha256) throw new Error("Cross-review patchSha256 missing or mismatch.");
+    }
+    if (!workSessionId) throw new Error("Cross-review requires a bound workSessionId.");
+    const proven = this.readReviewSession(proposalId, workSessionId, reviewerAgentId);
+    const { evaluated, readonlyBoundaryVerified, boundHeadSha: effectiveHeadSha, boundPatchSha256: effectivePatchSha256 } = proven;
+    if (!evaluated.ok || review.verdict !== evaluated.verdict) {
+      throw new Error(`Review verdict conflicts with the verified report: ${evaluated.errorCode ?? evaluated.verdict}.`);
+    }
+    if (submitted !== undefined && (review.reviewAttemptId !== proven.attemptId
+      || JSON.stringify(submitted) !== JSON.stringify(evaluated.findings) || rawSummary !== evaluated.summary)) {
+      throw new Error("Cross-review does not match the completed review attempt.");
+    }
+    this.assertVerifiedPatchCurrent(proposal);
+    const { verdict: effectiveVerdict, findings: structuredFindings, findingSummaries: findings } = evaluated;
+    const blockerCount = evaluated.blockers.length;
+    const advisoryCount = evaluated.advisories.length;
+    const decisionPointSummary = referenceOnly ? undefined : review.decisionPointSummary;
+    const effectiveSummary = reviewDisplaySummary(evaluated.summary, decisionPointSummary);
     const allowSameAgentFallback = false;
-
-    const findings = Array.isArray(review.findings)
-      ? review.findings.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter((f) => f.length > 0)
-      : [];
 
     const now = this.nowIso();
     proposal.reviewerAgentId = reviewerAgentId;
     proposal.crossReview = {
       reviewerAgentId,
-      verdict: review.verdict,
-      summary,
+      verdict: effectiveVerdict,
+      summary: effectiveSummary,
+      ...(decisionPointSummary ? { decisionPointSummary } : {}),
       findings,
-      workSessionId: typeof review.workSessionId === "string" && review.workSessionId.trim() ? review.workSessionId.trim() : null,
+      structuredFindings,
+      blockerCount,
+      advisoryCount,
+      headSha: effectiveHeadSha,
+      patchSha256: effectivePatchSha256,
+      readonlyBoundaryVerified,
+      reviewAttemptId: proven.attemptId,
+      workSessionId,
       allowSameAgentFallback,
       reviewedAt: now,
     };
 
-    if (review.verdict === "changes_requested") {
+    if (effectiveVerdict === "changes_requested") {
       proposal.status = "implementing";
-      proposal.verifyPassed = false;
     }
     proposal.updatedAt = now;
     this.saveProposals();
@@ -1678,12 +1832,54 @@ export class SelfEvolutionService {
     this.emitAudit("evolution.cross_review_recorded", {
       proposalId: proposal.id,
       reviewerAgentId,
-      verdict: review.verdict,
+      verdict: effectiveVerdict,
       findingsCount: findings.length,
+      blockerCount,
+      advisoryCount,
+      readonlyBoundaryVerified,
+      headSha: effectiveHeadSha,
+      patchSha256: effectivePatchSha256,
       allowSameAgentFallback,
     }, proposal.sessionId, "agent");
 
     return cloneProposal(proposal);
+  }
+
+  private assertMergeReadyCrossReview(proposal: SelfEvolutionProposal, stageLabel: string): void {
+    const cr = proposal.crossReview;
+    if (!cr || cr.verdict !== "approved") {
+      throw new Error(`Proposal '${proposal.id}' cannot ${stageLabel} without an approved cross-review.`);
+    }
+    if (!Array.isArray(cr.structuredFindings)) {
+      throw new Error(`Proposal '${proposal.id}' cannot ${stageLabel}: cross-review is missing structuredFindings.`);
+    }
+    if (!cr.workSessionId?.trim() || !cr.reviewAttemptId?.trim()) {
+      throw new Error(`Proposal '${proposal.id}' cannot ${stageLabel}: missing review session or attempt.`);
+    }
+    const proven = this.readReviewSession(proposal.id, cr.workSessionId, cr.reviewerAgentId);
+    const parsed = validateStructuredReviewReport({
+      version: 1, summary: proven.evaluated.summary, findings: cr.structuredFindings,
+    }, { requireFile: true });
+    if (!parsed.ok) throw new Error(`Invalid persisted structuredFindings: ${parsed.error}`);
+    const actualBlockers = parsed.report.findings.filter((f) => f.severity === "blocker").length;
+    if (actualBlockers > 0 || cr.blockerCount !== 0) {
+      throw new Error(`Proposal '${proposal.id}' cannot ${stageLabel}: cross-review has ${actualBlockers} blocker finding(s) (blockerCount=${String(cr.blockerCount)}).`);
+    }
+    if (cr.readonlyBoundaryVerified !== true) {
+      throw new Error(`Proposal '${proposal.id}' cannot ${stageLabel}: cross-review did not verify a readonly execution boundary.`);
+    }
+    if (!cr.headSha || !proposal.headSha || cr.headSha !== proposal.headSha) {
+      throw new Error(`Proposal '${proposal.id}' cannot ${stageLabel}: cross-review headSha is missing or does not match verified headSha.`);
+    }
+    if (!cr.patchSha256 || !proposal.patchSha256 || cr.patchSha256 !== proposal.patchSha256) {
+      throw new Error(`Proposal '${proposal.id}' cannot ${stageLabel}: cross-review patchSha256 is missing or does not match verified patchSha256.`);
+    }
+    if (!proven.evaluated.approved || cr.reviewAttemptId !== proven.attemptId
+      || cr.summary !== reviewDisplaySummary(proven.evaluated.summary, cr.decisionPointSummary)
+      || cr.advisoryCount !== proven.evaluated.advisories.length
+      || JSON.stringify(parsed.report.findings) !== JSON.stringify(proven.evaluated.findings)) {
+      throw new Error(`Cannot ${stageLabel}: cross-review no longer matches the completed review attempt.`);
+    }
   }
 
   public requestMergeApproval(proposalId: string, sessionId?: string): { proposal: SelfEvolutionProposal; approval: ApprovalRequestRecord } {
@@ -1697,18 +1893,16 @@ export class SelfEvolutionService {
     if (!proposal.pathFencePassed || proposal.pathFenceViolations.length > 0) {
       throw new Error(`Proposal '${proposalId}' cannot request approval: red-line path fence has not passed.`);
     }
-    if (proposal.crossReview?.verdict !== "approved") {
-      throw new Error(`Proposal '${proposalId}' cannot request approval without an approved cross-review.`);
-    }
     const implementerAgentId = proposal.implementerAgentId?.trim() ?? "";
     if (!implementerAgentId) {
       throw new Error(`Proposal '${proposalId}' cannot request approval: missing non-empty 'implementerAgentId'.`);
     }
-    const reviewerAgentId = proposal.crossReview.reviewerAgentId?.trim() ?? "";
+    this.assertMergeReadyCrossReview(proposal, "request approval");
+    const reviewerAgentId = proposal.crossReview!.reviewerAgentId?.trim() ?? "";
     if (
       !reviewerAgentId
       || reviewerAgentId.toLowerCase() === implementerAgentId.toLowerCase()
-      || proposal.crossReview.allowSameAgentFallback
+      || proposal.crossReview!.allowSameAgentFallback
     ) {
       throw new Error(
         `Proposal '${proposalId}' cannot request approval: independent cross-model review requires reviewerAgentId ('${reviewerAgentId}') distinct from implementerAgentId ('${implementerAgentId}').`,
@@ -1782,9 +1976,17 @@ export class SelfEvolutionService {
         patchSha256: proposal.patchSha256,
         changedFiles: proposal.changedFiles,
         implementerAgentId: proposal.implementerAgentId,
-        reviewerAgentId: proposal.crossReview.reviewerAgentId,
+        reviewerAgentId: proposal.crossReview!.reviewerAgentId,
         verifyPassed: true,
-        reviewSummary: proposal.crossReview.summary,
+        reviewSummary: proposal.crossReview!.summary,
+        ...(proposal.crossReview!.advisoryCount
+          ? {
+              advisoryCount: proposal.crossReview!.advisoryCount,
+              advisories: (proposal.crossReview!.structuredFindings ?? [])
+                .filter((f) => f.severity === "advisory")
+                .map(formatStructuredFindingLine),
+            }
+          : {}),
       },
       bindingHash: proposal.patchSha256,
     });
@@ -1820,16 +2022,17 @@ export class SelfEvolutionService {
     if (proposal.status !== "awaiting_approval") {
       throw new Error(`Cannot apply proposal '${proposalId}' in status '${proposal.status}' (must be 'awaiting_approval').`);
     }
-    if (!proposal.verifyPassed || !proposal.pathFencePassed || proposal.crossReview?.verdict !== "approved") {
-      throw new Error(`Proposal '${proposalId}' has not completed verification, path fence, and cross-review gates.`);
+    if (!proposal.verifyPassed || !proposal.pathFencePassed || proposal.pathFenceViolations.length > 0) {
+      throw new Error(`Proposal '${proposalId}' has not completed verification and path fence gates.`);
     }
+    this.assertMergeReadyCrossReview(proposal, "apply");
     const implementerAgentId = proposal.implementerAgentId?.trim() ?? "";
-    const reviewerAgentId = proposal.crossReview.reviewerAgentId?.trim() ?? "";
+    const reviewerAgentId = proposal.crossReview!.reviewerAgentId?.trim() ?? "";
     if (
       !implementerAgentId
       || !reviewerAgentId
       || implementerAgentId.toLowerCase() === reviewerAgentId.toLowerCase()
-      || proposal.crossReview.allowSameAgentFallback
+      || proposal.crossReview!.allowSameAgentFallback
     ) {
       throw new Error(
         `Proposal '${proposalId}' failed independent cross-model review verification before apply (implementer='${implementerAgentId}', reviewer='${reviewerAgentId}').`,
@@ -2260,9 +2463,105 @@ export class SelfEvolutionService {
 
     return cloneProposal(proposal);
   }
+
+  /**
+   * Transitions an unconverged or protocol-blocked proposal to `needs_attention` while
+   * PRESERVING its isolated worktree, branch, verification evidence, and secret-redacted
+   * `recovery.patch` for human inspection/takeover (bounded by 7-day / max-10 retention).
+   */
+  public markNeedsAttention(
+    proposalId: string,
+    params: {
+      code: SelfEvolutionAttentionCode;
+      reason: string;
+      actor?: "system" | "user";
+      retentionMs?: number;
+    },
+  ): SelfEvolutionProposal {
+    const proposal = this.requireProposal(proposalId);
+    if (!["implementing", "reviewing", "failed", "verifying", "needs_attention"].includes(proposal.status)) {
+      throw new Error(`Cannot mark proposal '${proposalId}' as needs_attention while in status ${proposal.status}.`);
+    }
+    // B4: Never preserve a worktree in `needs_attention` if any committed/dirty/mode/symlink change violates the red-line fence!
+    const fence = this.inspectWorktreePathFence(proposalId);
+    if (!fence.allowed) {
+      const detail = fence.violations.map((v) => `${v.rawPath} [${v.code}]`).join(", ");
+      throw new Error(`Refusing to preserve proposal '${proposalId}' in needs_attention due to red-line path fence violation: ${detail}`);
+    }
+
+    const note = typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : "Requires manual attention";
+    const actor = params.actor === "user" ? "user" : "system";
+    const retentionMs = Math.max(60_000, params.retentionMs ?? DEFAULT_NEEDS_ATTENTION_RETENTION_MS);
+
+    const savedPatch = this.saveRecoveryPatchIfPresent(proposal);
+    if (savedPatch) {
+      proposal.recoveryPatchPath = savedPatch;
+    }
+
+    const now = this.now();
+    proposal.status = "needs_attention";
+    proposal.attentionCode = params.code;
+    proposal.attentionReason = note;
+    proposal.failureReason = note;
+    proposal.requiresManualIntervention = true;
+    proposal.retentionExpiresAt = new Date(now.getTime() + retentionMs).toISOString();
+    proposal.updatedAt = now.toISOString();
+    this.saveProposals();
+
+    this.emitAudit("evolution.needs_attention", {
+      proposalId: proposal.id,
+      code: params.code,
+      reason: note,
+      worktreePreserved: Boolean(proposal.worktreePath && fs.existsSync(proposal.worktreePath)),
+      branchName: proposal.branchName,
+      recoveryPatchPath: proposal.recoveryPatchPath ?? null,
+      retentionExpiresAt: proposal.retentionExpiresAt,
+    }, proposal.sessionId, actor);
+
+    this.pruneNeedsAttentionRetention();
+    return cloneProposal(this.requireProposal(proposalId));
+  }
+
+  /**
+   * Enforces independent bounded retention for `needs_attention` proposals (default: 7 days TTL
+   * and max 10 retained proposals). Expired or overflow proposals save a final `recovery.patch`,
+   * clean up their worktree/branch, and transition to `rejected` with `actor: "system"`.
+   */
+  public pruneNeedsAttentionRetention(options: { maxRetained?: number; now?: Date } = {}): string[] {
+    const maxRetained = Math.max(1, Math.trunc(options.maxRetained ?? DEFAULT_MAX_NEEDS_ATTENTION_RETAINED));
+    const nowMs = (options.now ?? this.now()).getTime();
+    const attentionItems = Array.from(this.proposals.values())
+      .filter((p) => p.status === "needs_attention")
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+    const toPrune = new Set<string>();
+    let retained = 0;
+    for (const item of attentionItems) {
+      const expMs = item.retentionExpiresAt ? Date.parse(item.retentionExpiresAt) : NaN;
+      if ((Number.isFinite(expMs) && expMs <= nowMs) || retained >= maxRetained) {
+        toPrune.add(item.id);
+      } else {
+        retained += 1;
+      }
+    }
+
+    const prunedIds: string[] = [];
+    for (const id of toPrune) {
+      const target = this.proposals.get(id);
+      if (!target || target.status !== "needs_attention") continue;
+      this.emitAudit("evolution.retention_pruned", {
+        proposalId: id,
+        retentionExpiresAt: target.retentionExpiresAt ?? null,
+        maxRetained,
+      }, target.sessionId, "system");
+      this.rejectProposal(id, "needs_attention 保留期限已到期或超过保留上限，已归档 recovery.patch 并清理隔离工作树。", { actor: "system" });
+      prunedIds.push(id);
+    }
+    return prunedIds;
+  }
 }
 
-// --- 3. LLM Tool Handler (`self_evolution_manage` — intentionally NO "apply" action) ---
+// --- 3. LLM Tool Handler (`self_evolution_manage` — intentionally NO "apply" or "record_review" action) ---
 
 const TOOL_ALLOWED_ACTIONS = [
   "list",
@@ -2271,7 +2570,6 @@ const TOOL_ALLOWED_ACTIONS = [
   "run",
   "prepare_worktree",
   "verify",
-  "record_review",
   "request_approval",
   "reject",
 ] as const;
@@ -2315,7 +2613,7 @@ export function createSelfEvolutionTool(
           action: {
             type: "string",
             enum: TOOL_ALLOWED_ACTIONS,
-            description: "执行动作：list | get | create | run | prepare_worktree | verify | record_review | request_approval | reject。用户要求修改自身代码时优先使用 run。",
+            description: "执行动作：list | get | create | run | prepare_worktree | verify | request_approval | reject。用户要求修改自身代码时优先使用 run（禁止由模型自行写入评审结论或直接 apply）。",
           },
           proposalId: {
             type: "string",
@@ -2338,7 +2636,7 @@ export function createSelfEvolutionTool(
             type: "string",
             minLength: 2,
             maxLength: 2000,
-            description: "提案或评审摘要（action=create 或 record_review 必填）。",
+            description: "提案摘要（创建新提案时必填）。",
           },
           rationale: {
             type: "string",
@@ -2366,28 +2664,12 @@ export function createSelfEvolutionTool(
             type: "string",
             minLength: 1,
             maxLength: 80,
-            description: "独立评审代理 ID（action=record_review 必填，不得与实现者相同）。",
+            description: "独立评审代理 ID（不得与实现者相同）。",
           },
           targetFiles: {
             type: "array",
             items: { type: "string", minLength: 1, maxLength: 300 },
             description: "预期修改的仓库相对路径列表（立即执行红线围栏检查）。",
-          },
-          verdict: {
-            type: "string",
-            enum: ["approved", "changes_requested"],
-            description: "评审结论（action=record_review 必填）。",
-          },
-          findings: {
-            type: "array",
-            items: { type: "string", minLength: 1, maxLength: 500 },
-            description: "评审发现项列表（action=record_review 可选）。",
-          },
-          workSessionId: {
-            type: "string",
-            minLength: 3,
-            maxLength: 80,
-            description: "关联后台工作会话 ID（action=record_review 可选）。",
           },
           reason: {
             type: "string",
@@ -2485,22 +2767,9 @@ export function createSelfEvolutionTool(
       }
 
       if (action === "record_review") {
-        if ((args as Record<string, unknown>).allowSameAgentFallback !== undefined) {
-          throw new Error("'allowSameAgentFallback' is forbidden in self_evolution_manage; an independent reviewer is required.");
-        }
-        const proposalId = typeof args.proposalId === "string" ? args.proposalId.trim() : "";
-        if (!proposalId) throw new Error("Missing required parameter 'proposalId'.");
-        const verdict = args.verdict === "approved" || args.verdict === "changes_requested" ? args.verdict : null;
-        if (!verdict) throw new Error("Missing or invalid parameter 'verdict' (must be 'approved' or 'changes_requested').");
-        // Never allow LLM tool calls to self-grant `allowSameAgentFallback`.
-        const proposal = service.recordCrossReview(proposalId, {
-          reviewerAgentId: typeof args.reviewerAgentId === "string" ? args.reviewerAgentId : "",
-          verdict,
-          summary: typeof args.summary === "string" ? args.summary : "",
-          findings: Array.isArray(args.findings) ? args.findings.map(String) : undefined,
-          workSessionId: typeof args.workSessionId === "string" ? args.workSessionId : undefined,
-        });
-        return { output: { proposal }, dataClass: "personal" };
+        throw new Error(
+          "Action 'record_review' is forbidden in self_evolution_manage tool; independent reviews must be executed and verified by the host review pipeline.",
+        );
       }
 
       if (action === "request_approval") {

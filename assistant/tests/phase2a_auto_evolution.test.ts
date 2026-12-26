@@ -1,3 +1,4 @@
+import { completedReview } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -90,7 +91,7 @@ function makeApp(repoRoot: string, options: {
 } = {}): BootstrappedAssistant<any> {
   const dataDir = tempDir("alcor-auto-evo-data-");
   const config = { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR };
-  const app = bootstrapAssistant(config, {
+  const app: BootstrappedAssistant<any> = bootstrapAssistant(config, {
     repoRoot,
     disableBackgroundTimers: true,
     disableHttpServer: true,
@@ -105,13 +106,11 @@ function makeApp(repoRoot: string, options: {
       git(worktreePath, ["commit", "-m", "auto evolution change"]);
       return { ok: true, summary: "implemented" };
     },
-    autoEvolutionReviewerRunner: async (_proposal) => options.malformedReview
-      ? ({ verdict: "changes_requested", summary: "malformed review output", findings: ["malformed_review_output"] })
-      : ({
-          verdict: options.reviewerVerdict ?? "approved",
-          summary: options.reviewerVerdict === "changes_requested" ? "Needs more tests" : "Independent review passed",
-          findings: options.reviewerVerdict === "changes_requested" ? ["add regression test"] : [],
-        }),
+    autoEvolutionReviewerRunner: async (proposal) => options.malformedReview
+      ? ({ ok: false, verdict: "changes_requested", summary: "malformed review output", findings: ["malformed_review_output"], protocolError: true })
+      : completedReview(app.db, proposal, options.reviewerVerdict === "changes_requested" ? "Needs more tests" : "Independent review passed", options.reviewerVerdict === "changes_requested"
+            ? [{ id: "B1", severity: "blocker" as const, file: "assistant/src/agent/auto_generated.ts", issue: "add regression test", evidence: "missing test coverage" }]
+            : []),
   });
   apps.push(app);
   return app;
@@ -331,17 +330,23 @@ describe("Phase 2A autonomous overnight evolution", () => {
     expect((await app.autoEvolutionRunner.processDreamReport(report("first"))).skippedReason).toBe("daily_cap_reached");
   });
 
-  test("rejects malformed review output safely and cleans worktree and branch", async () => {
+  test("parks malformed review output safely in needs_attention after protocol retry, preserving branch/worktree until rejected", async () => {
     const repo = createRepo();
     const app = makeApp(repo, { malformedReview: true });
     app.autoEvolutionRunner.updateSettings({ maxProposalsPerDay: 3 });
     const result = await app.autoEvolutionRunner.processDreamReport(report("malformed"));
     expect(result.processed).toBe(true);
     const proposal = app.selfEvolution.listProposals()[0]!;
-    expect(proposal.status).toBe("rejected");
-    expect(proposal.crossReview?.verdict).toBe("changes_requested");
+    expect(proposal.status).toBe("needs_attention");
+    expect(proposal.attentionCode).toBe("review_protocol_error");
     expect(proposal.approvalId).toBeNull();
     expect(proposal.worktreePath).toBeTruthy();
+    // Phase 2 preserves verified worktree & branch on protocol error rather than destroying work!
+    expect(fs.existsSync(proposal.worktreePath!)).toBe(true);
+    expect(git(repo, ["branch", "--list", proposal.branchName!])).toContain(proposal.branchName!);
+    // Explicit human rejection cleans up worktree and branch cleanly.
+    const discarded = app.selfEvolution.rejectProposal(proposal.id, "human discard", { actor: "user" });
+    expect(discarded.status).toBe("rejected");
     expect(fs.existsSync(proposal.worktreePath!)).toBe(false);
     expect(git(repo, ["branch", "--list", proposal.branchName!])).toBe("");
   });
@@ -422,8 +427,8 @@ describe("Phase 2A production reload and post-merge health", () => {
     fs.writeFileSync(path.join(prepared.worktreePath!, "assistant/src/agent/rollback.ts"), "export const rollback = true;\n");
     git(prepared.worktreePath!, ["add", "."]);
     git(prepared.worktreePath!, ["commit", "-m", "rollback candidate"]);
-    await app.selfEvolution.verifyWorktree(proposal.id);
-    app.selfEvolution.recordCrossReview(proposal.id, { reviewerAgentId: "claude_code", verdict: "approved", summary: "ok" });
+    const verified = await app.selfEvolution.verifyWorktree(proposal.id);
+    app.selfEvolution.recordCrossReview(proposal.id, completedReview(app.db, verified, "ok", [], "claude_code"));
     const approval = app.selfEvolution.requestMergeApproval(proposal.id).approval;
     app.db.raw.query("UPDATE approvals_executions SET status = 'approved', resolved_at = datetime('now') WHERE id = ?").run(approval.id);
     const applied = await app.selfEvolution.applyApprovedProposal(proposal.id, approval.id);

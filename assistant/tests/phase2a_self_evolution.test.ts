@@ -1,3 +1,4 @@
+import { completedReview } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -263,13 +264,14 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
       summary: "Looks good to myself",
     })).toThrow(/Self-review rejected/i);
 
-    // Independent cross-agent review succeeds.
-    const reviewed = service.recordCrossReview(created.id, {
-      reviewerAgentId: "claude-code",
-      verdict: "approved",
-      summary: "Verified diff scope, tests, and invariants.",
-      findings: ["Clean single-file addition."],
-    });
+    // Independent cross-agent review succeeds (with non-blocking structured advisory).
+    const reviewed = service.recordCrossReview(created.id, completedReview(db, verified, "Verified diff scope, tests, and invariants.", [{
+        id: "ADV-1",
+        severity: "advisory",
+        file: "assistant/src/agent/foo.ts",
+        issue: "Clean single-file addition.",
+        evidence: "assistant/src/agent/foo.ts",
+      }], "claude-code"));
     expect(reviewed.status).toBe("reviewing");
     expect(reviewed.crossReview?.verdict).toBe("approved");
     expect(reviewed.crossReview?.reviewerAgentId).toBe("claude-code");
@@ -439,7 +441,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
   });
 
   test("TOCTOU defense: modifying worktree commit after Inbox approval fails on bindingHash mismatch", async () => {
-    const { repoRoot, ledger, service } = createHarness();
+    const { repoRoot, db, ledger, service } = createHarness();
     const initialHead = git(repoRoot, ["rev-parse", "HEAD"]);
 
     const p = service.prepareWorktree(service.createProposal({
@@ -456,11 +458,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
 
     const verified = await service.verifyWorktree(p.id);
     expect(verified.status).toBe("reviewing");
-    service.recordCrossReview(p.id, {
-      reviewerAgentId: "claude-code",
-      verdict: "approved",
-      summary: "Approved safe commit",
-    });
+    service.recordCrossReview(p.id, completedReview(db, verified, "Approved safe commit", [], "claude-code"));
     const { approval } = service.requestMergeApproval(p.id);
     ledger.resolveApproval(approval.id, "approved", "Approved safe patch");
 
@@ -488,7 +486,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
   });
 
   test("automatic rollback also triggers when postMergeHealthCheck throws", async () => {
-    const { repoRoot, ledger, service } = createHarness({
+    const { repoRoot, db, ledger, service } = createHarness({
       postMergeHealthCheck: async () => {
         throw new Error("health probe crashed");
       },
@@ -505,8 +503,8 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     git(p.worktreePath!, ["add", "assistant/src/agent/throw_rb.ts"]);
     git(p.worktreePath!, ["commit", "-m", "add throw_rb"]);
 
-    await service.verifyWorktree(p.id);
-    service.recordCrossReview(p.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const verified = await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, completedReview(db, verified, "ok", [], "claude-code"));
     const { approval } = service.requestMergeApproval(p.id);
     ledger.resolveApproval(approval.id, "approved");
 
@@ -540,12 +538,8 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     git(p.worktreePath!, ["add", "assistant/src/agent/regressed.ts"]);
     git(p.worktreePath!, ["commit", "-m", "add regressed file"]);
 
-    await service.verifyWorktree(p.id);
-    service.recordCrossReview(p.id, {
-      reviewerAgentId: "claude-code",
-      verdict: "approved",
-      summary: "Static check looked fine",
-    });
+    const verified = await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, completedReview(db, verified, "Static check looked fine", [], "claude-code"));
     const { approval } = service.requestMergeApproval(p.id);
     ledger.resolveApproval(approval.id, "approved");
 
@@ -564,7 +558,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
   });
 
   test("dirty main working tree refusal preserves user edits without mutating repo", async () => {
-    const { repoRoot, ledger, service } = createHarness();
+    const { repoRoot, db, ledger, service } = createHarness();
     const initialHead = git(repoRoot, ["rev-parse", "HEAD"]);
 
     const p = service.prepareWorktree(service.createProposal({
@@ -579,12 +573,8 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     git(p.worktreePath!, ["add", "assistant/src/agent/clean_patch.ts"]);
     git(p.worktreePath!, ["commit", "-m", "add clean_patch"]);
 
-    await service.verifyWorktree(p.id);
-    service.recordCrossReview(p.id, {
-      reviewerAgentId: "claude-code",
-      verdict: "approved",
-      summary: "Looks clean",
-    });
+    const verified = await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, completedReview(db, verified, "Looks clean", [], "claude-code"));
     const { approval } = service.requestMergeApproval(p.id);
     ledger.resolveApproval(approval.id, "approved");
 
@@ -599,7 +589,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
   });
 
   test("rejectProposal cleans up worktree, branch, and pending approval; changes_requested loops back to implementing", async () => {
-    const { ledger, service } = createHarness();
+    const { db, ledger, service } = createHarness();
     const p = service.prepareWorktree(service.createProposal({
       title: "Iterative review then reject",
       summary: "Tests changes_requested and reject cleanup",
@@ -612,27 +602,18 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     git(p.worktreePath!, ["add", "assistant/src/agent/iter.ts"]);
     git(p.worktreePath!, ["commit", "-m", "v1"]);
 
-    await service.verifyWorktree(p.id);
-    const rev1 = service.recordCrossReview(p.id, {
-      reviewerAgentId: "claude-code",
-      verdict: "changes_requested",
-      summary: "Add V = 2",
-      findings: ["Needs v2"],
-    });
+    const verifiedV1 = await service.verifyWorktree(p.id);
+    const rev1 = service.recordCrossReview(p.id, completedReview(db, verifiedV1, "Add V = 2", [{ id: "B1", severity: "blocker", file: "assistant/src/agent/iter.ts", issue: "Needs v2", evidence: "V === 1" }], "claude-code"));
     expect(rev1.status).toBe("implementing");
-    expect(rev1.verifyPassed).toBe(false);
+    expect(rev1.verifyPassed).toBe(true);
     expect(() => service.requestMergeApproval(p.id)).toThrow();
 
     writeFileRel(p.worktreePath!, "assistant/src/agent/iter.ts", "export const V = 2;\n");
     git(p.worktreePath!, ["add", "assistant/src/agent/iter.ts"]);
     git(p.worktreePath!, ["commit", "-m", "v2"]);
 
-    await service.verifyWorktree(p.id);
-    service.recordCrossReview(p.id, {
-      reviewerAgentId: "claude-code",
-      verdict: "approved",
-      summary: "v2 approved",
-    });
+    const verifiedV2 = await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, completedReview(db, verifiedV2, "v2 approved", [], "claude-code"));
     const { approval } = service.requestMergeApproval(p.id);
 
     const rejected = service.rejectProposal(p.id, "Human declined");
@@ -916,7 +897,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     const reloaded2 = new SelfEvolutionService({ dataDir, repoRoot, db, ledger });
     expect(() => reloaded2.requestMergeApproval(pValid.id)).toThrow(/implementerAgentId/i);
 
-    // Tool execute() directly rejects allowSameAgentFallback if injected outside schema.
+    // Phase 2: Tool execute() completely forbids LLM-authored `record_review` (even stronger than rejecting allowSameAgentFallback).
     const tool = createSelfEvolutionTool(service);
     await expect(
       tool.execute(
@@ -930,7 +911,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
         },
         { sessionId: db.getOrCreatePrimaryBotSession().id, idempotencyKey: "k_fallback" },
       ),
-    ).rejects.toThrow(/allowSameAgentFallback/i);
+    ).rejects.toThrow(/forbidden/i);
   });
 
   test("P1-4: blocks automatic git reset --hard when concurrent user edits or new commits appear during postMergeHealthCheck", async () => {
@@ -954,8 +935,8 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     writeFileRel(pEdit.worktreePath!, "assistant/src/agent/p14_edit.ts", "export const E = 1;\n");
     git(pEdit.worktreePath!, ["add", "assistant/src/agent/p14_edit.ts"]);
     git(pEdit.worktreePath!, ["commit", "-m", "add p14_edit"]);
-    await hEdit.service.verifyWorktree(pEdit.id);
-    hEdit.service.recordCrossReview(pEdit.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const vEdit = await hEdit.service.verifyWorktree(pEdit.id);
+    hEdit.service.recordCrossReview(pEdit.id, completedReview(hEdit.db, vEdit, "ok", [], "claude-code"));
     const { approval: apprEdit } = hEdit.service.requestMergeApproval(pEdit.id);
     hEdit.ledger.resolveApproval(apprEdit.id, "approved");
 
@@ -991,8 +972,8 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     writeFileRel(pCommit.worktreePath!, "assistant/src/agent/p14_commit.ts", "export const C = 1;\n");
     git(pCommit.worktreePath!, ["add", "assistant/src/agent/p14_commit.ts"]);
     git(pCommit.worktreePath!, ["commit", "-m", "add p14_commit"]);
-    await hCommit.service.verifyWorktree(pCommit.id);
-    hCommit.service.recordCrossReview(pCommit.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const vCommit = await hCommit.service.verifyWorktree(pCommit.id);
+    hCommit.service.recordCrossReview(pCommit.id, completedReview(hCommit.db, vCommit, "ok", [], "claude-code"));
     const { approval: apprCommit } = hCommit.service.requestMergeApproval(pCommit.id);
     hCommit.ledger.resolveApproval(apprCommit.id, "approved");
 
@@ -1021,8 +1002,8 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     writeFileRel(pResetFail.worktreePath!, "assistant/src/agent/p14_lock.ts", "export const L = 1;\n");
     git(pResetFail.worktreePath!, ["add", "assistant/src/agent/p14_lock.ts"]);
     git(pResetFail.worktreePath!, ["commit", "-m", "add p14_lock"]);
-    await hResetFail.service.verifyWorktree(pResetFail.id);
-    hResetFail.service.recordCrossReview(pResetFail.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const vResetFail = await hResetFail.service.verifyWorktree(pResetFail.id);
+    hResetFail.service.recordCrossReview(pResetFail.id, completedReview(hResetFail.db, vResetFail, "ok", [], "claude-code"));
     const { approval: apprResetFail } = hResetFail.service.requestMergeApproval(pResetFail.id);
     hResetFail.ledger.resolveApproval(apprResetFail.id, "approved");
 

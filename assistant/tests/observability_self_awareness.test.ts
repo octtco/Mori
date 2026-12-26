@@ -1,3 +1,4 @@
+import { completedReview } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -693,7 +694,7 @@ describe("Wave-2 Observability, Zero-Zombie Tracing, ACP NDJSON Integrity, Self-
         git(wt, ["commit", "-m", "evo change"]);
         return { ok: true, workSessionId: "ws_imp_1", summary: "done" };
       },
-      reviewerRunner: async () => ({ verdict: "approved", summary: "LGTM", workSessionId: "ws_rev_1" }),
+      reviewerRunner: async (proposal) => completedReview(app.db, proposal, "LGTM"),
     });
     const evoRes = await autoEvo.processDreamReport(dreamRes.report!);
     expect(evoRes.processed).toBe(true);

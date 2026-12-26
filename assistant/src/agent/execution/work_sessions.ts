@@ -118,6 +118,18 @@ export interface WorkTaskSpec {
   pendingApprovalId?: string | null;
   lastOutcome?: ExecutionOutcome | null;
   lastFinalMessageText?: string | null;
+  lastExecutionBoundary?: {
+    agentId?: string | null;
+    environment: "readonly" | "isolated" | "host";
+    verified: boolean;
+    negotiatedMode: string | null;
+  } | null;
+  /** Immutable patch-provenance binding stamped at spawn time for read-only cross-review sessions. */
+  reviewBinding?: {
+    proposalId: string;
+    headSha: string;
+    patchSha256: string;
+  } | null;
 }
 
 const MAX_SCOPE_PATHS = 40;
@@ -473,6 +485,25 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
         : null,
       lastFinalMessageText: typeof p.lastFinalMessageText === "string" && p.lastFinalMessageText.trim()
         ? p.lastFinalMessageText
+        : null,
+      lastExecutionBoundary: p.lastExecutionBoundary && typeof p.lastExecutionBoundary === "object"
+        && (p.lastExecutionBoundary.environment === "readonly" || p.lastExecutionBoundary.environment === "isolated" || p.lastExecutionBoundary.environment === "host")
+        ? {
+            agentId: typeof p.lastExecutionBoundary.agentId === "string" ? p.lastExecutionBoundary.agentId : null,
+            environment: p.lastExecutionBoundary.environment,
+            verified: p.lastExecutionBoundary.verified === true,
+            negotiatedMode: typeof p.lastExecutionBoundary.negotiatedMode === "string" ? p.lastExecutionBoundary.negotiatedMode : null,
+          }
+        : null,
+      reviewBinding: p.reviewBinding && typeof p.reviewBinding === "object"
+        && typeof p.reviewBinding.proposalId === "string" && p.reviewBinding.proposalId.trim()
+        && typeof p.reviewBinding.headSha === "string" && p.reviewBinding.headSha.trim()
+        && typeof p.reviewBinding.patchSha256 === "string" && p.reviewBinding.patchSha256.trim()
+        ? {
+            proposalId: p.reviewBinding.proposalId.trim(),
+            headSha: p.reviewBinding.headSha.trim(),
+            patchSha256: p.reviewBinding.patchSha256.trim(),
+          }
         : null,
     };
   } catch { return { goal: "", parentSessionId: null, pendingUpdates: [], nodeId: "local", nodePolicy: "local" }; }
@@ -902,6 +933,7 @@ export class WorkSessionManager {
     executionModeIntent?: ExecutionModeIntent;
     requireVerifiedBoundary?: boolean;
     backgroundApprovalPolicy?: "wait" | "pause_and_release";
+    reviewBinding?: { proposalId: string; headSha: string; patchSha256: string } | null;
     ignoreBackgroundPause?: boolean;
     callerScope?: ChannelDataScope;
     fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
@@ -1014,6 +1046,18 @@ export class WorkSessionManager {
       ...(params.executionModeIntent ? { executionModeIntent: params.executionModeIntent } : {}),
       ...(params.requireVerifiedBoundary === true ? { requireVerifiedBoundary: true } : {}),
       ...(params.backgroundApprovalPolicy ? { backgroundApprovalPolicy: params.backgroundApprovalPolicy } : {}),
+      ...(params.reviewBinding
+        && params.reviewBinding.proposalId.trim()
+        && params.reviewBinding.headSha.trim()
+        && params.reviewBinding.patchSha256.trim()
+        ? {
+            reviewBinding: {
+              proposalId: params.reviewBinding.proposalId.trim(),
+              headSha: params.reviewBinding.headSha.trim(),
+              patchSha256: params.reviewBinding.patchSha256.trim(),
+            },
+          }
+        : {}),
     };
     const workSession = this.db.createSession({
       kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec),
@@ -2086,6 +2130,8 @@ export class WorkSessionManager {
         nodePolicy,
         handoffFromWorkSessionId: initSpec.handoffFromWorkSessionId ?? null,
         worktreePath: initSpec.worktreePath ?? null,
+        // A resumed or redirected pass cannot inherit a review authorization.
+        ...(initial && initSpec.reviewBinding ? { reviewBinding: initSpec.reviewBinding } : {}),
         branch: initSpec.worktreeBranch ?? null,
         audience,
         appliedRuleIds: resolution?.applied.map((r) => `${r.itemId}@${r.version}`) ?? [],
@@ -2603,6 +2649,7 @@ export class WorkSessionManager {
     ].filter(Boolean).join("");
     let reason = pauseReason();
 
+    const finalMessageText = typeof result.finalMessageText === "string" ? result.finalMessageText.trim() || undefined : undefined;
     const resolveEffectiveOutcome = (curReason: string, curState: ReturnType<WorkSessionManager["workState"]>): ExecutionOutcome => {
       const common = { taskId: workSessionId, attemptId: attempt.id, taskRevision };
       if (scopeViolation) {
@@ -2638,16 +2685,11 @@ export class WorkSessionManager {
           approvalId: result.pendingApprovalId ?? null,
         };
       }
-      return result.outcome
-        ? { ...result.outcome, ...common }
-        : {
-            ...common,
-            kind: "succeeded",
-            evidence: {
-              finalMessageText: result.finalMessageText ?? result.outputText,
-              changedFiles: effectiveChangedFiles,
-            },
-          };
+      return {
+        ...common,
+        kind: "succeeded",
+        evidence: { changedFiles: effectiveChangedFiles, ...result.outcome?.evidence, finalMessageText },
+      };
     };
 
     const initialOutcome = resolveEffectiveOutcome(reason, state);
@@ -2809,9 +2851,14 @@ export class WorkSessionManager {
     const updated: SessionRecord = { ...latest, status: sessionStatus, dataClass: effectiveDataClass };
     const factCard = this.buildWorkFactCard(updated, state, this.listArtifacts(workSessionId));
     const currentSpec = parseTaskSpec(this.db.getSession(workSessionId)!.taskSpecJson);
-    const nextFinalMessageText = typeof result.finalMessageText === "string" && result.finalMessageText.trim()
-      ? result.finalMessageText
-      : (result.outputText.trim() || null);
+    const nextExecutionBoundary = result.executionBoundary
+      ? {
+          agentId: result.agentId?.trim() || null,
+          environment: result.executionBoundary.environment,
+          verified: result.executionBoundary.verified === true,
+          negotiatedMode: result.executionBoundary.negotiatedMode ?? null,
+        }
+      : null;
     this.db.updateSessionTaskSpec(
       workSessionId,
       JSON.stringify({
@@ -2819,7 +2866,8 @@ export class WorkSessionManager {
         ...(effectivePauseReason ? { pauseReason: effectivePauseReason } : { pauseReason: undefined }),
         ...(scopeViolation ? { scopeViolation } : {}),
         lastOutcome: finalOutcome,
-        lastFinalMessageText: nextFinalMessageText,
+        lastFinalMessageText: finalMessageText ?? null,
+        lastExecutionBoundary: nextExecutionBoundary,
         pendingApprovalId: finalOutcome.kind === "blocked" && finalOutcome.reason === "approval_required"
           ? (finalOutcome.approvalId ?? result.pendingApprovalId ?? null)
           : null,

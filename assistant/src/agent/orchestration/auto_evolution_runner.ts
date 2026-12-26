@@ -6,6 +6,11 @@ import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore, AcpRosterEntry } from "./acp_capability_store.ts";
 import type { DreamEvolutionProposalDraft, DreamReport, DreamingService } from "./dreaming_service.ts";
 import {
+  formatStructuredFindingLine,
+  validateStructuredReviewReport,
+  type StructuredReviewFinding,
+} from "./evolution_review.ts";
+import {
   SelfEvolutionService,
   type SelfEvolutionCategory,
   type SelfEvolutionProposal,
@@ -72,104 +77,6 @@ export interface AutoEvolutionRunnerResult {
   summary?: string;
 }
 
-export function parseEvolutionReviewerOutput(rawText: string): {
-  ok: boolean;
-  verdict: "approved" | "changes_requested";
-  summary: string;
-  findings: string[];
-} {
-  const tryParse = (candidate: string): Record<string, unknown> | null => {
-    const trimmed = candidate.trim();
-    if (!trimmed) return null;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch (err) {
-      void err;
-    }
-    return null;
-  };
-
-  let parsed: Record<string, unknown> | null = tryParse(rawText);
-
-  if (!parsed) {
-    // Try fenced code blocks from last to first (reviewers often put summary prose before ```json ... ```).
-    const fenceMatches = Array.from(rawText.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi));
-    for (let i = fenceMatches.length - 1; i >= 0; i -= 1) {
-      const hit = tryParse(fenceMatches[i]?.[1] ?? "");
-      if (hit && ("verdict" in hit || "summary" in hit)) {
-        parsed = hit;
-        break;
-      }
-    }
-  }
-
-  if (!parsed) {
-    // Fallback: scan balanced outermost JSON objects from the end and pick one containing `verdict`.
-    const candidates: string[] = [];
-    let depth = 0;
-    let start = -1;
-    let inString = false;
-    let escaped = false;
-    for (let i = 0; i < rawText.length; i += 1) {
-      const ch = rawText[i]!;
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === "\\") {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
-        continue;
-      }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === "{") {
-        if (depth === 0) start = i;
-        depth += 1;
-      } else if (ch === "}") {
-        if (depth > 0) {
-          depth -= 1;
-          if (depth === 0 && start >= 0) {
-            candidates.push(rawText.slice(start, i + 1));
-            start = -1;
-          }
-        }
-      }
-    }
-    for (let i = candidates.length - 1; i >= 0; i -= 1) {
-      const hit = tryParse(candidates[i]!);
-      if (hit && ("verdict" in hit || "summary" in hit)) {
-        parsed = hit;
-        break;
-      }
-    }
-  }
-
-  if (!parsed) {
-    return {
-      ok: false,
-      verdict: "changes_requested",
-      summary: "评审 JSON 解析失败。",
-      findings: ["malformed_review_output"],
-    };
-  }
-
-  const verdict = parsed.verdict === "approved" || parsed.verdict === "changes_requested"
-    ? parsed.verdict
-    : "changes_requested";
-  const summary = typeof parsed.summary === "string" && parsed.summary.trim()
-    ? parsed.summary.trim()
-    : "评审输出缺少有效 summary。";
-  const findings = Array.isArray(parsed.findings)
-    ? parsed.findings.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean)
-    : [];
-  return { ok: true, verdict, summary, findings };
-}
-
 export interface AutoEvolutionImplementerFeedback {
   kind: "verify_failed" | "review_changes_requested";
   round: number;
@@ -197,6 +104,9 @@ export interface AutoEvolutionReviewerContext {
   round: number;
   maxRevisions: number;
   previousFindings?: string[];
+  /** True on the single allowed same-patch protocol re-submission retry (does not consume code revision rounds). */
+  protocolRetry?: boolean;
+  protocolErrorDetail?: string;
 }
 
 export interface AutoEvolutionReviewerOptions {
@@ -209,6 +119,13 @@ export interface AutoEvolutionReviewerResult {
   verdict: "approved" | "changes_requested";
   summary: string;
   findings?: string[];
+  structuredFindings?: StructuredReviewFinding[];
+  protocolError?: boolean;
+  protocolErrorCode?: string;
+  headSha?: string | null;
+  patchSha256?: string | null;
+  readonlyBoundaryVerified?: boolean;
+  reviewAttemptId?: string | null;
   workSessionId?: string;
   outcomeKind?: ExecutionOutcomeKind;
   blockReason?: ExecutionBlockReason | null;
@@ -245,7 +162,7 @@ export interface DirectEvolutionStartResult extends DirectEvolutionPipelineResul
 export interface AutoEvolutionOutcomeEvent {
   proposal: SelfEvolutionProposal;
   mode: "auto_dream" | "direct";
-  outcome: "awaiting_approval" | "rejected" | "failed";
+  outcome: "awaiting_approval" | "needs_attention" | "rejected" | "failed";
   summary: string;
   detail?: string;
   sessionId: string;
@@ -276,9 +193,97 @@ export interface AutoEvolutionRunnerDeps {
   onEvolutionOutcome?: (event: AutoEvolutionOutcomeEvent) => void;
   /** Max bounded self-repair rounds when `verifyWorktree` fails on a path-fence-valid change (default 1). */
   maxVerifyRepairs?: number;
-  /** Max bounded revision rounds when cross-review returns concrete `changes_requested` findings (default 2). */
+  /** Max bounded revision rounds when cross-review returns concrete `blocker` findings (default 2). */
   maxReviewRevisions?: number;
   now?: () => Date;
+}
+
+function isCancelledAttempt(result: { outcomeKind?: ExecutionOutcomeKind; attemptStatus?: string | null }): boolean {
+  return result.outcomeKind === "cancelled" || result.attemptStatus === "cancelled" || result.attemptStatus === "superseded";
+}
+
+interface ClassifiedReviewGate {
+  approvalBlocked: boolean;
+  cancelled: boolean;
+  protocolError: boolean;
+  executionFailed: boolean;
+  approved: boolean;
+  actionableRevision: boolean;
+  advisories: StructuredReviewFinding[];
+  blockerLines: string[];
+  spanStatus: "ok" | "error" | "aborted";
+  spanErrorCode: string | null;
+}
+
+/**
+ * Single authoritative review gate shared by BOTH pipeline transitions and trace span status:
+ * - `approval_required` pauses & preserves workspace (never treated as review failure).
+ * - `protocolError` triggers at most 1 same-patch retry, then `needs_attention` (never masquerades as code findings).
+ * - Structured findings + verified readonly/patch provenance are strictly required: host deterministically
+ *   computes `approved = blockers.length === 0` (`advisory` never blocks!).
+ */
+function classifyReviewGate(
+  review: AutoEvolutionReviewerResult,
+  expectedPatch?: { headSha?: string | null; patchSha256?: string | null },
+): ClassifiedReviewGate {
+  const approvalBlocked = review.outcomeKind === "blocked" && review.blockReason === "approval_required";
+  const cancelled = isCancelledAttempt(review);
+  const parsed = validateStructuredReviewReport({
+    version: 1, summary: review.summary, findings: review.structuredFindings,
+  }, { requireFile: true });
+  const incomplete = (review.outcomeKind !== undefined && review.outcomeKind !== "succeeded")
+    || (review.attemptStatus != null && review.attemptStatus !== "completed")
+    || (review.workSessionStatus != null && review.workSessionStatus !== "completed");
+  const protocolError = !approvalBlocked && !cancelled && !incomplete
+    && (review.protocolError === true || (review.ok === true && !parsed.ok));
+  const executionFailed = !approvalBlocked && !cancelled && !protocolError && (
+    incomplete || review.ok !== true || !parsed.ok
+    || review.readonlyBoundaryVerified !== true
+    || !review.workSessionId?.trim() || !review.reviewAttemptId?.trim()
+    || !review.headSha || review.headSha !== expectedPatch?.headSha
+    || !review.patchSha256 || review.patchSha256 !== expectedPatch?.patchSha256
+  );
+  const structured = parsed.ok ? parsed.report.findings : [];
+  const blockers = structured.filter((f) => f.severity === "blocker");
+  const advisories = structured.filter((f) => f.severity === "advisory");
+  const blockerLines = blockers.map(formatStructuredFindingLine);
+  const valid = !approvalBlocked && !cancelled && !protocolError && !executionFailed;
+  const approved = valid && blockers.length === 0;
+  const actionableRevision = valid && blockers.length > 0;
+
+  let spanStatus: "ok" | "error" | "aborted" = "ok";
+  let spanErrorCode: string | null = null;
+  if (approvalBlocked) {
+    spanStatus = "aborted";
+    spanErrorCode = "evolution_review_awaiting_approval";
+  } else if (cancelled) {
+    spanStatus = "aborted";
+    spanErrorCode = "evolution_review_aborted";
+  } else if (protocolError) {
+    spanStatus = "error";
+    spanErrorCode = "evolution_review_protocol_error";
+  } else if (executionFailed) {
+    spanStatus = "error";
+    spanErrorCode = "evolution_review_failed";
+  } else if (!approved) {
+    spanStatus = "error";
+    spanErrorCode = review.verdict === "approved"
+      ? "evolution_review_invalid_approval"
+      : "evolution_review_changes_requested";
+  }
+
+  return {
+    approvalBlocked,
+    cancelled,
+    protocolError,
+    executionFailed,
+    approved,
+    actionableRevision,
+    advisories,
+    blockerLines,
+    spanStatus,
+    spanErrorCode,
+  };
 }
 
 const DEFAULT_STATE: AutoEvolutionState = {
@@ -438,7 +443,13 @@ export class AutoEvolutionRunner {
     previousPatchIdentity?: { headSha: string | null; patchSha256: string | null } | null;
   }): Promise<
     | { ok: true; verified: SelfEvolutionProposal }
-    | { ok: false; stage: "implement" | "verify" | "no_change" | "blocked_approval"; reason: string; pendingApprovalId?: string | null }
+    | {
+        ok: false;
+        stage: "implement" | "verify" | "path_fence" | "no_change" | "blocked_approval";
+        reason: string;
+        pendingApprovalId?: string | null;
+        cancelled?: boolean;
+      }
   > {
     const { proposal, worktreePath, sessionId, evoTraceId, evoRootSpanId, ignoreBackgroundPause } = params;
     const prefix = params.phasePrefix ?? "";
@@ -449,8 +460,10 @@ export class AutoEvolutionRunner {
         ...(params.initialFeedback ? { feedback: params.initialFeedback } : {}),
       }),
     );
-    if (!impl.ok) {
-      // B6: When background execution paused awaiting human Inbox approval, preserve worktree, branch & approval!
+    if (impl.outcomeKind === "no_change") {
+      return { ok: false, stage: "no_change", reason: impl.error || "实现未交付有效改动。" };
+    }
+    if (!impl.ok || (impl.outcomeKind && impl.outcomeKind !== "succeeded") || isCancelledAttempt(impl)) {
       if (impl.outcomeKind === "blocked" && impl.blockReason === "approval_required") {
         return {
           ok: false,
@@ -459,14 +472,19 @@ export class AutoEvolutionRunner {
           pendingApprovalId: impl.pendingApprovalId ?? null,
         };
       }
-      return { ok: false, stage: "implement", reason: impl.error || "Implementer failed." };
+      return { ok: false, stage: "implement", reason: impl.error || "Implementer failed.", cancelled: isCancelledAttempt(impl) };
     }
 
     // Safely auto-commit clean, path-fence-verified edits if the implementer forgot `git commit`.
-    this.selfEvolution.commitIsolatedWorktreeChangesIfSafe?.(proposal.id);
-
+    const autoCommit = this.selfEvolution.commitIsolatedWorktreeChangesIfSafe(proposal.id);
+    if (autoCommit.blockedReason) {
+      return { ok: false, stage: autoCommit.pathFenceBlocked ? "path_fence" : "implement", reason: autoCommit.blockedReason };
+    }
+    if (!autoCommit.changedFiles.length) {
+      return { ok: false, stage: "no_change", reason: "当前工作树相对基线没有有效改动，已停止验证与评审。" };
+    }
     // Short-circuit no-op revision rounds BEFORE burning another verify + independent review on identical code.
-    if (params.previousPatchIdentity && typeof this.selfEvolution.getWorktreePatchIdentity === "function") {
+    if (params.previousPatchIdentity) {
       const afterIdentity = this.selfEvolution.getWorktreePatchIdentity(proposal.id);
       const prevHead = params.previousPatchIdentity.headSha;
       const prevPatch = params.previousPatchIdentity.patchSha256;
@@ -476,7 +494,7 @@ export class AutoEvolutionRunner {
         return {
           ok: false,
           stage: "no_change",
-          reason: `修订轮次未产生新的有效代码改动（HEAD=${afterIdentity.headSha.slice(0, 8)}，补丁指纹未变），已短路终止，未重复验证与复审。`,
+          reason: `修订轮次未产生新的有效代码改动（HEAD=${afterIdentity.headSha.slice(0, 8)}，补丁指纹未变），已短路终止并保留已有验证与分支。`,
         };
       }
     }
@@ -515,7 +533,7 @@ export class AutoEvolutionRunner {
           reason: `${verified.failureReason || "Evolution verification failed."}（自动修复第 ${repairRound} 轮异常：${errMsg}）`,
         };
       }
-      if (!repairImpl.ok) {
+      if (!repairImpl.ok || (repairImpl.outcomeKind && repairImpl.outcomeKind !== "succeeded") || isCancelledAttempt(repairImpl)) {
         if (repairImpl.outcomeKind === "blocked" && repairImpl.blockReason === "approval_required") {
           return {
             ok: false,
@@ -528,9 +546,18 @@ export class AutoEvolutionRunner {
           ok: false,
           stage: "verify",
           reason: `${verified.failureReason || "Evolution verification failed."}（自动修复第 ${repairRound} 轮未完成：${repairImpl.error || "unknown"}）`,
+          cancelled: isCancelledAttempt(repairImpl),
         };
       }
-      this.selfEvolution.commitIsolatedWorktreeChangesIfSafe?.(proposal.id);
+      const repairAutoCommit = this.selfEvolution.commitIsolatedWorktreeChangesIfSafe(proposal.id);
+      if (repairAutoCommit.blockedReason) {
+        return { ok: false, stage: repairAutoCommit.pathFenceBlocked ? "path_fence" : "verify", reason: repairAutoCommit.blockedReason };
+      }
+      const repaired = this.selfEvolution.getWorktreePatchIdentity(proposal.id);
+      if (repaired && !repaired.hasUncommittedChanges
+        && (repaired.headSha === verified.headSha || repaired.patchSha256 === verified.patchSha256)) {
+        return { ok: false, stage: "verify", reason: "验证修复未产生有效改动，已保留上次验证结果。" };
+      }
       verified = await this.runEvolutionPhase(
         evoTraceId,
         evoRootSpanId,
@@ -542,27 +569,56 @@ export class AutoEvolutionRunner {
     }
 
     if (verified.status !== "reviewing" || !verified.verifyPassed) {
-      return { ok: false, stage: "verify", reason: verified.failureReason || "Evolution verification failed." };
+      const hitHardFence = !verified.pathFencePassed && verified.pathFenceViolations.length > 0;
+      return {
+        ok: false,
+        stage: hitHardFence ? "path_fence" : "verify",
+        reason: verified.failureReason || "Evolution verification failed.",
+      };
     }
     return { ok: true, verified };
   }
 
-  private isActionableReviewRevision(review: AutoEvolutionReviewerResult): boolean {
-    if (review.ok === false || review.outcomeKind === "cancelled") return false;
-    if (review.verdict !== "changes_requested") return false;
-    const findings = review.findings ?? [];
-    if (findings.some((f) => f === "malformed_review_output" || f === "review_session_not_completed")) {
-      return false;
-    }
-    return findings.length > 0 || Boolean(review.summary?.trim());
-  }
+  private async runReviewWithSingleProtocolRetry(params: {
+    proposal: SelfEvolutionProposal;
+    worktreePath: string;
+    sessionId: string;
+    evoTraceId: string | null;
+    evoRootSpanId: string | null;
+    ignoreBackgroundPause: boolean;
+    phaseName: string;
+    round: number;
+    previousFindings?: string[];
+  }): Promise<{ review: AutoEvolutionReviewerResult; gate: ClassifiedReviewGate }> {
+    const runOnce = (protocolRetry: boolean, protocolErrorDetail?: string) =>
+      this.runEvolutionPhase(
+        params.evoTraceId,
+        params.evoRootSpanId,
+        protocolRetry ? `${params.phaseName}_protocol_retry` : params.phaseName,
+        params.proposal.id,
+        params.sessionId,
+        () =>
+          this.reviewerRunner(params.proposal, params.worktreePath, {
+            ...(params.ignoreBackgroundPause ? { ignoreBackgroundPause: true } : {}),
+            reviewContext: {
+              round: params.round,
+              maxRevisions: this.maxReviewRevisions,
+              ...(params.previousFindings?.length ? { previousFindings: params.previousFindings } : {}),
+              ...(protocolRetry ? { protocolRetry: true, protocolErrorDetail } : {}),
+            },
+          }),
+      );
 
-  private isReviewApprovalAllowed(review: AutoEvolutionReviewerResult): boolean {
-    if (review.ok === false) return false;
-    if (review.outcomeKind && review.outcomeKind !== "succeeded") return false;
-    if (review.verdict !== "approved") return false;
-    if (typeof review.summary !== "string" || !review.summary.trim()) return false;
-    return !review.findings || review.findings.length === 0;
+    const expectedPatch = { headSha: params.proposal.headSha, patchSha256: params.proposal.patchSha256 };
+    let review = await runOnce(false);
+    let gate = classifyReviewGate(review, expectedPatch);
+    // Plan §3.14: Allow exactly 1 same-patch re-submission on structured protocol failure without
+    // burning a code revision round.
+    if (gate.protocolError) {
+      review = await runOnce(true, review.protocolErrorCode || "malformed_review_output");
+      gate = classifyReviewGate(review, expectedPatch);
+    }
+    return { review, gate };
   }
 
   private shouldRunDecisionPointEval(proposal: SelfEvolutionProposal): boolean {
@@ -589,7 +645,6 @@ export class AutoEvolutionRunner {
     try {
       this.onEvolutionOutcome(event);
     } catch (err) {
-      // Outcome notification callbacks must never break evolution cleanup.
       void err;
     }
   }
@@ -625,29 +680,33 @@ export class AutoEvolutionRunner {
         this.traceStore.addRef(traceId, phaseSpanId, "task", maybeWorkId);
       }
 
-      // Classify normal-return business outcomes honestly so failed/cancelled phases never stamp `ok`.
       let spanStatus: "ok" | "error" | "aborted" = "ok";
       let spanErrorCode: string | null = null;
       const outcomeKind = typeof resultObj?.outcomeKind === "string" ? resultObj.outcomeKind : null;
+      const blockReason = typeof resultObj?.blockReason === "string" ? resultObj.blockReason : null;
       const attemptStatus = typeof resultObj?.attemptStatus === "string" ? resultObj.attemptStatus : null;
       const isCancelled = outcomeKind === "cancelled" || attemptStatus === "cancelled" || attemptStatus === "superseded";
+      const isReviewPhase = /(?:^|_)review(?:_revision_\d+)?(?:_protocol_retry)?$/.test(phaseName);
 
-      if (resultObj?.ok === false) {
-        spanStatus = isCancelled ? "aborted" : "error";
-        spanErrorCode = isCancelled ? `evolution_${phaseName}_aborted` : `evolution_${phaseName}_failed`;
+      if (isReviewPhase && resultObj && "verdict" in resultObj) {
+        const curProp = this.selfEvolution.getProposal(proposalId);
+        const gate = classifyReviewGate(
+          resultObj as unknown as AutoEvolutionReviewerResult,
+          curProp ? { headSha: curProp.headSha, patchSha256: curProp.patchSha256 } : undefined,
+        );
+        spanStatus = gate.spanStatus;
+        spanErrorCode = gate.spanErrorCode;
+      } else if (resultObj?.ok === false || isCancelled || (outcomeKind && outcomeKind !== "succeeded")) {
+        if (outcomeKind === "blocked" && blockReason === "approval_required") {
+          spanStatus = "aborted";
+          spanErrorCode = `evolution_${phaseName}_awaiting_approval`;
+        } else {
+          spanStatus = isCancelled ? "aborted" : "error";
+          spanErrorCode = isCancelled ? `evolution_${phaseName}_aborted` : `evolution_${phaseName}_failed`;
+        }
       } else if (/(?:^|_)verify(?:_retry_\d+)?$/.test(phaseName) && resultObj && "verifyPassed" in resultObj && resultObj.verifyPassed !== true) {
         spanStatus = "error";
         spanErrorCode = "evolution_verify_failed";
-      } else if (/(?:^|_)review(?:_revision_\d+)?$/.test(phaseName) && resultObj && "verdict" in resultObj) {
-        if (isCancelled) {
-          spanStatus = "aborted";
-          spanErrorCode = "evolution_review_aborted";
-        } else if (!this.isReviewApprovalAllowed(resultObj as unknown as AutoEvolutionReviewerResult)) {
-          spanStatus = "error";
-          spanErrorCode = resultObj.verdict === "approved"
-            ? "evolution_review_invalid_approval"
-            : "evolution_review_changes_requested";
-        }
       }
 
       this.traceStore.finishSpan({
@@ -673,6 +732,368 @@ export class AutoEvolutionRunner {
         summaryPatch: { error: msg.slice(0, 240) },
       });
       throw err;
+    }
+  }
+
+  /**
+   * Single unified self-evolution execution pipeline shared by BOTH direct user-triggered runs
+   * and automated Dreaming runs:
+   * prepare -> implement (+verify/repair) -> independent readonly structured review (+1 protocol retry)
+   * -> bounded blocker-only revision with headSha/patchSha256 no-change short-circuit
+   * -> Inbox approval OR `needs_attention` (preserving verified worktree/branch/patch).
+   * Only confirmed red-line violations or empty pre-edit failures destroy the worktree (`rejected`, `actor: "system"`).
+   */
+  private async runProposalPipeline(params: {
+    mode: "direct" | "auto_dream";
+    proposal: SelfEvolutionProposal;
+    sessionId: string;
+    ignoreBackgroundPause: boolean;
+    parentTrace?: {
+      traceId?: string | null;
+      spanId?: string | null;
+      relation: "task_followup" | "derived_from";
+      metadata?: Record<string, unknown>;
+    };
+  }): Promise<{
+    proposal: SelfEvolutionProposal;
+    outcome: "awaiting_approval" | "needs_attention" | "paused_approval" | "rejected" | "failed";
+    summary: string;
+    error?: string;
+  }> {
+    const { mode, proposal, sessionId, ignoreBackgroundPause } = params;
+    const modeLabel = mode === "direct" ? "主动自进化" : "自动演进";
+    const noticePrefix = mode === "direct" ? "direct_evo" : "auto_evo";
+
+    let summary = "";
+    const evoTraceId = this.traceStore ? newTraceId() : null;
+    const evoRootSpanId = this.traceStore ? newSpanId() : null;
+    let traceOutcome: "ok" | "error" | "aborted" = "error";
+    let traceErrorCode: string | null = null;
+
+    if (this.traceStore && evoTraceId && evoRootSpanId) {
+      this.traceStore.startRun({ traceId: evoTraceId, rootKind: "self_evolution", sessionId, taskId: proposal.id });
+      this.traceStore.startSpan({
+        spanId: evoRootSpanId,
+        traceId: evoTraceId,
+        kind: "self_evolution",
+        name: mode === "direct" ? "evolution.direct_pipeline" : "evolution.auto_dream_pipeline",
+        status: "running",
+        sessionId,
+        taskId: proposal.id,
+        summary: {
+          mode,
+          proposalId: proposal.id,
+          category: proposal.category,
+          implementerAgentId: proposal.implementerAgentId ?? null,
+          reviewerAgentId: proposal.reviewerAgentId ?? null,
+          ...(params.parentTrace?.metadata ?? {}),
+        },
+      });
+      this.traceStore.addRef(evoTraceId, evoRootSpanId, "task", proposal.id);
+      if (params.parentTrace?.traceId && isValidTraceId(params.parentTrace.traceId) && params.parentTrace.traceId !== evoTraceId) {
+        this.traceStore.addLink({
+          fromTraceId: params.parentTrace.traceId,
+          toTraceId: evoTraceId,
+          ...(params.parentTrace.spanId ? { fromSpanId: params.parentTrace.spanId } : {}),
+          toSpanId: evoRootSpanId,
+          relation: params.parentTrace.relation,
+          metadata: { proposalId: proposal.id, ...(params.parentTrace.metadata ?? {}) },
+        });
+      }
+    }
+
+    const parkForApproval = (
+      preservedFallback: SelfEvolutionProposal,
+      stageLabel: string,
+      pendingApprovalId: string | null | undefined,
+      reason: string,
+    ) => {
+      const fence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
+      if (!fence.allowed) return rejectFence(fence);
+      traceOutcome = "aborted";
+      traceErrorCode = "evolution_awaiting_permission_approval";
+      const preserved = this.selfEvolution.getProposal(proposal.id) ?? preservedFallback;
+      summary = `${modeLabel}${stageLabel}暂停等待人工审批（${pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${reason}`;
+      this.dreamingService.enqueueTailNotice({ id: `${noticePrefix}_blocked_${proposal.id}`, source: "evolution", text: summary });
+      return { proposal: preserved, outcome: "paused_approval" as const, summary };
+    };
+
+    const parkNeedsAttention = (
+      code: Parameters<SelfEvolutionService["markNeedsAttention"]>[1]["code"],
+      errorCode: string,
+      reason: string,
+      summaryPrefix: string,
+      desiredTraceOutcome: "error" | "aborted" = "error",
+    ) => {
+      traceOutcome = desiredTraceOutcome;
+      traceErrorCode = errorCode;
+      const marked = this.selfEvolution.markNeedsAttention(proposal.id, { code, reason, actor: "system" });
+      const patchHint = marked.recoveryPatchPath ? `（已保留分支 ${marked.branchName ?? ""} 与补丁 ${marked.recoveryPatchPath}）` : "";
+      summary = `${summaryPrefix}：${reason}${patchHint}`;
+      this.dreamingService.enqueueTailNotice({
+        id: `${noticePrefix}_attention_${proposal.id}`,
+        source: "evolution",
+        text: `${modeLabel} ${proposal.id} 需人工介入（${code}），已保留分支与补丁：${reason}`,
+      });
+      this.notifyOutcome({
+        proposal: marked,
+        mode,
+        outcome: "needs_attention",
+        summary,
+        detail: reason,
+        sessionId,
+      });
+      return { proposal: marked, outcome: "needs_attention" as const, summary, error: reason };
+    };
+
+    const rejectHard = (errorCode: string, reason: string, summaryPrefix: string, notifyAs: "rejected" | "failed", cancelled = false) => {
+      traceOutcome = cancelled ? "aborted" : "error";
+      traceErrorCode = errorCode;
+      const rejected = this.selfEvolution.rejectProposal(proposal.id, reason, { actor: "system" });
+      const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
+      summary = `${summaryPrefix}：${reason}${patchHint}`;
+      this.dreamingService.enqueueTailNotice({
+        id: `${noticePrefix}_failed_${proposal.id}`,
+        source: "evolution",
+        text: `${modeLabel} ${proposal.id} ${summaryPrefix}：${reason}`,
+      });
+      this.notifyOutcome({
+        proposal: rejected,
+        mode,
+        outcome: notifyAs,
+        summary,
+        detail: reason,
+        sessionId,
+      });
+      return { proposal: rejected, outcome: notifyAs, summary, error: reason };
+    };
+
+    const rejectFence = (fence: ReturnType<SelfEvolutionService["inspectWorktreePathFence"]>) => {
+      const paths = fence.violations.map((v) => `${v.rawPath} [${v.code}]`).join(", ");
+      return rejectHard("evolution_path_fence_blocked", `Evolution red-line path fence violated: ${paths}`, `${modeLabel}触发红线围栏已驳回`, "rejected");
+    };
+
+    try {
+      const prepared = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "prepare_worktree", proposal.id, sessionId, () =>
+        this.selfEvolution.prepareWorktree(proposal.id),
+      );
+      const firstPass = await this.runImplementAndVerifyWithRepair({
+        proposal: prepared,
+        worktreePath: prepared.worktreePath!,
+        sessionId,
+        evoTraceId,
+        evoRootSpanId,
+        ignoreBackgroundPause,
+      });
+      if (!firstPass.ok) {
+        if (firstPass.stage === "blocked_approval") {
+          return parkForApproval(prepared, "", firstPass.pendingApprovalId, firstPass.reason);
+        }
+        if (firstPass.stage === "no_change") {
+          return parkNeedsAttention("no_change", "evolution_no_change", firstPass.reason, `${modeLabel}无有效改动`);
+        }
+        if (firstPass.stage === "path_fence") {
+          return rejectHard("evolution_path_fence_blocked", firstPass.reason, `${modeLabel}触发红线围栏已驳回`, "rejected");
+        }
+        const fenceCheck = this.selfEvolution.inspectWorktreePathFence(proposal.id);
+        if (!fenceCheck.allowed) return rejectFence(fenceCheck);
+        if (fenceCheck.hasChanges) {
+          // Preserve non-empty path-fence-valid worktree edits in `needs_attention` instead of destroying work!
+          this.selfEvolution.commitIsolatedWorktreeChangesIfSafe(proposal.id);
+          return parkNeedsAttention(
+            firstPass.stage === "verify" ? "verify_failed" : "implement_failed",
+            firstPass.cancelled ? "evolution_implement_aborted" : firstPass.stage === "verify" ? "evolution_verify_failed" : "evolution_implement_failed",
+            firstPass.reason,
+            firstPass.stage === "verify" ? `${modeLabel}验证未通过（已保留工作树）` : `${modeLabel}实现中断（已保留工作树改动）`,
+            firstPass.cancelled ? "aborted" : "error",
+          );
+        }
+        return rejectHard(
+          firstPass.cancelled ? "evolution_implement_aborted" : firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed",
+          firstPass.reason,
+          firstPass.stage === "implement" ? `${modeLabel}实现失败` : `${modeLabel}验证失败`,
+          "failed",
+          firstPass.cancelled,
+        );
+      }
+
+      let currentVerified = firstPass.verified;
+      let revisionRound = 0;
+      let previousFindings: string[] | undefined;
+
+      while (true) {
+        const dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
+        const reviewPhaseName = revisionRound === 0 ? "review" : `review_revision_${revisionRound}`;
+        const { review, gate } = await this.runReviewWithSingleProtocolRetry({
+          proposal: currentVerified,
+          worktreePath: currentVerified.worktreePath!,
+          sessionId,
+          evoTraceId,
+          evoRootSpanId,
+          ignoreBackgroundPause,
+          phaseName: reviewPhaseName,
+          round: revisionRound + 1,
+          previousFindings,
+        });
+
+        if (gate.approvalBlocked) {
+          return parkForApproval(currentVerified, revisionRound === 0 ? "独立评审" : "复审", review.pendingApprovalId, review.summary);
+        }
+        if (gate.protocolError) {
+          return parkNeedsAttention(
+            "review_protocol_error",
+            "evolution_review_protocol_error",
+            `独立评审结构化输出校验失败（同补丁重试 1 次后仍未通过）：${review.summary || review.protocolErrorCode || "malformed_review_output"}`,
+            `${modeLabel}评审协议异常（已保留验证分支）`,
+          );
+        }
+        if (gate.cancelled || gate.executionFailed) {
+          return parkNeedsAttention(
+            "review_incomplete",
+            gate.cancelled ? "evolution_review_aborted" : "evolution_review_failed",
+            review.summary || "独立评审未能正常完成或缺少完整来源校验。",
+            `${modeLabel}评审未完成（已保留验证分支）`,
+            gate.cancelled ? "aborted" : "error",
+          );
+        }
+
+        const advisoryNote = gate.approved && gate.advisories.length > 0
+          ? `（附 ${gate.advisories.length} 条非阻塞建议）`
+          : "";
+        const reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
+          reviewerAgentId: proposal.reviewerAgentId!,
+          verdict: gate.approved ? "approved" : "changes_requested",
+          summary: review.summary,
+          decisionPointSummary: dpEval?.summary,
+          structuredFindings: review.structuredFindings,
+          headSha: review.headSha,
+          patchSha256: review.patchSha256,
+          readonlyBoundaryVerified: review.readonlyBoundaryVerified,
+          reviewAttemptId: review.reviewAttemptId ?? null,
+          workSessionId: review.workSessionId,
+        });
+
+        if (gate.approved) {
+          const approved = this.selfEvolution.requestMergeApproval(proposal.id, sessionId).proposal;
+          traceOutcome = "ok";
+          summary = `提案 ${proposal.id} 已通过独立评审${advisoryNote}，进入人工 Inbox 审批。`;
+          this.dreamingService.enqueueTailNotice({ id: `${noticePrefix}_approval_${proposal.id}`, source: "evolution", text: summary });
+          this.notifyOutcome({
+            proposal: approved,
+            mode,
+            outcome: "awaiting_approval",
+            summary,
+            detail: reviewed.crossReview?.summary,
+            sessionId,
+          });
+          return { proposal: approved, outcome: "awaiting_approval", summary };
+        }
+
+        if (!gate.actionableRevision || revisionRound >= this.maxReviewRevisions) {
+          const blockerSummary = gate.blockerLines.slice(0, 3).join("；") || reviewed.crossReview?.summary || "独立评审仍有未解决阻塞项";
+          return parkNeedsAttention(
+            "revision_cap_reached",
+            "evolution_review_changes_requested",
+            `独立评审阻塞项在 ${revisionRound} 轮修订后仍未收敛：${blockerSummary}`,
+            `${modeLabel}达到修订上限（已保留验证分支与补丁）`,
+          );
+        }
+
+        revisionRound += 1;
+        // A1: Feed strictly ONLY `gate.blockerLines` (never raw `review.summary` or advisories) into revision!
+        previousFindings = [...gate.blockerLines];
+        const reviewDetails = previousFindings.map((f, idx) => `${idx + 1}. ${f}`).join("\n");
+
+        const revPass = await this.runImplementAndVerifyWithRepair({
+          proposal: reviewed,
+          worktreePath: currentVerified.worktreePath!,
+          sessionId,
+          evoTraceId,
+          evoRootSpanId,
+          ignoreBackgroundPause,
+          initialFeedback: { kind: "review_changes_requested", round: revisionRound, details: reviewDetails },
+          phasePrefix: `revision_${revisionRound}_`,
+          previousPatchIdentity: { headSha: currentVerified.headSha, patchSha256: currentVerified.patchSha256 },
+        });
+        if (!revPass.ok) {
+          if (revPass.stage === "blocked_approval") {
+            return parkForApproval(reviewed, "修订", revPass.pendingApprovalId, revPass.reason);
+          }
+          if (revPass.stage === "path_fence") {
+            return rejectHard("evolution_path_fence_blocked", revPass.reason, `${modeLabel}修订触发红线围栏已驳回`, "rejected");
+          }
+          if (revPass.stage === "no_change") {
+            return parkNeedsAttention(
+              "revision_no_change",
+              "evolution_revision_no_change",
+              revPass.reason,
+              `${modeLabel}修订无有效代码变化（已短路并保留原分支）`,
+            );
+          }
+          return parkNeedsAttention(
+            revPass.stage === "verify" ? "verify_failed" : "implement_failed",
+            revPass.cancelled ? "evolution_implement_aborted" : revPass.stage === "verify" ? "evolution_verify_failed" : "evolution_implement_failed",
+            revPass.reason,
+            `${modeLabel}按评审修订未完成（已保留工作树与补丁）`,
+            revPass.cancelled ? "aborted" : "error",
+          );
+        }
+        currentVerified = revPass.verified;
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      traceOutcome = "error";
+      traceErrorCode = "evolution_exception";
+      let latest = proposal;
+      try {
+        const current = this.selfEvolution.getProposal(proposal.id);
+        if (current?.status === "awaiting_approval") {
+          traceOutcome = "ok";
+          traceErrorCode = null;
+          return { proposal: current, outcome: "awaiting_approval", summary };
+        }
+        if (current?.status === "rejected" || current?.status === "applied") {
+          return { proposal: current, outcome: "failed", summary: message, error: message };
+        }
+        const excFence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
+        if (!excFence.allowed) return rejectFence(excFence);
+        if (excFence.hasChanges) {
+          latest = this.selfEvolution.markNeedsAttention(proposal.id, { code: "implement_failed", reason: message, actor: "system" });
+        } else {
+          latest = this.selfEvolution.rejectProposal(proposal.id, message, { actor: "system" });
+        }
+      } catch (cleanupError) {
+        void cleanupError;
+        latest = this.selfEvolution.getProposal(proposal.id) ?? proposal;
+      }
+      summary = `${modeLabel}异常中止：${message}`;
+      this.dreamingService.enqueueTailNotice({ id: `${noticePrefix}_error_${proposal.id}`, source: "evolution", text: summary });
+      this.notifyOutcome({
+        proposal: latest,
+        mode,
+        outcome: latest.status === "needs_attention" ? "needs_attention" : "failed",
+        summary,
+        detail: message,
+        sessionId,
+      });
+      return {
+        proposal: latest,
+        outcome: latest.status === "needs_attention" ? "needs_attention" : "failed",
+        summary,
+        error: message,
+      };
+    } finally {
+      if (this.traceStore && evoTraceId && evoRootSpanId) {
+        const spanStatus: "ok" | "error" | "aborted" = traceOutcome;
+        this.traceStore.finishSpan({
+          spanId: evoRootSpanId,
+          traceId: evoTraceId,
+          status: spanStatus,
+          errorCode: traceErrorCode,
+          summaryPatch: { proposalId: proposal.id, summary: summary.slice(0, 240) },
+        });
+        this.traceStore.finishRun(evoTraceId, spanStatus);
+      }
     }
   }
 
@@ -804,7 +1225,27 @@ export class AutoEvolutionRunner {
       eventType: "evolution.direct_run_started", actor: "user", dataClass: "public", sessionId,
       payload: { proposalId: proposal.id, implementerAgentId: pair.implementerAgentId, reviewerAgentId: pair.reviewerAgentId },
     });
-    const completion = this.executeDirectPipeline(proposal, sessionId, parentTrace?.traceId, parentTrace?.spanId).finally(() => {
+    const completion = this.runProposalPipeline({
+      mode: "direct",
+      proposal,
+      sessionId,
+      ignoreBackgroundPause: true,
+      parentTrace: parentTrace ? { traceId: parentTrace.traceId, spanId: parentTrace.spanId, relation: "task_followup" } : undefined,
+    }).then((res): DirectEvolutionPipelineResult => {
+      try {
+        const state = parseState(this.db.getState(AUTO_EVOLUTION_STATE_KEY), this.now());
+        const next = pruneState({ ...state, lastRunAt: this.now().toISOString(), lastSummary: res.summary }, this.now());
+        this.db.setState(AUTO_EVOLUTION_STATE_KEY, JSON.stringify(next));
+      } catch (stateErr) {
+        void stateErr;
+      }
+      return {
+        started: true,
+        proposal: res.proposal,
+        message: res.summary,
+        ...(res.error ? { error: res.error } : {}),
+      };
+    }).finally(() => {
       this.inFlight = false;
       const finishedAt = this.now().toISOString();
       try {
@@ -813,7 +1254,6 @@ export class AutoEvolutionRunner {
           payload: { proposalId: proposal.id, startedAt, finishedAt },
         });
       } catch (auditErr) {
-        // Ignore audit write failure if database closed during shutdown.
         void auditErr;
       }
     });
@@ -838,11 +1278,11 @@ export class AutoEvolutionRunner {
         error: `Self-evolution proposal not found: ${proposalId}`,
       };
     }
-    if (source.status !== "rejected" && source.status !== "failed") {
+    if (source.status !== "rejected" && source.status !== "failed" && source.status !== "needs_attention") {
       return {
         started: false,
         skippedReason: "invalid_proposal_state",
-        error: `Proposal '${source.id}' has status '${source.status}'; only 'rejected' or 'failed' proposals can be retried.`,
+        error: `Proposal '${source.id}' has status '${source.status}'; only 'rejected', 'failed', or 'needs_attention' proposals can be retried.`,
       };
     }
 
@@ -900,227 +1340,6 @@ export class AutoEvolutionRunner {
     });
   }
 
-  private async executeDirectPipeline(
-    proposal: SelfEvolutionProposal,
-    sessionId: string,
-    parentTraceId?: string,
-    parentSpanId?: string,
-  ): Promise<DirectEvolutionPipelineResult> {
-    let summary = "";
-    const evoTraceId = this.traceStore ? newTraceId() : null;
-    const evoRootSpanId = this.traceStore ? newSpanId() : null;
-    let traceOutcome: "ok" | "error" = "error";
-    let traceErrorCode: string | null = null;
-    if (this.traceStore && evoTraceId && evoRootSpanId) {
-      this.traceStore.startRun({ traceId: evoTraceId, rootKind: "self_evolution", sessionId, taskId: proposal.id });
-      this.traceStore.startSpan({
-        spanId: evoRootSpanId,
-        traceId: evoTraceId,
-        kind: "self_evolution",
-        name: "evolution.direct_pipeline",
-        status: "running",
-        sessionId,
-        taskId: proposal.id,
-        summary: {
-          mode: "direct",
-          proposalId: proposal.id,
-          category: proposal.category,
-          implementerAgentId: proposal.implementerAgentId ?? null,
-          reviewerAgentId: proposal.reviewerAgentId ?? null,
-        },
-      });
-      if (parentTraceId && isValidTraceId(parentTraceId) && parentTraceId !== evoTraceId) {
-        this.traceStore.addLink({
-          fromTraceId: parentTraceId,
-          toTraceId: evoTraceId,
-          fromSpanId: parentSpanId ?? null,
-          toSpanId: evoRootSpanId,
-          relation: "task_followup",
-          metadata: { proposalId: proposal.id },
-        });
-      }
-    }
-
-    try {
-      const prepared = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "prepare_worktree", proposal.id, sessionId, () =>
-        this.selfEvolution.prepareWorktree(proposal.id),
-      );
-      const firstPass = await this.runImplementAndVerifyWithRepair({
-        proposal: prepared,
-        worktreePath: prepared.worktreePath!,
-        sessionId,
-        evoTraceId,
-        evoRootSpanId,
-        ignoreBackgroundPause: true,
-      });
-      if (!firstPass.ok) {
-        if (firstPass.stage === "blocked_approval") {
-          traceErrorCode = "evolution_awaiting_permission_approval";
-          const preserved = this.selfEvolution.getProposal(proposal.id) ?? prepared;
-          summary = `主动自进化暂停等待人工审批（${firstPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${firstPass.reason}`;
-          this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
-          return { started: true, proposal: preserved, message: summary };
-        }
-        traceErrorCode = firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
-        const rejected = this.selfEvolution.rejectProposal(proposal.id, firstPass.reason, { actor: "system" });
-        const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
-        summary = `${firstPass.stage === "implement" ? "主动自进化实现失败" : "主动自进化验证失败"}：${firstPass.reason}${patchHint}`;
-        this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-        this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: firstPass.reason, sessionId });
-        return { started: true, proposal: rejected, message: summary, error: firstPass.reason };
-      }
-
-      let currentVerified = firstPass.verified;
-      let dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
-      let review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, sessionId, () =>
-        this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
-          ignoreBackgroundPause: true,
-          reviewContext: { round: 1, maxRevisions: this.maxReviewRevisions },
-        }),
-      );
-      if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
-        traceErrorCode = "evolution_awaiting_permission_approval";
-        const preserved = this.selfEvolution.getProposal(proposal.id) ?? currentVerified;
-        summary = `主动自进化独立评审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
-        this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
-        return { started: true, proposal: preserved, message: summary };
-      }
-      let mergedReviewSummary = dpEval
-        ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
-        : (review.summary || "Malformed review output.");
-      let reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
-        reviewerAgentId: proposal.reviewerAgentId!, verdict: review.verdict, summary: mergedReviewSummary,
-        findings: review.findings, workSessionId: review.workSessionId,
-      });
-
-      let revisionRound = 0;
-      while (this.isActionableReviewRevision(review) && revisionRound < this.maxReviewRevisions) {
-        revisionRound += 1;
-        const previousFindings = [...(review.findings ?? [])];
-        const reviewDetails = [
-          review.summary,
-          ...previousFindings.map((f, idx) => `${idx + 1}. ${f}`),
-        ].filter(Boolean).join("\n");
-        const revPass = await this.runImplementAndVerifyWithRepair({
-          proposal: reviewed,
-          worktreePath: currentVerified.worktreePath!,
-          sessionId,
-          evoTraceId,
-          evoRootSpanId,
-          ignoreBackgroundPause: true,
-          initialFeedback: { kind: "review_changes_requested", round: revisionRound, details: reviewDetails },
-          phasePrefix: `revision_${revisionRound}_`,
-          previousPatchIdentity: { headSha: currentVerified.headSha, patchSha256: currentVerified.patchSha256 },
-        });
-        if (!revPass.ok) {
-          if (revPass.stage === "blocked_approval") {
-            traceErrorCode = "evolution_awaiting_permission_approval";
-            const preserved = this.selfEvolution.getProposal(proposal.id) ?? reviewed;
-            summary = `主动自进化修订暂停等待人工审批（${revPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${revPass.reason}`;
-            this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
-            return { started: true, proposal: preserved, message: summary };
-          }
-          traceErrorCode = revPass.stage === "no_change"
-            ? "evolution_revision_no_change"
-            : revPass.stage === "implement"
-              ? "evolution_implement_failed"
-              : "evolution_verify_failed";
-          const rejected = this.selfEvolution.rejectProposal(proposal.id, revPass.reason, { actor: "system" });
-          const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
-          summary = `主动自进化按评审修订失败：${revPass.reason}${patchHint}`;
-          this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-          this.notifyOutcome({ proposal: rejected, mode: "direct", outcome: "failed", summary, detail: revPass.reason, sessionId });
-          return { started: true, proposal: rejected, message: summary, error: revPass.reason };
-        }
-        currentVerified = revPass.verified;
-        dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
-        review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `review_revision_${revisionRound}`, proposal.id, sessionId, () =>
-          this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
-            ignoreBackgroundPause: true,
-            reviewContext: { round: revisionRound + 1, maxRevisions: this.maxReviewRevisions, previousFindings },
-          }),
-        );
-        if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
-          traceErrorCode = "evolution_awaiting_permission_approval";
-          const preserved = this.selfEvolution.getProposal(proposal.id) ?? currentVerified;
-          summary = `主动自进化复审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
-          this.dreamingService.enqueueTailNotice({ id: `direct_evo_blocked_${proposal.id}`, source: "evolution", text: summary });
-          return { started: true, proposal: preserved, message: summary };
-        }
-        mergedReviewSummary = dpEval
-          ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
-          : (review.summary || "Malformed review output.");
-        reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
-          reviewerAgentId: proposal.reviewerAgentId!, verdict: review.verdict, summary: mergedReviewSummary,
-          findings: review.findings, workSessionId: review.workSessionId,
-        });
-      }
-
-      if (this.isReviewApprovalAllowed(review)) {
-        const approved = this.selfEvolution.requestMergeApproval(proposal.id, sessionId).proposal;
-        traceOutcome = "ok";
-        summary = `提案 ${proposal.id} 已进入人工 Inbox 审批。`;
-        this.dreamingService.enqueueTailNotice({ id: `direct_evo_approval_${proposal.id}`, source: "evolution", text: summary });
-        this.notifyOutcome({
-          proposal: approved,
-          mode: "direct",
-          outcome: "awaiting_approval",
-          summary,
-          detail: reviewed.crossReview?.summary,
-          sessionId,
-        });
-        return { started: true, proposal: approved, message: summary };
-      }
-      const reviewSummary = (reviewed.crossReview?.findings ?? []).slice(0, 2).join("；") || reviewed.crossReview?.summary || "独立评审未通过";
-      traceErrorCode = "evolution_review_changes_requested";
-      const rejected = this.selfEvolution.rejectProposal(proposal.id, `独立评审要求修改：${reviewSummary}`, { actor: "system" });
-      summary = `提案 ${proposal.id} 被评审要求修改并已清理工作树。`;
-      this.dreamingService.enqueueTailNotice({ id: `direct_evo_changes_${proposal.id}`, source: "evolution", text: `主动自进化 ${proposal.id} 需要修改：${reviewSummary}` });
-      this.notifyOutcome({
-        proposal: rejected,
-        mode: "direct",
-        outcome: "rejected",
-        summary,
-        detail: `独立评审要求修改：${reviewSummary}`,
-        sessionId,
-      });
-      return { started: true, proposal: rejected, message: summary };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      traceErrorCode = "evolution_exception";
-      let latest = proposal;
-      try {
-        latest = this.selfEvolution.rejectProposal(proposal.id, message, { actor: "system" });
-      } catch (cleanupError) {
-        void cleanupError;
-        latest = this.selfEvolution.getProposal(proposal.id) ?? proposal;
-      }
-      summary = `主动自进化失败：${message}`;
-      this.dreamingService.enqueueTailNotice({ id: `direct_evo_failed_${proposal.id}`, source: "evolution", text: summary });
-      this.notifyOutcome({ proposal: latest, mode: "direct", outcome: "failed", summary, detail: message, sessionId });
-      return { started: true, proposal: latest, error: message, message: summary };
-    } finally {
-      if (this.traceStore && evoTraceId && evoRootSpanId) {
-        this.traceStore.finishSpan({
-          spanId: evoRootSpanId,
-          traceId: evoTraceId,
-          status: traceOutcome,
-          errorCode: traceErrorCode,
-          summaryPatch: { summary: summary.slice(0, 240) },
-        });
-        this.traceStore.finishRun(evoTraceId, traceOutcome);
-      }
-      try {
-        const state = parseState(this.db.getState(AUTO_EVOLUTION_STATE_KEY), this.now());
-        const next = pruneState({ ...state, lastRunAt: this.now().toISOString(), lastSummary: summary }, this.now());
-        this.db.setState(AUTO_EVOLUTION_STATE_KEY, JSON.stringify(next));
-      } catch (stateErr) {
-        // Ignore state persistence failure if database closed during shutdown.
-        void stateErr;
-      }
-    }
-  }
-
   public async processDreamReport(report: DreamReport): Promise<AutoEvolutionRunnerResult> {
     const now = this.now();
     const state = parseState(this.db.getState(AUTO_EVOLUTION_STATE_KEY), now);
@@ -1166,41 +1385,8 @@ export class AutoEvolutionRunner {
     }, now);
     this.db.setState(AUTO_EVOLUTION_STATE_KEY, JSON.stringify(claimedState));
 
-    let proposal: SelfEvolutionProposal | null = null;
-    const evoTraceId = this.traceStore ? newTraceId() : null;
-    const evoRootSpanId = this.traceStore ? newSpanId() : null;
-    let traceOutcome: "ok" | "error" = "error";
-    let traceErrorCode: string | null = null;
-    if (this.traceStore && evoTraceId && evoRootSpanId) {
-      this.traceStore.startRun({ traceId: evoTraceId, rootKind: "self_evolution", sessionId: primarySessionId });
-      this.traceStore.startSpan({
-        spanId: evoRootSpanId,
-        traceId: evoTraceId,
-        kind: "self_evolution",
-        name: "evolution.auto_dream_pipeline",
-        status: "running",
-        sessionId: primarySessionId,
-        summary: {
-          mode: "auto_dream",
-          dreamRunId: report.runId,
-          category: selected.draft.category,
-          implementerAgentId: pair.implementerAgentId,
-          reviewerAgentId: pair.reviewerAgentId,
-        },
-      });
-      if (report.traceId && isValidTraceId(report.traceId) && report.traceId !== evoTraceId) {
-        this.traceStore.addLink({
-          fromTraceId: report.traceId,
-          toTraceId: evoTraceId,
-          toSpanId: evoRootSpanId,
-          relation: "derived_from",
-          metadata: { dreamRunId: report.runId },
-        });
-      }
-    }
-
     try {
-      proposal = this.selfEvolution.createProposal({
+      const proposal = this.selfEvolution.createProposal({
         title: selected.draft.title,
         summary: selected.draft.summary,
         rationale: selected.draft.rationale,
@@ -1211,237 +1397,28 @@ export class AutoEvolutionRunner {
         targetFiles: selected.targetFiles,
         sessionId: primarySessionId,
       });
-      if (this.traceStore && evoTraceId && evoRootSpanId) {
-        this.traceStore.addRef(evoTraceId, evoRootSpanId, "task", proposal.id);
-      }
-      const prepared = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "prepare_worktree", proposal.id, primarySessionId, () =>
-        this.selfEvolution.prepareWorktree(proposal!.id),
-      );
-      const firstPass = await this.runImplementAndVerifyWithRepair({
-        proposal: prepared,
-        worktreePath: prepared.worktreePath!,
-        sessionId: primarySessionId,
-        evoTraceId,
-        evoRootSpanId,
-      });
-      if (!firstPass.ok) {
-        if (firstPass.stage === "blocked_approval") {
-          traceErrorCode = "evolution_awaiting_permission_approval";
-          const summary = `自动演进暂停等待人工审批（${firstPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${firstPass.reason}`;
-          this.dreamingService.enqueueTailNotice({
-            id: `auto_evo_blocked_${proposal.id}`,
-            source: "evolution",
-            text: `自动演进 ${proposal.id} 等待人工审批，已保留工作树：${firstPass.reason}`,
-          });
-          return this.finish(selected.fingerprint, proposal.id, summary);
-        }
-        traceErrorCode = firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed";
-        const rejected = this.selfEvolution.rejectProposal(proposal.id, firstPass.reason, { actor: "system" });
-        const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
-        const summary = `${firstPass.stage === "implement" ? "自动实现失败" : "验证失败"}：${firstPass.reason}${patchHint}`;
-        this.dreamingService.enqueueTailNotice({
-          id: `${firstPass.stage === "implement" ? "auto_evo_failed" : "auto_evo_verify_failed"}_${proposal.id}`,
-          source: "evolution",
-          text: `自动演进 ${proposal.id} ${firstPass.stage === "implement" ? "实现失败" : "验证失败"}：${firstPass.reason}`,
-        });
-        this.notifyOutcome({
-          proposal: rejected,
-          mode: "auto_dream",
-          outcome: "failed",
-          summary,
-          detail: firstPass.reason,
-          sessionId: primarySessionId,
-        });
-        return this.finish(selected.fingerprint, proposal.id, summary);
-      }
-
-      let currentVerified = firstPass.verified;
-      let dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
-      let review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "review", proposal.id, primarySessionId, () =>
-        this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
-          reviewContext: { round: 1, maxRevisions: this.maxReviewRevisions },
-        }),
-      );
-      if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
-        traceErrorCode = "evolution_awaiting_permission_approval";
-        const summary = `自动演进独立评审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
-        this.dreamingService.enqueueTailNotice({
-          id: `auto_evo_blocked_${proposal.id}`,
-          source: "evolution",
-          text: `自动演进 ${proposal.id} 独立评审等待人工审批，已保留工作树：${review.summary}`,
-        });
-        return this.finish(selected.fingerprint, proposal.id, summary);
-      }
-      let mergedReviewSummary = dpEval
-        ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
-        : (review.summary || "Malformed or empty review output.");
-      let reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
-        reviewerAgentId: pair.reviewerAgentId,
-        verdict: review.verdict,
-        summary: mergedReviewSummary,
-        findings: review.findings,
-        workSessionId: review.workSessionId,
-      });
-
-      let revisionRound = 0;
-      while (this.isActionableReviewRevision(review) && revisionRound < this.maxReviewRevisions) {
-        revisionRound += 1;
-        const previousFindings = [...(review.findings ?? [])];
-        const reviewDetails = [
-          review.summary,
-          ...previousFindings.map((f, idx) => `${idx + 1}. ${f}`),
-        ].filter(Boolean).join("\n");
-        const revPass = await this.runImplementAndVerifyWithRepair({
-          proposal: reviewed,
-          worktreePath: currentVerified.worktreePath!,
-          sessionId: primarySessionId,
-          evoTraceId,
-          evoRootSpanId,
-          initialFeedback: { kind: "review_changes_requested", round: revisionRound, details: reviewDetails },
-          phasePrefix: `revision_${revisionRound}_`,
-          previousPatchIdentity: { headSha: currentVerified.headSha, patchSha256: currentVerified.patchSha256 },
-        });
-        if (!revPass.ok) {
-          if (revPass.stage === "blocked_approval") {
-            traceErrorCode = "evolution_awaiting_permission_approval";
-            const summary = `自动演进修订暂停等待人工审批（${revPass.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与分支：${revPass.reason}`;
-            this.dreamingService.enqueueTailNotice({
-              id: `auto_evo_blocked_${proposal.id}`,
-              source: "evolution",
-              text: `自动演进 ${proposal.id} 修订等待人工审批，已保留工作树：${revPass.reason}`,
-            });
-            return this.finish(selected.fingerprint, proposal.id, summary);
-          }
-          traceErrorCode = revPass.stage === "no_change"
-            ? "evolution_revision_no_change"
-            : revPass.stage === "implement"
-              ? "evolution_implement_failed"
-              : "evolution_verify_failed";
-          const rejected = this.selfEvolution.rejectProposal(proposal.id, revPass.reason, { actor: "system" });
-          const patchHint = rejected.recoveryPatchPath ? `（已保留补丁：${rejected.recoveryPatchPath}）` : "";
-          const summary = `自动演进按评审修订失败：${revPass.reason}${patchHint}`;
-          this.dreamingService.enqueueTailNotice({
-            id: `auto_evo_verify_failed_${proposal.id}`,
-            source: "evolution",
-            text: `自动演进 ${proposal.id} 按评审修订失败：${revPass.reason}`,
-          });
-          this.notifyOutcome({
-            proposal: rejected,
-            mode: "auto_dream",
-            outcome: "failed",
-            summary,
-            detail: revPass.reason,
-            sessionId: primarySessionId,
-          });
-          return this.finish(selected.fingerprint, proposal.id, summary);
-        }
-        currentVerified = revPass.verified;
-        dpEval = await this.runOptionalDecisionPointEval(currentVerified, currentVerified.worktreePath!);
-        review = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, `review_revision_${revisionRound}`, proposal.id, primarySessionId, () =>
-          this.reviewerRunner(currentVerified, currentVerified.worktreePath!, {
-            reviewContext: { round: revisionRound + 1, maxRevisions: this.maxReviewRevisions, previousFindings },
-          }),
-        );
-        if (review.outcomeKind === "blocked" && review.blockReason === "approval_required") {
-          traceErrorCode = "evolution_awaiting_permission_approval";
-          const summary = `自动演进复审暂停等待人工审批（${review.pendingApprovalId ?? "Inbox"}），已保留隔离工作树与验证结果：${review.summary}`;
-          this.dreamingService.enqueueTailNotice({
-            id: `auto_evo_blocked_${proposal.id}`,
-            source: "evolution",
-            text: `自动演进 ${proposal.id} 复审等待人工审批，已保留工作树：${review.summary}`,
-          });
-          return this.finish(selected.fingerprint, proposal.id, summary);
-        }
-        mergedReviewSummary = dpEval
-          ? `${review.summary || "Approved."} | 决策点回归：${dpEval.summary}`
-          : (review.summary || "Malformed or empty review output.");
-        reviewed = this.selfEvolution.recordCrossReview(proposal.id, {
-          reviewerAgentId: pair.reviewerAgentId,
-          verdict: review.verdict,
-          summary: mergedReviewSummary,
-          findings: review.findings,
-          workSessionId: review.workSessionId,
-        });
-      }
-
-      if (this.isReviewApprovalAllowed(review)) {
-        const approved = this.selfEvolution.requestMergeApproval(proposal.id, primarySessionId).proposal;
-        traceOutcome = "ok";
-        const summary = `提案 ${proposal.id} 已进入人工 Inbox 审批。`;
-        this.dreamingService.enqueueTailNotice({
-          id: `auto_evo_approval_${proposal.id}`,
-          source: "evolution",
-          text: `自动演进 ${proposal.id} 已通过独立评审，等待 Inbox 人工审批。`,
-        });
-        this.notifyOutcome({
-          proposal: approved,
-          mode: "auto_dream",
-          outcome: "awaiting_approval",
-          summary,
-          detail: reviewed.crossReview?.summary,
-          sessionId: primarySessionId,
-        });
-        return this.finish(selected.fingerprint, proposal.id, summary);
-      }
-
-      traceErrorCode = "evolution_review_changes_requested";
-      const reviewSummary = (reviewed.crossReview?.findings ?? []).slice(0, 2).join("；") || reviewed.crossReview?.summary || "独立评审未通过";
-      const rejected = this.selfEvolution.rejectProposal(proposal.id, `独立评审要求修改：${reviewSummary}`, { actor: "system" });
-      const summary = `提案 ${proposal.id} 被评审要求修改并已清理工作树。`;
-      this.dreamingService.enqueueTailNotice({
-        id: `auto_evo_changes_${proposal.id}`,
-        source: "evolution",
-        text: `自动演进 ${proposal.id} 需要修改：${reviewSummary}`,
-      });
-      this.notifyOutcome({
-        proposal: rejected,
+      const res = await this.runProposalPipeline({
         mode: "auto_dream",
-        outcome: "rejected",
-        summary,
-        detail: `独立评审要求修改：${reviewSummary}`,
+        proposal,
         sessionId: primarySessionId,
+        ignoreBackgroundPause: false,
+        parentTrace: {
+          traceId: report.traceId,
+          relation: "derived_from",
+          metadata: { dreamRunId: report.runId },
+        },
       });
-      return this.finish(selected.fingerprint, proposal.id, summary);
+      return this.finish(selected.fingerprint, proposal.id, res.summary);
     } catch (error) {
-      traceErrorCode = "evolution_exception";
       const message = error instanceof Error ? error.message : String(error);
-      let latest: SelfEvolutionProposal | null = proposal;
-      if (proposal) {
-        try {
-          latest = this.selfEvolution.rejectProposal(proposal.id, message, { actor: "system" });
-        } catch (cleanupErr) {
-          void cleanupErr;
-          latest = this.selfEvolution.getProposal(proposal.id) ?? proposal;
-        }
-      }
-      const summary = `自动演进失败：${message}`;
+      const summary = `自动演进创建提案失败：${message}`;
       this.dreamingService.enqueueTailNotice({
-        id: `auto_evo_error_${proposal?.id ?? selected.fingerprint.slice(0, 10)}`,
+        id: `auto_evo_error_${selected.fingerprint.slice(0, 10)}`,
         source: "evolution",
-        text: `自动演进${proposal ? ` ${proposal.id}` : ""} 失败：${message}`,
+        text: summary,
       });
-      if (latest) {
-        this.notifyOutcome({
-          proposal: latest,
-          mode: "auto_dream",
-          outcome: "failed",
-          summary,
-          detail: message,
-          sessionId: primarySessionId,
-        });
-      }
-      return this.finish(selected.fingerprint, proposal?.id, summary);
+      return this.finish(selected.fingerprint, undefined, summary);
     } finally {
-      if (this.traceStore && evoTraceId && evoRootSpanId) {
-        this.traceStore.finishSpan({
-          spanId: evoRootSpanId,
-          traceId: evoTraceId,
-          status: traceOutcome,
-          errorCode: traceErrorCode,
-          summaryPatch: { proposalId: proposal?.id ?? null },
-        });
-        this.traceStore.finishRun(evoTraceId, traceOutcome);
-      }
       this.inFlight = false;
     }
   }

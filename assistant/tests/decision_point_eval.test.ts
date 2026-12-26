@@ -1,9 +1,11 @@
+import { completedReview, initReviewRepo } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DecisionPointRunner, runDeterministicPreChecks } from "../src/agent/eval/decision_point_runner.ts";
 import { AutoEvolutionRunner } from "../src/agent/orchestration/auto_evolution_runner.ts";
+import { SelfEvolutionService } from "../src/agent/orchestration/self_evolution_service.ts";
 import { handleApiRequest } from "../src/agent/server/routes.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 
@@ -310,7 +312,7 @@ describe("TraceDance-Lite: Decision-Point Store, Dreaming Anchors, Runner & Evol
   });
 
   test("REST API /api/eval/decision-points supports pin/list/delete and AutoEvolutionRunner appends regression summary for prompt proposals", async () => {
-    const { app } = createTempApp();
+    const { app, dir } = createTempApp();
     try {
       const session = app.db.getOrCreatePrimaryBotSession();
       app.db.insertMessage({ sessionId: session.id, role: "user", content: "看看日历", status: "committed", dataClass: "personal" });
@@ -400,58 +402,18 @@ describe("TraceDance-Lite: Decision-Point Store, Dreaming Anchors, Runner & Evol
 
       // Verify AutoEvolutionRunner runs decisionPointEvalHook ONLY for memory_or_prompt or prompt-file proposals.
       let evalHookCalls = 0;
-      const fakeSelfEvo = {
-        prepareWorktree: (id: string) => ({
-          id,
-          title: "Prompt tweak",
-          summary: "Improve prompt",
-          rationale: "Reduce laziness",
-          category: "memory_or_prompt",
-          targetFiles: ["assistant/src/agent/identity/kernel_prompt.ts"],
-          evidenceRefs: [],
-          implementerAgentId: "codex",
-          reviewerAgentId: "claude",
-          worktreePath: "/tmp/wt",
-          status: "implementing",
-        }),
-        verifyWorktree: (id: string) => ({
-          id,
-          title: "Prompt tweak",
-          summary: "Improve prompt",
-          rationale: "Reduce laziness",
-          category: "memory_or_prompt",
-          targetFiles: ["assistant/src/agent/identity/kernel_prompt.ts"],
-          evidenceRefs: [],
-          implementerAgentId: "codex",
-          reviewerAgentId: "claude",
-          worktreePath: "/tmp/wt",
-          status: "reviewing",
-          verifyPassed: true,
-        }),
-        recordCrossReview: (_id: string, input: { summary: string }) => {
-          recordedSummary = input.summary;
-          return { id: "evo_1", crossReview: { summary: input.summary } };
-        },
-        requestMergeApproval: (id: string) => ({ proposal: { id, status: "awaiting_approval", approvalId: "apr_1" } }),
-        createProposal: () => ({
-          id: "evo_1",
-          title: "Prompt tweak",
-          summary: "Improve prompt",
-          rationale: "Reduce laziness",
-          category: "memory_or_prompt",
-          targetFiles: ["assistant/src/agent/identity/kernel_prompt.ts"],
-          evidenceRefs: [],
-          implementerAgentId: "codex",
-          reviewerAgentId: "claude",
-          status: "draft",
-        }),
-        getProposal: () => null,
-        rejectProposal: (id: string) => ({ id, status: "rejected" }),
-      };
-      let recordedSummary = "";
+      const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-dp-repo-"));
+      tempDirs.push(repoRoot);
+      const selfEvolution = new SelfEvolutionService({
+        dataDir: dir,
+        repoRoot: initReviewRepo(repoRoot),
+        db: app.db,
+        ledger: app.toolGateway.ledger,
+        verifyCommandRunner: async () => ({ ok: true, exitCode: 0, output: "pass", durationMs: 1 }),
+      });
       const runner = new AutoEvolutionRunner({
         db: app.db,
-        selfEvolution: fakeSelfEvo as unknown as typeof app.selfEvolution,
+        selfEvolution,
         dreamingService: app.dreamingService,
         acpCapabilityStore: {
           getRosterSnapshot: () => ({
@@ -461,8 +423,13 @@ describe("TraceDance-Lite: Decision-Point Store, Dreaming Anchors, Runner & Evol
             ],
           }),
         } as unknown as typeof app.acpCapabilityStore,
-        implementerRunner: async () => ({ ok: true }),
-        reviewerRunner: async () => ({ verdict: "approved", summary: "LGTM" }),
+        implementerRunner: async (_proposal, wt) => {
+          const prompt = path.join(wt, "assistant/src/agent/identity/kernel_prompt.ts");
+          fs.mkdirSync(path.dirname(prompt), { recursive: true });
+          fs.writeFileSync(prompt, 'export const prompt = "Check the calendar.";');
+          return { ok: true };
+        },
+        reviewerRunner: async (proposal) => completedReview(app.db, proposal, "LGTM"),
         decisionPointEvalHook: async () => {
           evalHookCalls += 1;
           return {
@@ -486,9 +453,10 @@ describe("TraceDance-Lite: Decision-Point Store, Dreaming Anchors, Runner & Evol
         sessionId: session.id,
       });
       expect(started.started).toBe(true);
-      await started.completion;
+      const result = await started.completion;
+      expect(result?.proposal?.status).toBe("awaiting_approval");
       expect(evalHookCalls).toBe(1);
-      expect(recordedSummary).toContain("决策点回归：8 题通过率 50% -> 88%（修好 3，退化 0）");
+      expect(result?.proposal?.crossReview?.summary).toContain("决策点回归：8 题通过率 50% -> 88%（修好 3，退化 0）");
     } finally {
       app.shutdown();
     }

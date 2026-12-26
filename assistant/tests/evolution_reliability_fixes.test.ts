@@ -1,12 +1,11 @@
+import { completedReview } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  parseEvolutionReviewerOutput,
-  type AutoEvolutionImplementerOptions,
-} from "../src/agent/orchestration/auto_evolution_runner.ts";
+import type { AutoEvolutionImplementerOptions } from "../src/agent/orchestration/auto_evolution_runner.ts";
+import { parseStrictReviewReport } from "../src/agent/orchestration/evolution_review.ts";
 import {
   isHardRedLineAcpShellCommand,
   isSafeBalancedDevShellCommand,
@@ -123,7 +122,7 @@ describe("Self-Evolution Reliability Fixes", () => {
     const repo = createRepo();
     const dataDir = tempDir("alcor-evo-autocommit-");
     const cfg = { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR };
-    const app = bootstrapAssistant(cfg, {
+    const app: BootstrappedAssistant<any> = bootstrapAssistant(cfg, {
       repoRoot: repo,
       disableBackgroundTimers: true,
       disableHttpServer: true,
@@ -137,11 +136,7 @@ describe("Self-Evolution Reliability Fixes", () => {
         fs.writeFileSync(path.join(worktreePath, "assistant/src/agent/new_helper.ts"), "export const ok = true;\n");
         return { ok: true, summary: "edited without commit" };
       },
-      autoEvolutionReviewerRunner: async () => ({
-        verdict: "approved",
-        summary: "Clean auto-committed patch",
-        findings: [],
-      }),
+      autoEvolutionReviewerRunner: async (proposal) => completedReview(app.db, proposal, "Clean auto-committed patch"),
     });
     apps.push(app);
 
@@ -180,7 +175,7 @@ describe("Self-Evolution Reliability Fixes", () => {
     let verifyAttempt = 0;
     let reviewAttempt = 0;
 
-    const app = bootstrapAssistant(cfg, {
+    const app: BootstrappedAssistant<any> = bootstrapAssistant(cfg, {
       repoRoot: repo,
       disableBackgroundTimers: true,
       disableHttpServer: true,
@@ -206,21 +201,19 @@ describe("Self-Evolution Reliability Fixes", () => {
         }
         return { ok: true, summary: "updated" };
       },
-      autoEvolutionReviewerRunner: async (_proposal, worktreePath) => {
+      autoEvolutionReviewerRunner: async (proposal, worktreePath) => {
         reviewAttempt += 1;
         const content = fs.readFileSync(path.join(worktreePath, "assistant/src/agent/feature.ts"), "utf8");
         if (!content.includes("// reviewed")) {
-          return {
-            verdict: "changes_requested",
-            summary: "请补齐评审标注与边界处理",
-            findings: ["feature.ts 缺少 // reviewed 边界处理"],
-          };
+          return completedReview(app.db, proposal, "请补齐评审标注与边界处理", [{
+              id: "B1",
+              severity: "blocker",
+              file: "assistant/src/agent/feature.ts",
+              issue: "feature.ts 缺少 // reviewed 边界处理",
+              evidence: "missing // reviewed",
+            }]);
         }
-        return {
-          verdict: "approved",
-          summary: "修订后验证与评审全部通过",
-          findings: [],
-        };
+        return completedReview(app.db, proposal, "修订后验证与评审全部通过");
       },
     });
     apps.push(app);
@@ -282,29 +275,30 @@ describe("Self-Evolution Reliability Fixes", () => {
     expect(patchContent).not.toContain("FORBIDDEN_CANARY");
   });
 
-  test("parseEvolutionReviewerOutput extracts JSON cleanly even when wrapped in prose or fenced blocks", () => {
-    const pure = parseEvolutionReviewerOutput('{"verdict":"approved","summary":"LGTM","findings":[]}');
-    expect(pure).toEqual({ ok: true, verdict: "approved", summary: "LGTM", findings: [] });
+  test("parseStrictReviewReport accepts only strict versioned JSON without verdict and rejects prose/fenced wrappers", () => {
+    const pure = parseStrictReviewReport('{"version":1,"summary":"LGTM","findings":[]}', { requireFile: true });
+    expect(pure).toEqual({ ok: true, report: { version: 1, summary: "LGTM", findings: [] } });
 
-    const withProseAndFence = parseEvolutionReviewerOutput(
-      '已完成只读评审，未发现红线或回归问题。\n\n```json\n{"verdict":"approved","summary":"通过评审","findings":[]}\n```\n祝好。',
+    const withProseAndFence = parseStrictReviewReport(
+      '已完成只读评审，未发现红线或回归问题。\n\n```json\n{"version":1,"summary":"通过评审","findings":[]}\n```\n祝好。',
+      { requireFile: true },
     );
-    expect(withProseAndFence).toEqual({ ok: true, verdict: "approved", summary: "通过评审", findings: [] });
+    expect(withProseAndFence.ok).toBe(false);
 
-    const withProseRawJson = parseEvolutionReviewerOutput(
-      '评审结论如下：{"verdict":"changes_requested","summary":"需补测试","findings":["缺少边界单测"]}',
+    const withProseRawJson = parseStrictReviewReport(
+      '评审结论如下：{"version":1,"summary":"需补测试","findings":[]}',
+      { requireFile: true },
     );
-    expect(withProseRawJson).toEqual({
-      ok: true,
-      verdict: "changes_requested",
-      summary: "需补测试",
-      findings: ["缺少边界单测"],
-    });
+    expect(withProseRawJson.ok).toBe(false);
 
-    const broken = parseEvolutionReviewerOutput("评审失败，没有任何结构化内容");
+    const withVerdictField = parseStrictReviewReport(
+      '{"version":1,"verdict":"approved","summary":"bad","findings":[]}',
+      { requireFile: true },
+    );
+    expect(withVerdictField.ok).toBe(false);
+
+    const broken = parseStrictReviewReport("评审失败，没有任何结构化内容", { requireFile: true });
     expect(broken.ok).toBe(false);
-    expect(broken.verdict).toBe("changes_requested");
-    expect(broken.findings).toEqual(["malformed_review_output"]);
   });
 
   test("AutoEvolutionRunner defaults to maxReviewRevisions=2 and passes round & previousFindings to re-review", async () => {
@@ -315,7 +309,7 @@ describe("Self-Evolution Reliability Fixes", () => {
     const seenReviewContexts: Array<{ round: number; maxRevisions: number; previousFindings?: string[] } | undefined> = [];
     let reviewCalls = 0;
 
-    const app = bootstrapAssistant(cfg, {
+    const app: BootstrappedAssistant<any> = bootstrapAssistant(cfg, {
       repoRoot: repo,
       disableBackgroundTimers: true,
       disableHttpServer: true,
@@ -328,16 +322,16 @@ describe("Self-Evolution Reliability Fixes", () => {
         fs.writeFileSync(path.join(worktreePath, "assistant/src/agent/feature.ts"), `export const v = ${round + 10};\n`);
         return { ok: true, summary: `round ${round}` };
       },
-      autoEvolutionReviewerRunner: async (_proposal, _wt, options) => {
+      autoEvolutionReviewerRunner: async (proposal, _wt, options) => {
         reviewCalls += 1;
         seenReviewContexts.push(options?.reviewContext);
         if (reviewCalls === 1) {
-          return { verdict: "changes_requested", summary: "第1轮待修", findings: ["fix_issue_1"] };
+          return completedReview(app.db, proposal, "第1轮待修", [{ id: "B1", severity: "blocker", file: "assistant/src/agent/feature.ts", issue: "fix_issue_1", evidence: "round 1" }]);
         }
         if (reviewCalls === 2) {
-          return { verdict: "changes_requested", summary: "第2轮边界待修", findings: ["fix_edge_2"] };
+          return completedReview(app.db, proposal, "第2轮边界待修", [{ id: "B2", severity: "blocker", file: "assistant/src/agent/feature.ts", issue: "fix_edge_2", evidence: "round 2" }]);
         }
-        return { verdict: "approved", summary: "第3轮复审全部收敛通过", findings: [] };
+        return completedReview(app.db, proposal, "第3轮复审全部收敛通过");
       },
     });
     apps.push(app);
@@ -347,11 +341,14 @@ describe("Self-Evolution Reliability Fixes", () => {
     const prop = app.selfEvolution.listProposals()[0]!;
     expect(prop.status).toBe("awaiting_approval");
     expect(reviewCalls).toBe(3);
-    expect(seenReviewContexts).toEqual([
-      { round: 1, maxRevisions: 2 },
-      { round: 2, maxRevisions: 2, previousFindings: ["fix_issue_1"] },
-      { round: 3, maxRevisions: 2, previousFindings: ["fix_edge_2"] },
-    ]);
+    expect(seenReviewContexts).toHaveLength(3);
+    expect(seenReviewContexts[0]).toEqual({ round: 1, maxRevisions: 2 });
+    expect(seenReviewContexts[1]?.round).toBe(2);
+    expect(seenReviewContexts[1]?.maxRevisions).toBe(2);
+    expect(seenReviewContexts[1]?.previousFindings?.[0]).toContain("fix_issue_1");
+    expect(seenReviewContexts[2]?.round).toBe(3);
+    expect(seenReviewContexts[2]?.maxRevisions).toBe(2);
+    expect(seenReviewContexts[2]?.previousFindings?.[0]).toContain("fix_edge_2");
   });
 
   test("rejectProposal auto-cancels lingering paused work sessions bound to the cleaned evolution worktree, startup reconciles deleted ones, and missing worktree gives clear Chinese error", async () => {

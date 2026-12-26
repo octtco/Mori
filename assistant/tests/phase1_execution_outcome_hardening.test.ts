@@ -1,3 +1,4 @@
+import { completedReview } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
@@ -577,9 +578,9 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
         // Revision round 1 makes NO commit (simulating silent no-op!)
         return { ok: true, summary: "done" };
       },
-      reviewerRunner: async () => {
+      reviewerRunner: async (proposal) => {
         reviewCalls += 1;
-        return { ok: true, verdict: "changes_requested", summary: "fix needed", findings: ["fix bug A"] };
+        return completedReview(db, proposal, "fix needed", [{ id: "B1", severity: "blocker", file: "assistant/src/agent/core/sample.ts", issue: "fix bug A", evidence: "sample === 2" }]);
       },
     });
 
@@ -591,7 +592,8 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     });
     expect(start1.started).toBe(true);
     const res1 = await start1.completion!;
-    expect(res1.proposal?.status).toBe("rejected");
+    expect(res1.proposal?.status).toBe("needs_attention");
+    expect(res1.proposal?.attentionCode).toBe("revision_no_change");
     expect(implCalls).toBe(2);
     expect(verifySpyCount).toBe(1); // NEVER re-verified unchanged HEAD!
     expect(reviewCalls).toBe(1);    // NEVER re-reviewed unchanged HEAD!
@@ -599,8 +601,8 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
 
     // Verify audit event records actor="system" (NOT falsely "user") and phase span recorded error!
     const events = db.listAuditEvents(50);
-    const rejEv = events.find((e) => e.eventType === "evolution.rejected" && (e.payload as { proposalId?: string }).proposalId === start1.proposal!.id);
-    expect(rejEv?.actor).toBe("system");
+    const attnEv = events.find((e) => e.eventType === "evolution.needs_attention" && (e.payload as { proposalId?: string }).proposalId === start1.proposal!.id);
+    expect(attnEv?.actor).toBe("system");
 
     traceStore.flush();
     const traceDb = new Database(path.join(dataDir, "trace", "trace.sqlite"), { readonly: true });
@@ -629,9 +631,9 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
         }
         return { ok: true, summary: "done" };
       },
-      reviewerRunner: async () => {
+      reviewerRunner: async (proposal) => {
         reviewCalls += 1;
-        return { ok: true, verdict: "changes_requested", summary: "fix needed", findings: ["fix bug B"] };
+        return completedReview(db, proposal, "fix needed", [{ id: "B2", severity: "blocker", file: "assistant/src/agent/core/sample.ts", issue: "fix bug B", evidence: "sample === 3" }]);
       },
     });
     const start2 = runnerEmptyCommit.startDirectProposal({
@@ -641,7 +643,8 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       targetFiles: ["assistant/src/agent/core/sample.ts"],
     });
     const res2 = await start2.completion!;
-    expect(res2.proposal?.status).toBe("rejected");
+    expect(res2.proposal?.status).toBe("needs_attention");
+    expect(res2.proposal?.attentionCode).toBe("revision_no_change");
     expect(verifySpyCount).toBe(1);
     expect(reviewCalls).toBe(1);
 
@@ -672,7 +675,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       targetFiles: ["assistant/src/agent/core/sample.ts"],
     });
     const res3 = await start3.completion!;
-    expect(res3.proposal?.status).toBe("rejected");
+    expect(res3.proposal?.status).toBe("needs_attention");
     expect(res3.proposal?.approvalId).toBeNull();
   });
 
@@ -1176,12 +1179,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
         runGit(wtPath, ["commit", "-m", "feat: a1 span check"]);
         return { ok: true, summary: "done" };
       },
-      reviewerRunner: async () => ({
-        ok: true,
-        verdict: "approved",
-        summary: "looks ok except one issue",
-        findings: ["unaddressed regression"],
-      }),
+      reviewerRunner: async (proposal) => ({ ...completedReview(db, proposal, "looks ok except one issue", [{ id: "B1", severity: "blocker", file: "assistant/src/agent/core/sample.ts", issue: "unaddressed regression", evidence: "sample === 100" }]), verdict: "approved" }),
     });
     const startA1 = runnerA1.startDirectProposal({
       title: "A1 Invalid Approval Span",
@@ -1190,7 +1188,8 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       targetFiles: ["assistant/src/agent/core/sample.ts"],
     });
     const resA1 = await startA1.completion!;
-    expect(resA1.proposal?.status).toBe("rejected");
+    expect(resA1.proposal?.status).toBe("needs_attention");
+    expect(resA1.proposal?.approvalId).toBeNull();
     traceStore.flush();
     const traceDb = new Database(path.join(dataDir, "trace", "trace.sqlite"), { readonly: true });
     cleanups.push(() => traceDb.close());

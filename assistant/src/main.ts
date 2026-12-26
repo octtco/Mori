@@ -21,13 +21,15 @@ import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
 import {
   AutoEvolutionRunner,
   describeWorkSessionNonCompletedReason,
-  parseEvolutionReviewerOutput,
   type AutoEvolutionImplementerOptions,
   type AutoEvolutionImplementerResult,
   type AutoEvolutionOutcomeEvent,
   type AutoEvolutionReviewerOptions,
   type AutoEvolutionReviewerResult,
 } from "./agent/orchestration/auto_evolution_runner.ts";
+import {
+  formatStructuredReviewPromptContract,
+} from "./agent/orchestration/evolution_review.ts";
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "./agent/orchestration/evolution_reload.ts";
 import { HubPimBackend } from "./agent/orchestration/remote_pim_backend.ts";
 import {
@@ -1019,15 +1021,35 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       const ctx = runOptions?.reviewContext;
       const isRereview = Boolean(ctx && ctx.round > 1);
       const prevFindingsBlock = isRereview && ctx?.previousFindings?.length
-        ? `\n上一轮已提出待修订问题：\n${ctx.previousFindings.map((f, i) => `${i + 1}. ${f}`).join("\n")}`
+        ? `\n上一轮待修订阻塞项：\n${ctx.previousFindings.map((f, i) => `${i + 1}. ${f}`).join("\n")}`
+        : "";
+      const protocolRetryNote = ctx?.protocolRetry
+        ? `\n【协议格式重试提醒】上一次评审回复未满足严格 JSON 契约（${ctx.protocolErrorDetail ?? "format_error"}）。本次请只输出单个原始 JSON 对象，不要包含任何前后说明文字、不要使用 Markdown 代码块、不要包含 verdict 字段。`
         : "";
       const reviewDiscipline = isRereview
-        ? `当前为第 ${ctx!.round} 轮复审（最多 ${ctx!.maxRevisions} 轮修订）。请严格聚焦核验：1）上一轮提出的问题是否已完整修复且补齐测试；2）本次修订是否引入新的阻塞性 bug、回归或红线违规。若均已解决，请果断返回 approved；不要不断扩圈挑剔无关风格或与提案无关的吹毛求疵项。${prevFindingsBlock}`
-        : "当前为首轮独立评审。请一次性全面列齐所有真正的阻塞性 bug、安全/红线风险或缺失的关键回归测试（避免挤牙膏式分轮提出；纯代码风格或非阻塞建议不要打回）。";
+        ? `当前为第 ${ctx!.round} 轮复审（最多 ${ctx!.maxRevisions} 轮修订）。请严格聚焦核验：1）上一轮提出的 blocker 是否已完整修复且补齐测试；2）本次修订是否引入新的阻塞性 bug、回归或红线违规。非阻塞风格或简化建议请标为 advisory（不会打回）。${prevFindingsBlock}`
+        : "当前为首轮独立评审。请一次性全面列齐所有真正的阻塞性 bug、安全/红线风险或缺失的关键回归测试（标为 blocker）；非阻塞风格或简化建议请标为 advisory。";
+      const contractPrompt = formatStructuredReviewPromptContract({ requireFile: true });
+      const expectedHeadSha = proposal.headSha?.trim() || "";
+      const expectedPatchSha256 = proposal.patchSha256?.trim() || "";
+      if (!expectedHeadSha || !expectedPatchSha256) {
+        return {
+          ok: false,
+          verdict: "changes_requested",
+          summary: "提案缺少已验证补丁身份（headSha / patchSha256），拒绝启动独立评审。",
+          findings: ["patch_provenance_mismatch"],
+          outcomeKind: "failed",
+        };
+      }
+      selfEvolution.assertVerifiedPatchCurrent(proposal);
       const spawned = workSessions.spawnWorkSession({
         parentSessionId: null,
-        title: isRereview ? `独立复审（第 ${ctx!.round} 轮）：${proposal.title}` : `独立评审自进化提案：${proposal.title}`,
-        goal: `只读评审 ${worktreePath}。检查 git diff ${proposal.baseCommitSha}..HEAD 是否符合提案「${proposal.title}」、红线路径与测试质量要求。禁止修改文件、禁止提交。\n${reviewDiscipline}\n最后必须输出严格 JSON（建议只输出 JSON 或以 \`\`\`json 块包裹）：{"verdict":"approved"|"changes_requested","summary":"简明评审结论","findings":["若为 changes_requested 列出具体可行动阻塞项，approved 则为空数组"]}。`,
+        title: ctx?.protocolRetry
+          ? `独立评审协议重提（第 ${ctx.round} 轮）：${proposal.title}`
+          : isRereview
+            ? `独立复审（第 ${ctx!.round} 轮）：${proposal.title}`
+            : `独立评审自进化提案：${proposal.title}`,
+        goal: `只读评审 ${worktreePath}。检查 git diff ${proposal.baseCommitSha}..HEAD 是否符合提案「${proposal.title}」、红线路径与测试质量要求。禁止修改文件、禁止提交。\n${reviewDiscipline}${protocolRetryNote}\n${contractPrompt}`,
         dataClass: "personal",
         profile: "coding",
         executor: proposal.reviewerAgentId as WorkExecutorChoice,
@@ -1041,6 +1063,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         nodeId: "local",
         nodePolicy: "local",
         allowRestrictedModelEgress: false,
+        reviewBinding: {
+          proposalId: proposal.id,
+          headSha: expectedHeadSha,
+          patchSha256: expectedPatchSha256,
+        },
       });
       workSessionId = spawned.workSession.id;
       await spawned.completion;
@@ -1052,11 +1079,16 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       const pendingApprovalId = lastOutcome?.kind === "blocked"
         ? (lastOutcome.approvalId ?? detail.spec.pendingApprovalId ?? null)
         : (detail.spec.pendingApprovalId ?? null);
+      const attemptMatchesOutcome = Boolean(
+        latestAttempt
+        && latestAttempt.status === "completed"
+        && lastOutcome?.attemptId === latestAttempt.id,
+      );
       const sessionCompleted = detail.session.status === "completed"
-        && (!outcomeKind || outcomeKind === "succeeded")
-        && latestAttempt?.status !== "cancelled"
-        && latestAttempt?.status !== "superseded"
-        && latestAttempt?.status !== "failed";
+        && outcomeKind === "succeeded"
+        && attemptMatchesOutcome;
+      const readonlyBoundaryVerified = detail.spec.lastExecutionBoundary?.environment === "readonly"
+        && detail.spec.lastExecutionBoundary?.verified === true;
       if (!sessionCompleted) {
         const summary = describeWorkSessionNonCompletedReason({
           role: "reviewer",
@@ -1073,6 +1105,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           summary,
           findings: ["review_session_not_completed"],
           workSessionId,
+          reviewAttemptId: latestAttempt?.id ?? null,
+          readonlyBoundaryVerified,
           outcomeKind: outcomeKind ?? "failed",
           blockReason,
           pendingApprovalId,
@@ -1080,20 +1114,26 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           attemptStatus: latestAttempt?.status ?? null,
         };
       }
-      const text = detail.spec.lastFinalMessageText
-        ?? [...detail.messages].reverse().find((m) => m.role === "assistant")?.content
-        ?? detail.artifacts[0]?.content
-        ?? "";
-      const parsedReview = parseEvolutionReviewerOutput(text);
+      selfEvolution.assertVerifiedPatchCurrent(proposal);
+      const { evaluated, boundHeadSha, boundPatchSha256 } = selfEvolution.readReviewSession(
+        proposal.id, workSessionId, proposal.reviewerAgentId!,
+      );
       return {
-        ok: parsedReview.ok,
-        verdict: parsedReview.verdict,
-        summary: parsedReview.summary,
-        findings: parsedReview.findings,
+        ok: evaluated.ok,
+        verdict: evaluated.verdict,
+        summary: evaluated.summary,
+        findings: evaluated.findingSummaries,
+        structuredFindings: evaluated.ok ? evaluated.findings : undefined,
+        protocolError: evaluated.protocolError,
+        protocolErrorCode: evaluated.errorCode,
+        headSha: boundHeadSha,
+        patchSha256: boundPatchSha256,
+        readonlyBoundaryVerified,
+        reviewAttemptId: latestAttempt!.id,
         workSessionId,
         outcomeKind: "succeeded",
         workSessionStatus: detail.session.status,
-        attemptStatus: latestAttempt?.status ?? null,
+        attemptStatus: latestAttempt!.status,
       };
     } catch (error) {
       const latestSession = workSessionId ? db.getSession(workSessionId) : null;
@@ -1107,6 +1147,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         summary: "独立评审运行失败。",
         findings: [error instanceof Error ? error.message : String(error)],
         workSessionId,
+        reviewAttemptId: latestAttempt?.id ?? null,
         outcomeKind,
         workSessionStatus: latestSession?.status ?? null,
         attemptStatus: latestAttempt?.status ?? null,
@@ -1159,7 +1200,19 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         `- 下一步：请在「收件箱 / 设置 → 自主进化记录」查看改动并决定是否合入。`,
       ].join("\n");
     }
-    const statusLabel = outcome === "rejected" ? "评审未通过（已驳回并清理工作树）" : "执行失败（已中止并清理工作树）";
+    if (outcome === "needs_attention") {
+      return [
+        `🧭 ${modeLabel}需要人工关注（已保留隔离分支与补丁）`,
+        `- 提案：${proposal.title}（\`${proposal.id}\`）`,
+        `- 协作链路：${agentRoute}`,
+        `- 状态：待人工介入（${proposal.attentionCode ?? "needs_attention"}，保留 7 天）`,
+        ...(proposal.branchName ? [`- 分支：\`${proposal.branchName}\``] : []),
+        ...(proposal.recoveryPatchPath ? [`- 补丁：\`${proposal.recoveryPatchPath}\``] : []),
+        `- 原因：${cleanDetail || "未在自动轮次内收敛"}`,
+        `- 下一步：可检查已保留分支/补丁后决定重试或丢弃。`,
+      ].join("\n");
+    }
+    const statusLabel = outcome === "rejected" ? "已驳回并清理工作树" : "执行失败（已中止并清理工作树）";
     return [
       `⚠️ ${modeLabel}${outcome === "rejected" ? "被评审驳回" : "执行失败"}`,
       `- 提案：${proposal.title}（\`${proposal.id}\`）`,
@@ -1501,6 +1554,13 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       report.expiredSpillsReclaimedBytes = spillCleanup.reclaimedBytes;
     } catch (err) {
       console.error(`[personal-agent] Expired tool spill cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // A2: Proactively enforce 7-day / max-10 retention pruning for parked `needs_attention` evolution worktrees.
+    try {
+      selfEvolution.pruneNeedsAttentionRetention({ now: nowDate });
+    } catch (err) {
+      console.error(`[personal-agent] Self-evolution needs_attention retention prune failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     const lastDreamAt = db.getState("last_auto_dream_at");

@@ -2628,11 +2628,11 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (b.findings !== undefined && (!Array.isArray(b.findings) || b.findings.some((f) => typeof f !== "string"))) {
         return err("`findings` must be an array of strings.", 400);
       }
-      if (b.workSessionId !== undefined && typeof b.workSessionId !== "string") {
-        return err("`workSessionId` must be a string.", 400);
-      }
       if (b.allowSameAgentFallback !== undefined) {
         return err("`allowSameAgentFallback` is not permitted on the REST review endpoint; an independent reviewerAgentId is required.", 400);
+      }
+      if (typeof b.workSessionId !== "string" || !b.workSessionId.trim()) {
+        return err("`workSessionId` of a completed readonly review work session is required on the REST review endpoint.", 400);
       }
       const secretBlock = rejectIfSecretText(
         [b.summary, ...(Array.isArray(b.findings) ? (b.findings as string[]) : [])],
@@ -2644,7 +2644,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         verdict: b.verdict,
         summary: b.summary,
         findings: b.findings as string[] | undefined,
-        workSessionId: b.workSessionId,
+        workSessionId: b.workSessionId.trim(),
       });
       return json({ proposal });
     }

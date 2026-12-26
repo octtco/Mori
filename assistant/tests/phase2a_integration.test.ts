@@ -1,3 +1,4 @@
+import { completedReview } from "./fixtures/evolution_review.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -660,11 +661,22 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
     expect(noImplVer.data.proposal.failureReason).toMatch(/implementerAgentId/i);
     await apiJson(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(noImplId)}/reject`, { reason: "cleanup" });
 
-    // Independent cross-review approved
+    // Phase 2: Spoofing POST /review without a verified completed readonly workSessionId is rejected with 400!
+    const spoofedRev = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(propId)}/review`, {
+      reviewerAgentId: "codex",
+      verdict: "approved",
+      summary: "Attempt spoofed review without real readonly session",
+    });
+    expect(spoofedRev.status).toBe(400);
+
+    const verifiedRevSessionId = completedReview(
+      app.db, app.selfEvolution.getProposal(propId)!, "Clean isolated helper with zero red-line violations.",
+    ).workSessionId;
     const crossRev = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(propId)}/review`, {
       reviewerAgentId: "codex",
       verdict: "approved",
       summary: "Clean isolated helper with zero red-line violations.",
+      workSessionId: verifiedRevSessionId,
     });
     expect(crossRev.status).toBe(200);
     expect(crossRev.data.proposal.crossReview.verdict).toBe("approved");
@@ -722,10 +734,12 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
       runGit(wt, ["add", `assistant/src/agent/rej_${suffix}.ts`]);
       runGit(wt, ["commit", "-m", `test reject ${suffix}`]);
       await apiJson(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(id)}/verify`);
+      const revSid = completedReview(app.db, app.selfEvolution.getProposal(id)!, "Reviewed").workSessionId;
       await apiJson(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(id)}/review`, {
         reviewerAgentId: "codex",
         verdict: "approved",
         summary: "Reviewed",
+        workSessionId: revSid,
       });
       const ra = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(id)}/request-approval`, {});
       return { proposalId: id, approvalId: ra.data.approval.id as string };
