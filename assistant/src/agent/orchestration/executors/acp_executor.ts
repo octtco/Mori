@@ -1870,11 +1870,13 @@ export class AcpExecutor implements TaskExecutor {
 
       const executionIntent = inferIntent(Boolean(worktree?.isolated));
       const effectiveMode = this.computeEffectiveMode(Boolean(worktree?.isolated), agentConfig, executionIntent);
+      const cliSandboxActive = launch.preset.supportsSandboxFlag && launch.args.includes("--sandbox");
       const modePlan = selectNegotiatedAcpMode({
         availableModes: sessionModes?.availableModes,
         currentModeId: sessionModes?.currentModeId,
         intent: executionIntent,
         configuredMode: effectiveMode,
+        cliSandboxActive,
       });
 
       let negotiatedMode: string | null = modePlan.matchedModeId;
@@ -1901,10 +1903,7 @@ export class AcpExecutor implements TaskExecutor {
         : (worktree?.isolated ? "isolated" : "host");
       const modeVerified = Boolean(modePlan.matchedModeId) && !modeSetFailed;
       const hasGitBoundary = Boolean(worktree?.isolated && worktree.baseCommit) && fs.existsSync(path.join(execCwd, ".git"));
-      // B3: Sandbox is only verified when either the CLI actually received `--sandbox`
-      // (`preset.supportsSandboxFlag && agentConfig.sandbox`) OR the agent negotiated a true
-      // provider-sandboxed mode (`workspace-write` / verified readonly mode) from `availableModes`.
-      const cliSandboxActive = launch.preset.supportsSandboxFlag && launch.args.includes("--sandbox");
+      // B3: Only native workspace-write modes can establish write isolation without the CLI sandbox.
       const modeSandboxActive = modeVerified && isVerifiedIsolatedWriteModeId(negotiatedMode);
       const readonlyModeVerified = modeVerified && isVerifiedReadonlyModeId(negotiatedMode);
       const effectiveSandboxed = boundaryEnv === "readonly"

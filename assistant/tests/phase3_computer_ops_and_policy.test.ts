@@ -186,6 +186,16 @@ describe("Wave 3A computer operations", () => {
     expect(extractUnparsedCommandFamilyKeys("echo a && env CI=1 bun test>/tmp/log")).toContain("execute:bun:test");
   });
 
+  test("local_fs defers home and backup resolution until use and fails closed on inaccessible paths", async () => {
+    const missing = "/nonexistent/sandbox-blocked-home";
+    const args = { action: "mkdir", path: "Desktop/new" };
+    for (const options of [{ homeDir: missing }, { homeDir: tempDir(), backupDir: path.join(missing, "undo") }]) {
+      const tool = createLocalFsTool(options);
+      expect(tool.checkScope!(args, {})).toMatchObject({ allowed: false, reason: expect.stringMatching(/ENOENT|EPERM|EACCES/) });
+      await expect(tool.execute(args, {} as never)).rejects.toThrow(/ENOENT|EPERM|EACCES/);
+    }
+  });
+
   test("personal roots, batch movement, copy, manifest, rollback and ledger scope", async () => {
     const { call, homeDir, gateway } = fixture();
     fs.writeFileSync(path.join(homeDir, "Downloads/note"), "hello");

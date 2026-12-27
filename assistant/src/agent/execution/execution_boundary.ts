@@ -34,6 +34,7 @@ export interface NegotiatedAcpModePlan {
 // Strictly verified read-only mode IDs only (`ask` is interactive/writable and MUST NOT satisfy readonly verification).
 const READONLY_MODE_CANDIDATES = ["read-only", "readonly", "read_only"] as const;
 const WORKSPACE_WRITE_MODE_CANDIDATES = ["workspace-write", "workspace_write"] as const;
+const CLI_SANDBOX_WRITE_MODE_CANDIDATES = ["accept-edits", "default"] as const;
 const HOST_DEFAULT_MODE_CANDIDATES = ["default", "ask", "plan", "read-only"] as const;
 
 export function isVerifiedReadonlyModeId(modeId: string | null | undefined): boolean {
@@ -65,6 +66,7 @@ export function selectNegotiatedAcpMode(params: {
   currentModeId?: string | null;
   intent: ExecutionModeIntent;
   configuredMode?: string | null;
+  cliSandboxActive?: boolean;
 }): NegotiatedAcpModePlan {
   const available = (params.availableModes ?? []).filter((m) => typeof m?.id === "string" && m.id.trim().length > 0);
   const currentLower = (params.currentModeId ?? "").trim().toLowerCase();
@@ -76,6 +78,12 @@ export function selectNegotiatedAcpMode(params: {
       candidates.push(...READONLY_MODE_CANDIDATES);
     } else if (params.intent === "workspace_write") {
       candidates.push(...WORKSPACE_WRITE_MODE_CANDIDATES);
+      // These modes retain shell permission callbacks but provide no isolation on their own.
+      if (params.cliSandboxActive === true) {
+        const preferred = CLI_SANDBOX_WRITE_MODE_CANDIDATES.find(mode => mode === configured.toLowerCase());
+        if (preferred) candidates.push(preferred);
+        candidates.push(...CLI_SANDBOX_WRITE_MODE_CANDIDATES.filter(mode => mode !== preferred));
+      }
     } else {
       if (configured && ["default", "plan", "ask", "read-only"].includes(configured.toLowerCase())) {
         candidates.push(configured);

@@ -364,6 +364,85 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(failRes.error).toContain("验证隔离边界");
   });
 
+  const agyModes = ["default", "accept-edits", "auto", "plan"].map(id => ({ id }));
+
+  test("agy write modes require CLI sandboxing, never replace native isolation or satisfy readonly", () => {
+    const write = { availableModes: agyModes, intent: "workspace_write", cliSandboxActive: true } as const;
+    expect(selectNegotiatedAcpMode(write).matchedModeId).toBe("accept-edits");
+    expect(selectNegotiatedAcpMode({ ...write, configuredMode: "default" }).matchedModeId).toBe("default");
+    expect(selectNegotiatedAcpMode({ ...write, configuredMode: "auto" }).matchedModeId).toBe("accept-edits");
+    expect(selectNegotiatedAcpMode({ ...write, availableModes: [{ id: "default" }] }).matchedModeId).toBe("default");
+    expect(selectNegotiatedAcpMode({ availableModes: agyModes, intent: "workspace_write" }).matchedModeId).toBeNull();
+    expect(selectNegotiatedAcpMode({ ...write, cliSandboxActive: false }).matchedModeId).toBeNull();
+    expect(selectNegotiatedAcpMode({ ...write, intent: "readonly" }).matchedModeId).toBeNull();
+    expect(selectNegotiatedAcpMode({
+      ...write, availableModes: [...agyModes, { id: "workspace-write" }], configuredMode: "default",
+    }).matchedModeId).toBe("workspace-write");
+    expect(selectNegotiatedAcpMode({
+      ...write, availableModes: [{ id: "auto" }, { id: "agent" }, { id: "agent-full-access" }],
+    }).matchedModeId).toBeNull();
+  });
+
+  test.each([true, false])("agy workspace_write enforces isolation and host permissions with sandbox=%j", async (sandbox) => {
+    const root = makeTempDir("pa-p1-agy-");
+    const repo = createTempGitRepo("pa-p1-agy-repo-");
+    const worktreePath = path.join(root, "worktree");
+    runGit(repo, ["worktree", "add", "--detach", worktreePath, "HEAD"]);
+    const logFile = path.join(root, "acp.log");
+    const modesFile = path.join(root, "modes.json");
+    const binaryPath = createPhase1MockAcpBinary(root, logFile, modesFile);
+    fs.writeFileSync(modesFile, JSON.stringify({ modes: { currentModeId: "default", availableModes: agyModes } }));
+    const db = new KernelDatabase({ dataDir: path.join(root, "data"), migrationsDir: MIGRATIONS_DIR });
+    cleanups.push(() => db.close());
+    const policy = new PermissionPolicyManager(db, "balanced");
+    policy.addRule({ decision: "deny", pattern: "acp:execute:bun:run" });
+    const executor = new AcpExecutor(
+      { agentId: "agy", binaryPath, sandbox, mode: "accept-edits", worktreeIsolation: false },
+      undefined, undefined, policy,
+    );
+    cleanups.push(() => executor.dispose());
+
+    const commands = {
+      test: "HOME=/tmp bun test assistant/tests/example.test.ts",
+      search: 'grep -rn "foo\\|bar" assistant/src/agent',
+      destructive: "rm -rf /",
+      push: "git push origin main",
+      secret: "cat .env",
+      kernel: "cat assistant/src/kernel/db.ts",
+      denied: "bun run lint",
+    };
+    const steps = Object.entries(commands).map(([stepId, command]) => ({
+      stepId, emitToolCall: true,
+      toolCall: { toolCallId: stepId, title: stepId, kind: "execute", rawInput: { command } },
+    }));
+    const res = await executor.execute({
+      workSession: db.createSession({ kind: "work", title: "agy", channel: "work", dataClass: "personal", taskSpecJson: "{}" }),
+      prompt: `P1_SCENARIO:${JSON.stringify({ steps })}`,
+      dataClass: "personal",
+      cwd: repo,
+      worktreePath,
+      executionModeIntent: "workspace_write",
+      backgroundApprovalPolicy: "pause_and_release",
+    });
+    if (!sandbox) {
+      expect(res.outcome).toMatchObject({ kind: "blocked", reason: "isolation_unavailable" });
+      expect(res.toolExecutions).toHaveLength(0);
+      return;
+    }
+    expect(res.executionBoundary).toMatchObject({
+      verified: true, sandboxed: true, environment: "isolated", negotiatedMode: "accept-edits",
+    });
+    const events = fs.readFileSync(logFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(events.filter(e => e.event === "set_mode")).toEqual([{ event: "set_mode", modeId: "accept-edits" }]);
+    expect(Object.fromEntries(events.filter(e => e.event === "perm_reply").map(e => [e.stepId, e.chosen]))).toEqual({
+      test: "allow_once", search: "allow_once", destructive: "reject_once", push: "cancelled",
+      secret: "reject_once", kernel: "reject_once", denied: "reject_once",
+    });
+    expect(res.toolExecutions.map(e => e.permissionMode)).toEqual([
+      "isolated_execution", "isolated_execution", "host_policy", "host_policy", "host_policy", "host_policy", "host_policy",
+    ]);
+  });
+
   test("A02–A04, A09–A10, C01 & finalMessageText: verified isolated boundary allows complex benign shell, still blocks hard red-lines & persistent deny even with dangerouslySkipPermissions, and captures clean finalMessageText", async () => {
     const root = makeTempDir("pa-p1-iso-");
     const repo = createTempGitRepo("pa-p1-iso-repo-");

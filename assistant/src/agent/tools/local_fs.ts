@@ -32,21 +32,31 @@ function version(file: string) {
   return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
 }
 
-export function createLocalFsTool(options: LocalFsOptions = {}): ToolHandler {
-  const rawHome = path.resolve(options.homeDir ?? os.homedir());
+function resolveLayout(rawHome: string, allowedWriteRoots?: string[], backupDir?: string) {
   const home = fs.realpathSync(rawHome);
   const canonical = (file: string) => isInsideRoot(file, rawHome) ? path.resolve(home, path.relative(rawHome, file)) : file;
-  const roots = (options.allowedWriteRoots ?? ["Desktop", "Downloads", "Documents"].map(d => path.join(home, d)))
+  const roots = (allowedWriteRoots ?? ["Desktop", "Downloads", "Documents"].map(d => path.join(home, d)))
     .map(r => canonical(path.resolve(home, r)));
-  const backup = options.backupDir ?? path.join(home, ".alcor-undo");
+  const backup = backupDir ?? path.join(home, ".alcor-undo");
   const store = path.join(fs.realpathSync(path.dirname(backup)), path.basename(backup));
+  return { home, roots, store, canonical };
+}
+
+export function createLocalFsTool(options: LocalFsOptions = {}): ToolHandler {
+  const rawHome = path.resolve(options.homeDir ?? os.homedir());
+  const allowedWriteRoots = options.allowedWriteRoots?.slice();
+  const backupDir = options.backupDir;
+  let layout: ReturnType<typeof resolveLayout> | undefined;
+  const getLayout = () => layout ??= resolveLayout(rawHome, allowedWriteRoots, backupDir);
   const resolve = (raw: unknown) => {
+    const { home, roots, store, canonical } = getLayout();
     const target = resolveWritePath(typeof raw === "string" && path.isAbsolute(raw) && !raw.split("/").includes("..") ? canonical(raw) : raw, home, roots);
     if (isInsideRoot(target, store)) throw new Error("Protected backup directory");
     return target;
   };
   const copy = (source: string, dest: string) => fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
   const plan = (args: Record<string, unknown>) => {
+    const { store } = getLayout();
     const undo = args.action === "undo";
     const id = undo ? String(args.undoId ?? "") : crypto.randomUUID();
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid undoId");
@@ -134,6 +144,7 @@ export function createLocalFsTool(options: LocalFsOptions = {}): ToolHandler {
       if (verdict.decision !== "allow" && (verdict.decision !== "ask"
         || !options.policy?.isApprovedDispatch("local_fs", args, ctx, targetVersion))) throw new Error(verdict.reasonCode);
       if (!undo) {
+        const { store } = getLayout();
         fs.mkdirSync(store, { recursive: true, mode: 0o700 });
         fs.mkdirSync(dir, { mode: 0o700 });
       }
