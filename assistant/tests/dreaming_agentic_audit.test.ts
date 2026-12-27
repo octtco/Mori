@@ -578,7 +578,10 @@ describe("DreamingAuditAgent — Read-Only Multi-Step Agentic Self-Reflection", 
       });
       expect(callCount).toBe(2);
       expect(res.ok).toBe(true);
-      expect(res.truncated).toBeUndefined();
+      expect(res.truncated).toBe(true);
+      expect(res.reportTruncated).toBe(true);
+      expect(res.structuredRecovered).toBe(true);
+      expect(res.structuredExtractionTruncated).toBeUndefined();
       expect(res.healthScore).toBe(7.4);
       expect(res.findings).toHaveLength(1);
       expect(res.evolutionProposals).toHaveLength(1);
@@ -588,6 +591,154 @@ describe("DreamingAuditAgent — Read-Only Multi-Step Agentic Self-Reflection", 
       expect(res.markdownReport).toContain("综合评分：7.4 / 10");
     } finally {
       app.shutdown();
+    }
+  });
+
+  test("preserves prose truncation and structured recovery status through DreamingService report, trace span, and reflection appendix", async () => {
+    let callCount = 0;
+    const provider: ModelProvider = {
+      name: "two_stage_service_stub",
+      model: "gpt-6.3-astra",
+      isMock: false,
+      async *stream() {
+        callCount += 1;
+        if (callCount === 1) {
+          yield {
+            type: "completed",
+            text: "# Alcor 每日只读反思报告（Alcor Agentic Auditor）\n\n## 1. 过去 24 小时运行健康总评（满分 10 分）\n**综合评分：7.6 / 10**\n\n长篇审计正文在结尾前触及输出上限而被截断，尚未输出末尾结构化 JSON 块，包含完整的一手取证与源码核验。",
+            usage: { inputTokens: 3000, cachedTokens: 0, outputTokens: 16384, estimatedCostUsd: 0.05 },
+            finishReason: "length",
+          };
+          return;
+        }
+        yield {
+          type: "completed",
+          text: JSON.stringify({
+            healthScore: 7.6,
+            summary: "正文截断后补提取成功恢复结构化字段。",
+            findings: [
+              {
+                title: "P1-01 截断状态覆盖",
+                blindSpot: "正文触顶截断后补提取成功会清空截断标记。",
+                minimalImprovement: "分离 reportTruncated 与 structuredRecovered。",
+                evidenceRefs: ["trace:tr_trunc_demo"],
+                suggestedArea: "observability",
+              },
+            ],
+            decisionPointCandidates: [],
+            evolutionProposals: [],
+          }),
+          usage: { inputTokens: 19000, cachedTokens: 18500, outputTokens: 220, estimatedCostUsd: 0.01 },
+          finishReason: "stop",
+        };
+      },
+    };
+
+    const { app } = makeTempApp(provider);
+    try {
+      const res = await app.dreamingService.runDream({ force: true, windowHours: 24 });
+      expect(res.ran).toBe(true);
+      const report = res.report!;
+
+      expect(report.agenticAuditMeta).toEqual({
+        stepsUsed: 2,
+        toolCallsUsed: 0,
+        healthScore: 7.6,
+        truncated: true,
+        reportTruncated: true,
+        structuredRecovered: true,
+      });
+      expect(report.notes.some((n) => n.includes("正文输出触及 token 上限") && n.includes("已通过补提取恢复"))).toBe(true);
+
+      const reflectionMd = fs.readFileSync(report.reflectionMarkdownPath!, "utf8");
+      expect(reflectionMd).toContain("报告完整性状态：正文输出触及上限已截断；结构化 JSON 已通过补提取恢复");
+
+      const timeline = app.traceQueries.getTimeline(report.traceId!, { depth: 1 });
+      const synthSpan = timeline?.spans.find((s) => s.name === "dreaming.synthesis");
+      const summary = synthSpan?.summary as Record<string, unknown> | undefined;
+      expect(summary?.uxReflectionTruncated).toBe(true);
+      expect(summary?.agenticTruncated).toBe(true);
+      expect(summary?.agenticReportTruncated).toBe(true);
+      expect(summary?.agenticStructuredRecovered).toBe(true);
+      expect(summary?.agenticStructuredExtractionTruncated).toBeUndefined();
+    } finally {
+      app.shutdown();
+    }
+  });
+
+  test("distinguishes non-truncated prose recovery and truncated follow-up JSON extraction", async () => {
+    const makeProvider = (secondFinishReason: "stop" | "length", secondText: string): ModelProvider => {
+      let calls = 0;
+      return {
+        name: `extract_state_${secondFinishReason}`,
+        model: "gpt-6.3-astra",
+        isMock: false,
+        async *stream() {
+          calls += 1;
+          if (calls === 1) {
+            yield {
+              type: "completed",
+              text: "# Alcor 每日只读反思报告（Alcor Agentic Auditor）\n\n## 1. 过去 24 小时运行健康总评（满分 10 分）\n**综合评分：8.5 / 10**\n\n这是一份正文完整结束、但模型遗漏输出末尾结构化 JSON 块的长篇反思报告，包含足够丰富的取证与核验细节，覆盖所有关键指标与源码分析。",
+              usage: { inputTokens: 2000, cachedTokens: 0, outputTokens: 2200, estimatedCostUsd: 0.02 },
+              finishReason: "stop",
+            };
+            return;
+          }
+          yield {
+            type: "completed",
+            text: secondText,
+            usage: { inputTokens: 4200, cachedTokens: 4000, outputTokens: secondFinishReason === "length" ? 8192 : 180, estimatedCostUsd: 0.01 },
+            finishReason: secondFinishReason,
+          };
+        },
+      };
+    };
+
+    const cleanRecoveryApp = makeTempApp(
+      makeProvider(
+        "stop",
+        JSON.stringify({
+          healthScore: 8.5,
+          summary: "正文完整且补提取成功。",
+          findings: [],
+          decisionPointCandidates: [],
+          evolutionProposals: [],
+        }),
+      ),
+    );
+    try {
+      const res = await cleanRecoveryApp.app.dreamingAuditor.runAudit({
+        windowHours: 24,
+        nowDate: new Date(),
+        headSha: "9107a62",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.truncated).toBeUndefined();
+      expect(res.reportTruncated).toBeUndefined();
+      expect(res.structuredRecovered).toBe(true);
+      expect(res.structuredExtractionTruncated).toBeUndefined();
+      expect(res.healthScore).toBe(8.5);
+    } finally {
+      cleanRecoveryApp.app.shutdown();
+    }
+
+    const truncatedExtractApp = makeTempApp(
+      makeProvider("length", '{"healthScore":8.5,"summary":"截断在半路'),
+    );
+    try {
+      const res = await truncatedExtractApp.app.dreamingAuditor.runAudit({
+        windowHours: 24,
+        nowDate: new Date(),
+        headSha: "9107a62",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.truncated).toBe(true);
+      expect(res.reportTruncated).toBeUndefined();
+      expect(res.structuredRecovered).toBeUndefined();
+      expect(res.structuredExtractionTruncated).toBe(true);
+      expect(res.healthScore).toBeNull();
+    } finally {
+      truncatedExtractApp.app.shutdown();
     }
   });
 });

@@ -242,7 +242,15 @@ export interface DreamReport {
   uxFrictionEpisodes?: DreamUxFrictionEpisode[];
   uxReflectionSummary?: string | null;
   uxReflectionFindings?: DreamUxReflectionFinding[];
-  agenticAuditMeta?: { stepsUsed: number; toolCallsUsed: number; healthScore: number | null };
+  agenticAuditMeta?: {
+    stepsUsed: number;
+    toolCallsUsed: number;
+    healthScore: number | null;
+    truncated?: boolean;
+    reportTruncated?: boolean;
+    structuredRecovered?: boolean;
+    structuredExtractionTruncated?: boolean;
+  };
   capturedDecisionPointIds?: string[];
   oneLineNotice: string | null;
   notes: string[];
@@ -853,6 +861,23 @@ function isNegativeAuditEvent(event: AuditEventRecord): boolean {
   if (event.eventType.startsWith("dreaming.")) return false;
   const lower = event.eventType.toLowerCase();
   return NEGATIVE_AUDIT_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+function formatAgenticAuditCompleteness(audit: DreamingAuditResult): string | null {
+  const reportTruncated = audit.reportTruncated ?? (audit.truncated === true && !audit.structuredExtractionTruncated);
+  const structuredExtractionTruncated = audit.structuredExtractionTruncated === true;
+  const structuredRecovered = audit.structuredRecovered === true;
+  if (!reportTruncated && !structuredExtractionTruncated && !structuredRecovered) {
+    return null;
+  }
+  const proseStatus = reportTruncated ? "正文输出触及上限已截断" : "正文完整";
+  if (structuredExtractionTruncated) {
+    return `${proseStatus}；结构化 JSON 补提取触及上限截断${structuredRecovered ? "（部分恢复）" : ""}`;
+  }
+  if (structuredRecovered) {
+    return `${proseStatus}；结构化 JSON 已通过补提取恢复`;
+  }
+  return `${proseStatus}；末尾结构化内容可能不完整`;
 }
 
 function renderReportMarkdown(report: DreamReport): string {
@@ -3474,9 +3499,20 @@ export class DreamingService {
                 uxReflectionSummary = audit.summary;
                 uxReflectionFindings = audit.findings;
                 auditDecisionPointCandidates = audit.decisionPointCandidates;
-                if (audit.truncated) {
+                const reportTruncated = audit.reportTruncated ?? (audit.truncated === true && !audit.structuredExtractionTruncated);
+                const structuredExtractionTruncated = audit.structuredExtractionTruncated === true;
+                const structuredRecovered = audit.structuredRecovered === true;
+                if (audit.truncated || reportTruncated || structuredExtractionTruncated) {
                   uxReflectionTruncated = true;
-                  notes.push("Agentic 审计输出触及 token 上限，末尾结构化内容可能不完整。");
+                  if (reportTruncated && structuredRecovered && !structuredExtractionTruncated) {
+                    notes.push("Agentic 审计正文输出触及 token 上限（正文可能不完整），结构化 JSON 已通过补提取恢复。");
+                  } else if (reportTruncated && structuredExtractionTruncated) {
+                    notes.push("Agentic 审计正文与结构化补提取均触及 token 上限，正文与末尾结构化内容均可能不完整。");
+                  } else if (!reportTruncated && structuredExtractionTruncated) {
+                    notes.push("Agentic 审计结构化补提取触及 token 上限，末尾结构化内容可能不完整。");
+                  } else {
+                    notes.push("Agentic 审计输出触及 token 上限，正文及末尾结构化内容可能不完整。");
+                  }
                 }
                 if (audit.evolutionProposals.length > 0) {
                   evolutionProposals.unshift(...audit.evolutionProposals);
@@ -3534,6 +3570,10 @@ export class DreamingService {
                     agenticStepsUsed: auditHolder.result.stepsUsed,
                     agenticToolCallsUsed: auditHolder.result.toolCallsUsed,
                     agenticHealthScore: auditHolder.result.healthScore,
+                    ...(auditHolder.result.truncated ? { agenticTruncated: true } : {}),
+                    ...(auditHolder.result.reportTruncated ? { agenticReportTruncated: true } : {}),
+                    ...(auditHolder.result.structuredRecovered ? { agenticStructuredRecovered: true } : {}),
+                    ...(auditHolder.result.structuredExtractionTruncated ? { agenticStructuredExtractionTruncated: true } : {}),
                   }
                 : {}),
               ...(uxReflectionTruncated ? { uxReflectionTruncated: true } : {}),
@@ -3650,6 +3690,10 @@ export class DreamingService {
                 stepsUsed: auditHolder.result.stepsUsed,
                 toolCallsUsed: auditHolder.result.toolCallsUsed,
                 healthScore: auditHolder.result.healthScore,
+                ...(auditHolder.result.truncated ? { truncated: true } : {}),
+                ...(auditHolder.result.reportTruncated ? { reportTruncated: true } : {}),
+                ...(auditHolder.result.structuredRecovered ? { structuredRecovered: true } : {}),
+                ...(auditHolder.result.structuredExtractionTruncated ? { structuredExtractionTruncated: true } : {}),
               },
             }
           : {}),
@@ -3663,6 +3707,7 @@ export class DreamingService {
 
       const markdownReport = renderReportMarkdown(report);
       const agenticAudit = auditHolder.result;
+      const auditCompletenessLine = agenticAudit ? formatAgenticAuditCompleteness(agenticAudit) : null;
       const reflectionMarkdown = agenticAudit?.markdownReport
         ? [
             agenticAudit.markdownReport.trim(),
@@ -3672,6 +3717,7 @@ export class DreamingService {
             "## 附录：Dreaming 后台巩固与自进化联动摘要",
             `- Run ID: \`${runId}\`${dreamTraceId ? ` · Trace: \`${dreamTraceId}\`` : ""} · Git HEAD: \`${gitSummary.headSha ?? "unknown"}\``,
             `- Agentic 审计取证：${agenticAudit.stepsUsed} 步 / ${agenticAudit.toolCallsUsed} 次只读工具调用`,
+            ...(auditCompletenessLine ? [`- 报告完整性状态：${auditCompletenessLine}`] : []),
             `- 记忆晋升：${promotedPreferences.length > 0 ? promotedPreferences.map((p) => p.title).join("；") : "无"}`,
             `- ACP 能力观测：${acpResearchNeeded.length === 0 && acpLowPassAgents.length === 0 ? "全部稳定" : `版本变更 ${acpResearchNeeded.length} 项 / 低通过率 ${acpLowPassAgents.length} 项`}`,
             `- 本次入队演进提案（${evolutionProposals.length} 条）：`,
