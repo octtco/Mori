@@ -235,7 +235,7 @@ export class NotificationManager {
       if (!row || row.status !== "pending") return;
       let details: Record<string, unknown> = {};
       try { details = JSON.parse(row.details_json || "{}") as Record<string, unknown>; } catch { /* ignore malformed details */ }
-      if (details.approvalAlreadyNotified === true) return;
+      if (details.barkNotified === true) return;
       if (details.acpPermission || row.kind === "unknown_side_effect" || details.docKey) {
         return this.automatic("approval_required", `approval:${row.id}`, {
           origin: this.extractOriginFromContainer(details),
@@ -266,7 +266,9 @@ export class NotificationManager {
       });
     }
     const digest = metadata.workerDigest as { workSessionId?: string; finalStatus?: string; approvalId?: string; approvalAlreadyNotified?: boolean } | undefined;
-    if (digest?.approvalAlreadyNotified) return;
+    // The coordinator emits inbox.updated after committing the inline card.
+    if (digest?.approvalAlreadyNotified || (digest?.approvalId && metadata.inlineApprovals)) return;
+    if (digest?.approvalId && !this.deps.db.raw.query("SELECT 1 FROM approvals_executions WHERE id=? AND status='pending'").get(digest.approvalId)) return;
     if (digest?.approvalId) return this.automatic("approval_required", "approval:" + digest.approvalId, {
       origin: msgOrigin, sessionId, messageId: id, taskId: digest.workSessionId, approvalId: digest.approvalId,
     });
@@ -366,7 +368,7 @@ export class NotificationManager {
       this.attempts.push(time);
       // The work pause can race the network response. Reserve this approval before dispatch.
       if (ctx.approvalId) {
-        this.deps.db.raw.query(`UPDATE approvals_executions SET details_json=json_set(details_json,'$.approvalAlreadyNotified',json('true'))
+        this.deps.db.raw.query(`UPDATE approvals_executions SET details_json=json_set(details_json,'$.barkNotified',json('true'))
           WHERE id=? AND record_kind='approval' AND status='pending'`).run(ctx.approvalId);
       }
       try {

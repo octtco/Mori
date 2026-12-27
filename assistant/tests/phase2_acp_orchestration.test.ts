@@ -483,6 +483,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
       app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpWorktreeIsolation: false });
 
       const { workSession, completion } = app.workSessions.spawnWorkSession({
+        backgroundApprovalPolicy: "wait",
         title: "Migration + live steer",
         goal: "[REQUIRE_PERMISSION] [WAIT_FOR_STEER] Apply schema change",
         profile: "coding",
@@ -607,6 +608,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
 
       // 2. C06: Cancel kills process group + revokes pending ACP permission card
       const hung = app.workSessions.spawnWorkSession({
+        backgroundApprovalPolicy: "wait",
         title: "Long hanging ACP task",
         goal: "[SPAWN_GRANDCHILD_AND_HANG] Simulate runaway subprocess",
         profile: "coding",

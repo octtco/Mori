@@ -150,6 +150,7 @@ export interface AcpClientOptions {
   allowGeminiApiKey?: boolean;
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
   onPermissionRequest?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
+  onPermissionError?: (error: unknown) => void;
   onFrame?: (event: AcpRawFrameEvent) => void;
   onExit?: (info: { code: number | null; signal: NodeJS.Signals | null; stderr: string }) => void;
 }
@@ -195,6 +196,7 @@ export class AcpStdioClient {
   private initialized = false;
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private updateHandler?: (event: AcpSessionUpdateEvent) => void;
+  private onPermissionError?: (error: unknown) => void;
   private permissionHandler?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
   private frameHandler?: (event: AcpRawFrameEvent) => void;
   private lastActivityAtMs = Date.now();
@@ -205,6 +207,7 @@ export class AcpStdioClient {
   constructor(private readonly options: AcpClientOptions) {
     this.updateHandler = options.onSessionUpdate;
     this.permissionHandler = options.onPermissionRequest;
+    this.onPermissionError = options.onPermissionError;
     this.frameHandler = options.onFrame;
     const env = buildSanitizedChildEnv({
       baseEnv: options.baseEnv,
@@ -235,11 +238,13 @@ export class AcpStdioClient {
   public recordActivity(): void { this.lastActivityAtMs = Date.now(); }
 
   public setHandlers(handlers: {
+    onPermissionError?: (error: unknown) => void;
     onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
     onPermissionRequest?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
     onFrame?: (event: AcpRawFrameEvent) => void;
   }): void {
     if ("onSessionUpdate" in handlers) this.updateHandler = handlers.onSessionUpdate;
+    if ("onPermissionError" in handlers) this.onPermissionError = handlers.onPermissionError;
     if ("onPermissionRequest" in handlers) this.permissionHandler = handlers.onPermissionRequest;
     if ("onFrame" in handlers) this.frameHandler = handlers.onFrame;
   }
@@ -415,6 +420,7 @@ export class AcpStdioClient {
           this.writeFrame({ jsonrpc: "2.0", id, result: response }, "permission_response");
         }
       } catch (err) {
+        this.onPermissionError?.(err);
         if (this.isAlive()) {
           this.writeFrame({
             jsonrpc: "2.0",
@@ -422,7 +428,6 @@ export class AcpStdioClient {
             result: { outcome: { outcome: "cancelled" } },
           }, "permission_response");
         }
-        void err;
       }
       return;
     }

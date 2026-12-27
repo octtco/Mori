@@ -9,6 +9,7 @@ import { COMPANION_GROUNDING_PROTOCOL } from "./agent/identity/kernel_prompt.ts"
 import {
   AcpCapabilityStore, collectWikiUnavailableAcpWarnings, createAcpAgentManageTool,
 } from "./agent/orchestration/acp_capability_store.ts";
+import { ApprovalCoordinator } from "./agent/execution/approval_coordinator.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
 import { DeviceNodeHub, type DeviceNodeHubOptions } from "./agent/orchestration/device_node_hub.ts";
 import { DreamingAuditAgent } from "./agent/orchestration/dreaming_auditor.ts";
@@ -859,6 +860,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       },
     },
   );
+  const approvals = new ApprovalCoordinator(db, sideEffectLedger, runtime, workSessions, acpExecutor, permissionPolicy);
+  acpExecutor.approvals = workSessions.approvals = approvals;
   workSessions.reconcileDeletedEvolutionWorktreeSessions(path.join(config.dataDir, "evolution", "worktrees"));
   const decisionPointStore = new DecisionPointStore(config.dataDir, db);
   const dreamingAuditor = new DreamingAuditAgent({
@@ -971,6 +974,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         cwd: worktreePath,
         worktreePath,
         executionModeIntent: "workspace_write",
+        requireVerifiedBoundary: true,
         backgroundApprovalPolicy: "pause_and_release",
         ignoreBackgroundPause: runOptions?.ignoreBackgroundPause === true,
         nodeId: "local",
@@ -1062,7 +1066,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       }
       selfEvolution.assertVerifiedPatchCurrent(proposal);
       const spawned = workSessions.spawnWorkSession({
-        sourceKind: "evolution",
+        sourceKind: "evolution_review",
         parentSessionId: null,
         title: ctx?.protocolRetry
           ? `独立评审协议重提（第 ${ctx.round} 轮）：${proposal.title}`
@@ -1470,6 +1474,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   // Remote recovery needs the running attempt before generic orphan handling closes it.
   workSessions.reconcileInterruptedRemoteWorkSessions("检测到远程后台任务在 Hub 重启时中断，等待目标设备重新上线后自动续跑。");
   for (const { id } of interrupted) workSessions.pauseOrphan(id, true);
+  approvals.recover();
   workSessions.recoverPendingDeliveries();
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime, traceStore });
   routinesRef = routines;

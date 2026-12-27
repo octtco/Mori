@@ -452,6 +452,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
       const { workSession, completion } = app.workSessions.spawnWorkSession({
         parentSessionId: mainSession.id,
         title: "ACP 帧流与权限追踪测试",
+        backgroundApprovalPolicy: "wait",
         goal: "Run [NEED_PERM] and [EDIT_FILE] in isolated worktree",
         profile: "coding",
         executor: "acp",

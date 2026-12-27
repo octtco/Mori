@@ -204,6 +204,11 @@ export class RecoveryWatchdog {
       if (!approval.expiresAt) continue;
       const expMs = Date.parse(approval.expiresAt);
       if (Number.isFinite(expMs) && nowMs > expMs) {
+        if (approval.details.acpPermission && this.workSessions.approvals) {
+          this.workSessions.approvals.resolve(approval.id, "expire");
+          expiredApprovalsCleaned++;
+          continue;
+        }
         this.toolGateway.ledger.resolveApproval(approval.id, "expired", "Approval expired during watchdog sweep", "expired");
         if (approval.toolExecutionId) {
           const ex = this.toolGateway.ledger.getExecution(approval.toolExecutionId);
@@ -230,6 +235,7 @@ export class RecoveryWatchdog {
       if (this.workSessions.pauseOrphan(w.id)) stalledActiveWorkPaused += 1;
     }
 
+    this.workSessions.approvals?.recover(nowMs);
     this.workSessions.recoverPendingDeliveries();
 
     // Re-verify unknown side effects without blind retries (C03)

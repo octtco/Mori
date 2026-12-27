@@ -98,7 +98,8 @@ export interface WorkScopeViolation {
 
 export interface WorkTaskSpec {
   deliveryIntent?: WorkDeliveryIntent | null;
-  sourceKind?: "user_turn" | "routine" | "api" | "evolution";
+  sourceKind?: import("./execution_policy.ts").ExecutionSource;
+  approvalGrantId?: string;
   sourceMessageIds?: string[];
   sourceRevision?: number;
   reworkCount?: number;
@@ -468,7 +469,7 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       ? (p.nodePolicy as NodeExecutionPolicy)
       : (parsedNodeId !== "local" ? "pinned_node" : "local");
     return {
-      sourceKind: p.sourceKind === "user_turn" || p.sourceKind === "routine" || p.sourceKind === "api" || p.sourceKind === "evolution"
+      sourceKind: p.sourceKind === "user_turn" || p.sourceKind === "routine" || p.sourceKind === "api" || p.sourceKind === "evolution" || p.sourceKind === "evolution_review"
         ? p.sourceKind : undefined,
       sourceMessageIds: Array.isArray(p.sourceMessageIds) ? p.sourceMessageIds.filter((id) => typeof id === "string") : undefined,
       sourceRevision: Number.isSafeInteger(p.sourceRevision) ? p.sourceRevision : undefined,
@@ -537,6 +538,7 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       backgroundApprovalPolicy: p.backgroundApprovalPolicy === "pause_and_release" || p.backgroundApprovalPolicy === "wait"
         ? p.backgroundApprovalPolicy
         : undefined,
+      approvalGrantId: typeof p.approvalGrantId === "string" ? p.approvalGrantId : undefined,
       pendingApprovalId: typeof p.pendingApprovalId === "string" && p.pendingApprovalId.trim() ? p.pendingApprovalId.trim() : null,
       lastOutcome: p.lastOutcome && typeof p.lastOutcome === "object" && typeof (p.lastOutcome as { kind?: unknown }).kind === "string"
         ? p.lastOutcome
@@ -650,6 +652,20 @@ export class RuntimeTaskExecutor implements TaskExecutor {
 
 /** Isolated background Work Sessions mounted on `TaskExecutor`, with disk-backed versioned artifacts. */
 export class WorkSessionManager {
+  public approvals?: import("./approval_coordinator.ts").ApprovalCoordinator;
+
+  public finishApprovalPause(approval: import("../../types.ts").ApprovalRequestRecord, detail: string) {
+    const work = this.db.getSession(approval.sessionId);
+    if (work?.status !== "paused" || work.taskRevision !== approval.taskRevision) return;
+    const spec = parseTaskSpec(work.taskSpecJson);
+    if (spec.pendingApprovalId !== approval.id) return;
+    spec.pendingApprovalId = null;
+    spec.pauseReason = detail;
+    spec.lastOutcome = { kind: "blocked", reason: approval.status === "rejected" ? "permission_denied" : "approval_expired",
+      detail, approvalId: approval.id, taskId: work.id, attemptId: approval.attemptId ?? undefined, taskRevision: work.taskRevision };
+    this.db.updateSessionTaskSpec(work.id, JSON.stringify(spec));
+  }
+
   private readonly artifactsPath: string;
   private readonly artifactsDir: string;
   private artifacts: ArtifactRecord[] = [];
@@ -727,7 +743,7 @@ export class WorkSessionManager {
   }
 
   private projectSources(spec: WorkTaskSpec, external: boolean, ids = spec.sourceMessageIds): string {
-    if (!ids?.length || spec.sourceKind !== "user_turn") return "";
+    if (!ids?.length) return "";
     // Only IDs authorized at capture can survive. The current receiving slot can further narrow them.
     const scope = this.gateway?.getChannelDataScope(external ? "companion" : "worker");
     return formatTaskSource(this.authorizedSources(spec.parentSessionId, ids, scope, external, spec.allowRestrictedModelEgress));
@@ -1054,7 +1070,7 @@ export class WorkSessionManager {
   private commitReport(work: SessionRecord, spec: WorkTaskSpec, kind: WorkDeliveryIntent["kind"],
     payload?: WorkDeliveryIntent["summaryPayload"], artifact?: ArtifactRecord) {
     const status = kind === "completed" ? "completed" : kind === "cancelled" ? "cancelled" : "paused";
-    const silent = !spec.parentSessionId || status === "cancelled";
+    const silent = !spec.parentSessionId || spec.lastOutcome?.kind === "cancelled";
     const intent = deliveryIntent(work, kind, silent, spec.lastOutcome?.attemptId);
     const state = this.workState(work.id);
     const artifacts = this.listArtifacts(work.id);
@@ -1064,7 +1080,14 @@ export class WorkSessionManager {
     const approval = spec.lastOutcome?.kind === "unknown" ? state.approvals.find((a) => a.kind === "unknown_side_effect")
       : spec.pendingApprovalId ? this.sideEffects.getApproval(spec.pendingApprovalId) : null;
     intent.approvalId = approval?.id ?? null;
-    if (approval) intent.approvalAlreadyNotified = approval.details.approvalAlreadyNotified === true;
+    if (approval) {
+      intent.approvalAlreadyNotified = approval.details.barkNotified === true;
+      if (typeof approval.details.chatMessageId === "string") {
+        intent.state = "delivered";
+        intent.deliveredMessageId = approval.details.chatMessageId;
+        delete intent.summaryPayload;
+      }
+    }
     spec.deliveryIntent = intent;
     this.db.updateSessionTaskSpec(work.id, JSON.stringify(spec));
     this.db.updateSessionStatus(work.id, status);
@@ -1078,7 +1101,7 @@ export class WorkSessionManager {
       ?? (unknown ? state.approvals.find((a) => a.kind === "unknown_side_effect")?.id : null);
     if (approvalId && !intent.approvalAlreadyNotified) {
       intent.approvalId = approvalId;
-      intent.approvalAlreadyNotified = this.sideEffects.getApproval(approvalId)?.details.approvalAlreadyNotified === true;
+      intent.approvalAlreadyNotified = this.sideEffects.getApproval(approvalId)?.details.barkNotified === true;
     }
     if (unknown || !state.unknownCount) return false;
     const attemptId = spec.lastOutcome?.attemptId;
@@ -1110,6 +1133,10 @@ export class WorkSessionManager {
         || this.db.getState("restore_paused") === "true") return false;
       const spec = parseTaskSpec(work.taskSpecJson);
       if (fromStartup && (spec.waitingForNodeId || spec.pendingClarification || isPending(spec.deliveryIntent))) return false;
+      if (spec.pendingApprovalId && this.sideEffects.getApproval(spec.pendingApprovalId)?.details.acpPermission) {
+        this.db.updateSessionStatus(work.id, "paused");
+        return true;
+      }
       spec.pauseReason = "后台任务异常中断，请核实执行进度后恢复。";
       const attempt = this.db.listWorkAttempts(workSessionId, 1)[0];
       this.commitPause(work, spec, attempt?.status === "running" ? attempt.id : undefined);
@@ -1903,6 +1930,7 @@ export class WorkSessionManager {
     note?: string,
     options?: {
       bumpTaskRevision?: boolean;
+      approvalGrantId?: string;
       sourceMessageIds?: readonly string[];
       callerScope?: ChannelDataScope;
       temporaryOverride?: Omit<TemporaryConstraintOverride, "taskRevision">;
@@ -1934,6 +1962,9 @@ export class WorkSessionManager {
     const running = this.running.get(workSessionId);
     const activeRun = running && running.token === this.runTokens.get(workSessionId);
     const spec = parseTaskSpec(session.taskSpecJson);
+    if (action === "resume" && spec.pendingApprovalId && this.sideEffects.getApproval(spec.pendingApprovalId)?.status === "pending") {
+      throw new Error("任务仍在等待审批，请先批准或拒绝该操作。");
+    }
     const restart = action === "update" && session.status === "completed" && isPending(spec.deliveryIntent)
       && spec.deliveryIntent.kind === "completed" && !this.backgroundPaused();
     if (restart) {
@@ -1950,14 +1981,13 @@ export class WorkSessionManager {
       spec.reworkCount = spec.continuationCount = 0;
       spec.internalReworkInstruction = spec.lastAcceptance = spec.shadowReview = undefined;
     }
-    const addedSources = (action === "update" || action === "resume") && spec.sourceKind !== "evolution"
+    const addedSources = (action === "update" || action === "resume") && spec.sourceKind !== "evolution" && spec.sourceKind !== "evolution_review"
       ? this.authorizedSources(session.parentSessionId ?? null, options?.sourceMessageIds ?? [], options?.callerScope,
           false, spec.allowRestrictedModelEgress).filter((m) => !spec.sourceMessageIds?.includes(m.id)) : [];
     const addedIds = addedSources.map((m) => m.id);
     if (addedIds.length) {
       const nextClass = resolveEffectiveDataClass([session.dataClass, ...addedSources.map((m) => m.dataClass)]) as StoredDataClass;
       if (nextClass !== session.dataClass) this.db.updateSessionDataClass(workSessionId, nextClass);
-      spec.sourceKind = "user_turn";
       spec.sourceMessageIds = [...(spec.sourceMessageIds ?? []), ...addedIds];
       spec.sourceRevision = (spec.sourceRevision ?? 0) + 1;
       spec.shadowReview = undefined;
@@ -1969,6 +1999,7 @@ export class WorkSessionManager {
       spec.waitingForDeviceReason = null;
       if (action === "resume") {
         spec.scopeViolation = null;
+        spec.approvalGrantId = options?.approvalGrantId;
         spec.pendingApprovalId = null;
         spec.lastOutcome = null;
       }
@@ -2035,6 +2066,7 @@ export class WorkSessionManager {
       spec.pendingUpdates.push({ id: updateId, text, createdAt: new Date().toISOString() });
     }
     if (action === "pause" || action === "cancel") {
+      spec.approvalGrantId = undefined;
       const attemptId = this.getActiveAttemptId(workSessionId);
       if (attemptId) this.db.updateWorkAttempt(attemptId, {
         status: action === "pause" ? "paused" : "cancelled", finishedAt: new Date().toISOString(), errorText: note ?? null,
@@ -2114,6 +2146,10 @@ export class WorkSessionManager {
       if (action === "cancel") {
         for (const a of this.sideEffects.listApprovals("pending")) {
           if (a.sessionId !== workSessionId || a.kind === "unknown_side_effect") continue;
+          if (a.details.acpPermission && this.approvals) {
+            this.approvals.resolve(a.id, "revoke");
+            continue;
+          }
           this.sideEffects.resolveApproval(a.id, "expired", "Work session cancelled");
           if (a.toolExecutionId && this.sideEffects.getExecution(a.toolExecutionId)?.status === "awaiting_approval") {
             this.sideEffects.transitionExecution(a.toolExecutionId, "rejected", { errorText: "Work session cancelled" });
@@ -2548,7 +2584,9 @@ export class WorkSessionManager {
           requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
           ...(initSpec.executionModeIntent ? { executionModeIntent: initSpec.executionModeIntent } : {}),
           ...(initSpec.requireVerifiedBoundary === true ? { requireVerifiedBoundary: true } : {}),
-          ...(initSpec.backgroundApprovalPolicy ? { backgroundApprovalPolicy: initSpec.backgroundApprovalPolicy } : {}),
+          sourceKind: initSpec.reviewBinding ? "evolution_review" : initSpec.sourceKind,
+          backgroundApprovalPolicy: initSpec.backgroundApprovalPolicy ?? "pause_and_release",
+          approvalGrantId: initSpec.approvalGrantId,
           isAuthorized: () => !this.fenceFailure(fence),
           sourceContext: (outbound) => {
             if (this.fenceFailure(fence) || current.parentSessionId !== initSpec.parentSessionId) return "";
@@ -2843,7 +2881,7 @@ export class WorkSessionManager {
         return { ...common, kind: "failed", reason: result.error, retryable: false };
       }
       if (result.aborted) {
-        return { ...common, kind: "cancelled", reason: "user", detail: curReason || "执行已中断。" };
+        return { ...common, kind: "failed", errorCode: "execution_interrupted", reason: curReason || "执行已中断。", retryable: true };
       }
       if (curReason) {
         return {
@@ -2875,7 +2913,7 @@ export class WorkSessionManager {
         this.db.raw.transaction(() => {
           if (this.fenceFailure(fence)) return;
           this.db.updateWorkAttempt(attempt.id, { status: "paused", finishedAt: new Date().toISOString() });
-          const next = { ...spec, pauseReason: undefined, pendingApprovalId: null, lastOutcome: null,
+          const next = { ...spec, pauseReason: undefined, pendingApprovalId: null, lastOutcome: null, approvalGrantId: liveApproval.id,
             deliveryIntent: deliveryIntent(latest, "paused", true, attempt.id) };
           this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(next));
         }).immediate();
@@ -2893,20 +2931,20 @@ export class WorkSessionManager {
         );
         return this.runWorkPass(workSessionId, token);
       }
-      if (liveApproval?.status === "rejected") {
+      if (liveApproval?.status === "rejected" || liveApproval?.status === "expired") {
         finalOutcome = {
           kind: "blocked",
           taskId: workSessionId,
           attemptId: attempt.id,
           taskRevision,
-          reason: "permission_denied",
+          reason: liveApproval.status === "expired" ? "approval_expired" : "permission_denied",
           approvalId: blockedApprovalId,
-          detail: "用户已拒绝该后台审批请求，任务已暂停。",
+          detail: liveApproval.status === "expired" ? "审批已失效，任务已暂停。" : "用户已拒绝该后台审批请求，任务已暂停。",
         };
         reason = finalOutcome.detail;
       }
     }
-    const ordinary = spec.sourceKind !== "evolution" && !isWorkSourceRevoked(this.vault, workSessionId, [])
+    const ordinary = spec.sourceKind !== "evolution" && spec.sourceKind !== "evolution_review" && !isWorkSourceRevoked(this.vault, workSessionId, [])
       && !isWorkSourceRevoked(this.vault, spec.parentSessionId ?? "", spec.sourceMessageIds ?? []);
     const reviewSessionId = () => spec.parentSessionId ?? this.db.getOrCreatePrimaryBotSession().id;
     const remote = nodeId !== "local" || target.executorName.startsWith("remote_node") || Boolean(result.nodeId && result.nodeId !== "local");
@@ -3014,6 +3052,7 @@ export class WorkSessionManager {
         ...(effectivePauseReason ? { pauseReason: effectivePauseReason } : { pauseReason: undefined }),
         ...(scopeViolation ? { scopeViolation } : {}),
         lastOutcome: finalOutcome,
+        approvalGrantId: undefined,
         lastAcceptance: finalOutcome.kind === "succeeded" || (finalOutcome.kind === "blocked" && finalOutcome.reason === "needs_human")
           ? acceptance : undefined,
         shadowReview: undefined,
@@ -3390,7 +3429,7 @@ export class WorkSessionManager {
                 if (!Number.isFinite(createdMs) || nowMs - createdMs > RETRY_DEDUP_WINDOW_MS) return false;
                 const spec = parseTaskSpec(w.taskSpecJson);
                 if (!this.visibleWorker(w, caller, ctx.channelDataScope) || spec.parentSessionId !== ctx.sessionId) return false;
-                if (spec.sourceKind === "evolution") return false;
+                if (spec.sourceKind === "evolution" || spec.sourceKind === "evolution_review") return false;
                 if (spec.sourceMessageIds?.length || ids.length) {
                   if (!callerScope || this.activeSourceScopes.get(w.id) !== callerScope || !sourceMessageIds.length
                     || spec.sourceMessageIds?.[0] !== context?.triggerUserMessageId
@@ -3454,7 +3493,8 @@ export class WorkSessionManager {
               nodeId: evolutionWorktreePath ? "local" : nodeId,
               nodePolicy: evolutionWorktreePath ? "local" : nodePolicy,
               callerScope: callerScope ?? ctx.channelDataScope,
-              sourceKind: "user_turn", sourceMessageIds,
+              sourceKind: evolutionWorktreePath ? "evolution" : sourceMessageIds.length ? "user_turn" : "api", sourceMessageIds,
+              ...(evolutionWorktreePath ? { requireVerifiedBoundary: true, executionModeIntent: "workspace_write" } : {}),
               temporaryOverrides,
               dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true,
             });

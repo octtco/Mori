@@ -536,6 +536,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     };
     const wsExp = app.workSessions.spawnWorkSession({
       title: "Approval Expiry Replay",
+      backgroundApprovalPolicy: "wait",
       goal: `P1_SCENARIO:${JSON.stringify(expScenario)}`,
       profile: "coding",
       executor: "agy",

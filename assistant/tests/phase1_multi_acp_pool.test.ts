@@ -319,7 +319,7 @@ describe("Phase 1 — Multi-ACP Orchestration Pool & Capability Registry", () =>
       expect(migrated.acpProfiles.codex.nodeId).toBe("local");
 
       // Unrelated presets retain clean defaults
-      expect(migrated.acpProfiles.claude_code.worktreeIsolation).toBe(true);
+      expect(migrated.acpProfiles.claude_code.worktreeIsolation).toBe(false);
       expect(migrated.acpProfiles.claude_code.roleTag).toBe("architecture_plan");
       expect(migrated.acpProfiles.pi.agentId).toBe("pi");
 

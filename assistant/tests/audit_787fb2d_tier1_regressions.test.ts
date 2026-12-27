@@ -213,6 +213,7 @@ describe("Audit 787fb2d Tier-1 regressions (S01 / S04 / S05 / S06 / S07 / S08)",
       });
       const mainA = appA.db.getOrCreatePrimaryBotSession();
       const { workSession } = appA.workSessions.spawnWorkSession({
+        backgroundApprovalPolicy: "wait",
         parentSessionId: mainA.id, title: "Watchdog ACP", goal: "run", profile: "coding", executor: "custom", acpAgentId: "custom", cwd: appA.workspace.workspaceDir,
       });
       let aprId: string | null = null;
@@ -246,6 +247,7 @@ describe("Audit 787fb2d Tier-1 regressions (S01 / S04 / S05 / S06 / S07 / S08)",
       });
       const mainB = appB.db.getOrCreatePrimaryBotSession();
       const { workSession } = appB.workSessions.spawnWorkSession({
+        backgroundApprovalPolicy: "wait",
         parentSessionId: mainB.id, title: "Expired Approve ACP", goal: "run", profile: "coding", executor: "custom", acpAgentId: "custom", cwd: appB.workspace.workspaceDir,
       });
       let aprId: string | null = null;

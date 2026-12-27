@@ -535,6 +535,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       ];
 
       const ws1 = app.workSessions.spawnWorkSession({
+        backgroundApprovalPolicy: "wait",
         title: "Session 1 allowSimilar test",
         goal: `SCENARIO:${JSON.stringify(session1Scenario)}`,
         profile: "coding",
@@ -586,6 +587,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
         { stepId: "s2_mkdir_2", toolCall: { toolCallId: "n2", title: "mkdir /tmp/mori-s2-b", kind: "execute", rawInput: { command: "mkdir /tmp/mori-s2-b" } } },
       ];
       const ws2 = app.workSessions.spawnWorkSession({
+        backgroundApprovalPolicy: "wait",
         title: "Session 2 isolation & optionId test",
         goal: `SCENARIO:${JSON.stringify(session2Scenario)}`,
         profile: "coding",

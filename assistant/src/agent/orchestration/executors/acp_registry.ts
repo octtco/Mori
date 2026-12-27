@@ -44,6 +44,8 @@ export interface AcpAgentPresetMeta {
   supportsSandboxFlag?: boolean;
   supportsSkipPermissionsFlag?: boolean;
   supportsLoginStatusCheck?: boolean;
+  /** Verified ACP mode IDs advertised for foreground `trusted` (`autonomous`) execution, in priority order. */
+  trustedModeCandidates?: readonly string[];
   installCommand: string;
   description: string;
 }
@@ -86,6 +88,9 @@ const DEFAULT_ROLE_TAGS: Record<AcpAgentPresetId, string> = {
   custom: "custom_coding",
 };
 
+// New ACP presets MUST follow `docs/ACP_ONBOARDING_STANDARD.md`: probe real `availableModes`,
+// declare verified `trustedModeCandidates` / `supportsSandboxFlag` / `supportsSkipPermissionsFlag` here,
+// keep `worktreeIsolation: false` by default, and never weaken self-evolution verified isolation.
 const PRESET_MAP: Record<AcpAgentPresetId, AcpAgentPresetMeta> = {
   agy: {
     id: "agy",
@@ -101,6 +106,7 @@ const PRESET_MAP: Record<AcpAgentPresetId, AcpAgentPresetMeta> = {
     supportsSandboxFlag: true,
     supportsSkipPermissionsFlag: true,
     supportsLoginStatusCheck: true,
+    trustedModeCandidates: ["auto"],
     installCommand: AGY_INSTALL_COMMAND,
     description: "Google Antigravity 官方原生 ACP v1 服务端，支持沙箱、运行中 Steer 与权限审批回调。",
   },
@@ -131,6 +137,7 @@ const PRESET_MAP: Record<AcpAgentPresetId, AcpAgentPresetMeta> = {
       "/opt/homebrew/bin/codex-acp",
       "~/.bun/bin/codex-acp",
     ],
+    trustedModeCandidates: ["agent-full-access"],
     installCommand: "npm install -g @agentclientprotocol/codex-acp",
     description: "通过官方 ACP 适配器驱动 OpenAI Codex CLI。",
   },
@@ -192,7 +199,7 @@ export function createDefaultAcpAgentProfile(agentId: AcpAgentPresetId): AcpAgen
     model: "",
     effort: "",
     sandbox: true,
-    worktreeIsolation: true,
+    worktreeIsolation: false,
     timeoutSec: DEFAULT_ACP_TIMEOUT_SEC,
   };
 }
@@ -270,6 +277,10 @@ export function parseArgsString(raw: string | undefined): string[] {
   return tokenizeArgs(raw).slice(0, 32);
 }
 
+export function disablesAcpHostPolicy(arg: string): boolean {
+  return /^--(?:dangerously-skip-permissions|dangerously-bypass-approvals-and-sandbox|yolo)(?:=|$)/.test(arg.trim());
+}
+
 /**
  * Detects inline plaintext secrets, sensitive CLI flags with literal values (e.g. `--api-key <val>`,
  * `--token=<val>`, `--secret <val>`, `--password <val>`), or env-style `KEY=secret` assignments inside `customArgs`.
@@ -282,6 +293,7 @@ export function detectSensitiveAcpArgs(raw: string | undefined): string | null {
     return "Plaintext credentials or secret tokens are not allowed in customArgs; store credentials in the Secret Store instead.";
   }
   const tokens = tokenizeArgs(trimmed);
+  if (tokens.some(disablesAcpHostPolicy)) return "customArgs may not disable host policy";
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
     if (tok.startsWith("-")) {

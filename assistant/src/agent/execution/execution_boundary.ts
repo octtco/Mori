@@ -1,9 +1,9 @@
-import path from "node:path";
+import { parseShellAction, type ShellAction } from "./acp_action.ts";
 import { isPathInsideBaseDir } from "../core/permission_policy.ts";
 import { isSensitiveLocalPath } from "../tools/local_paths.ts";
 import type { AcpSessionModeOption } from "../orchestration/executors/acp_client.ts";
 
-export type ExecutionModeIntent = "readonly" | "workspace_write" | "host_default";
+export type ExecutionModeIntent = "readonly" | "workspace_write" | "host_default" | "trusted";
 
 export type AcpPermissionDecisionSource =
   | "host_policy"
@@ -35,7 +35,7 @@ export interface NegotiatedAcpModePlan {
 const READONLY_MODE_CANDIDATES = ["read-only", "readonly", "read_only"] as const;
 const WORKSPACE_WRITE_MODE_CANDIDATES = ["workspace-write", "workspace_write"] as const;
 const CLI_SANDBOX_WRITE_MODE_CANDIDATES = ["accept-edits", "default"] as const;
-const HOST_DEFAULT_MODE_CANDIDATES = ["default", "ask", "plan", "read-only"] as const;
+const HOST_DEFAULT_MODE_CANDIDATES = ["workspace-write", "workspace_write", "default", "agent", "ask", "accept-edits"] as const;
 
 export function isVerifiedReadonlyModeId(modeId: string | null | undefined): boolean {
   const lower = (modeId ?? "").trim().toLowerCase();
@@ -67,6 +67,7 @@ export function selectNegotiatedAcpMode(params: {
   intent: ExecutionModeIntent;
   configuredMode?: string | null;
   cliSandboxActive?: boolean;
+  trustedModeCandidates?: readonly string[];
 }): NegotiatedAcpModePlan {
   const available = (params.availableModes ?? []).filter((m) => typeof m?.id === "string" && m.id.trim().length > 0);
   const currentLower = (params.currentModeId ?? "").trim().toLowerCase();
@@ -74,7 +75,11 @@ export function selectNegotiatedAcpMode(params: {
 
   if (available.length > 0) {
     const candidates: string[] = [];
-    if (params.intent === "readonly") {
+    if (params.intent === "trusted") {
+      if (params.trustedModeCandidates?.length) candidates.push(...params.trustedModeCandidates);
+      else if (!configured) candidates.push("auto", "agent-full-access");
+      else candidates.push(configured === "auto" ? "auto" : "agent-full-access");
+    } else if (params.intent === "readonly") {
       candidates.push(...READONLY_MODE_CANDIDATES);
     } else if (params.intent === "workspace_write") {
       candidates.push(...WORKSPACE_WRITE_MODE_CANDIDATES);
@@ -85,7 +90,7 @@ export function selectNegotiatedAcpMode(params: {
         candidates.push(...CLI_SANDBOX_WRITE_MODE_CANDIDATES.filter(mode => mode !== preferred));
       }
     } else {
-      if (configured && ["default", "plan", "ask", "read-only"].includes(configured.toLowerCase())) {
+      if (configured && ["default", "ask"].includes(configured.toLowerCase())) {
         candidates.push(configured);
       }
       candidates.push(...HOST_DEFAULT_MODE_CANDIDATES);
@@ -113,11 +118,12 @@ export function selectNegotiatedAcpMode(params: {
   }
 
   // Older agents must still acknowledge the requested restricted mode.
-  const fallback = params.intent === "readonly"
-    ? "read-only"
-    : params.intent === "host_default"
-      ? "default"
-      : "workspace-write";
+  const fallback = {
+    trusted: params.trustedModeCandidates?.[0] ?? (configured === "auto" ? "auto" : "agent-full-access"),
+    readonly: "read-only",
+    host_default: "default",
+    workspace_write: "workspace-write",
+  }[params.intent];
   const alreadyActive = currentLower.length > 0 && fallback.toLowerCase() === currentLower;
   return {
     matchedModeId: fallback,
@@ -229,23 +235,6 @@ export function extractUnparsedCommandFamilyKeys(command: string): string[] {
   return Array.from(keys);
 }
 
-/**
- * Extracts explicit output redirection target paths (excluding `/dev/null` and fd dups like `2>&1`)
- * from a shell command so isolated execution checks redirections against `cwd` and `/tmp`.
- */
-export function extractShellRedirectionTargets(command: string): string[] {
-  const targets: string[] = [];
-  // Match `>`, `>>`, `>|`, `&>`, `&>>`, `1>`, `2>>` with or without leading whitespace,
-  // while skipping `=>`, `->`, `<<`, and fd duplicates like `2>&1`.
-  const re = /(?<![=<-])(?:[0-9]*&?>>?|[0-9]*>\|)\s*(?!&\d+)(?:"([^"]+)"|'([^']+)'|([^\s;|&)'"]+))/g;
-  for (const m of command.matchAll(re)) {
-    const target = (m[1] ?? m[2] ?? m[3] ?? "").trim();
-    if (!target || target === "/dev/null" || target.startsWith("&")) continue;
-    targets.push(target);
-  }
-  return targets;
-}
-
 /** High-confidence secret paths (used to guard even `read`/`search` auto-approval). */
 export function isHighConfidenceSecretFilePath(rawPath: string): boolean {
   const p = rawPath.trim();
@@ -312,33 +301,40 @@ function isReadonlyGitInspection(raw: string): boolean {
   });
 }
 
-export function classifyAcpShellRisk(command: string, cwd?: string, writeRoots?: readonly string[], boundary?: ExecutionBoundary): AcpShellRiskVerdict {
+export function classifyLocalShellRisk(command: string) {
+  return classifyAcpShellRisk(command, undefined, undefined, undefined, null);
+}
+
+export function classifyAcpShellRisk(command: string, cwd?: string, writeRoots?: readonly string[], boundary?: ExecutionBoundary,
+  action: ShellAction | null = parseShellAction(command, cwd)): AcpShellRiskVerdict {
   const raw = command.trim();
   const block = (reason: string): AcpShellRiskVerdict => ({ level: "hard_red_line", reason });
   if (!raw || raw.includes("\0")) return block("invalid_command");
-  const plain = raw.replace(/['"\\]/g, "");
+  const plain = (action?.inspection ?? raw).replace(/['"\\]/g, "");
   if (ENV_INJECTION.test(plain)) {
     return block("environment_injection");
   }
   if (/(?:^|[\s;|&(/])(?:sudo|su|doas|pkexec|mkfs|fdisk|shutdown|reboot|poweroff|security|printenv)(?:$|\s)|(?:^|[;&|]\s*)env\s*$|\$(?:\{)?\w*(?:API_KEY|PASSWORD|TOKEN|SECRET)\b/im.test(plain)
+    || /\bmkfs(?:\.\w+)?\b/.test(plain)
     || /\brm\s+(?:-\S+\s+)*(?:\/(?:\*|(?:usr|etc|var|Users|Library|System|bin|sbin|private|Applications)\/?\*?)?|~\/?\*?|\$HOME\/?\*?)(?:$|[\s;&|])/im.test(plain)) {
     return block("privileged_or_critical_target");
   }
   if (/\brm\s+(?:[^;&|\n]*\s)?(?:\/(?:Users|home)\/[^/\s]+(?:\/(?:Desktop|Downloads|Documents|Library))?|(?:~|\$HOME|\$\{HOME\})\/(?:Desktop|Downloads|Documents|Library)|\$\{HOME\})(?:\/\*?)?(?=$|[\s;&|])/im.test(plain)) {
     return block("critical_home_target");
   }
-  const pathArgs = plain.replace(/\b((?:rg|grep)\s+(?:-[a-zA-Z]+\s+)*)(?:tokens?|secrets?|passwords?)(?=\s)/gi, "$1");
-  if (isHighConfidenceSecretFilePath(plain) || pathArgs.split(/[\s|;&=<>()[\]]+/).some(t => t && isSensitiveLocalPath(t))
-    || /(?:^|[\s/])assistant\/src\/kernel(?:\/|\b)|(?:^|[\s/])\.git\/(?:config|hooks|objects)\b/i.test(plain)) {
-    return block("sensitive_path");
-  }
-  if (cwd) {
-    for (const file of extractShellRedirectionTargets(raw)) {
-      const target = path.resolve(cwd, file);
-      if (file.startsWith("~") || file.split("/").includes("..") || /[$`\\*?{}]/.test(file) || isSensitiveLocalPath(target) || target.split("/").includes(".git")
-        || /(?:^|\/)assistant\/src\/kernel(?:\/|$)/i.test(target)
-        || !(writeRoots ?? [cwd, "/tmp", "/private/tmp"]).some(root =>
-          (root === cwd || file.startsWith("/")) && isPathInsideBaseDir(file, root))) return block("unsafe_redirection");
+  if (!action) {
+    // Host local_exec receives flattened argv and retains the original conservative checks.
+    if (isHighConfidenceSecretFilePath(plain) || plain.split(/[\s|;&=<>()[\]]+/).some(t => t && isSensitiveLocalPath(t))
+      || /(?:^|[\s/])assistant\/src\/kernel(?:\/|\b)|(?:^|[\s/])\.git\/(?:config|hooks|objects)\b/i.test(plain)) return block("sensitive_path");
+  } else {
+    const targets = [...action.paths, ...action.redirects];
+    const readKernel = boundary?.environment !== "isolated" && /^(?:cat|head|tail|rg|grep)\s/.test(raw) && !/[;&|<>$\x60\n]/.test(raw);
+    if (targets.some(file => isSensitiveLocalPath(file) || isHighConfidenceSecretFilePath(file)
+      || (!readKernel && /\/assistant\/src\/kernel(?:\/|$)/i.test(file)))) return block("sensitive_path");
+    if (action.ambiguous) return { ...block("unparsed_command"), confirmation: "execute" };
+    if (cwd && action.redirects.some(file => /[$\x60*?{}]/.test(file) || file.split("/").includes(".git")
+      || !(writeRoots ?? [cwd, "/tmp", "/private/tmp"]).some(root => isPathInsideBaseDir(file, root)))) {
+      return boundary?.environment === "host" ? { ...block("outside_boundary"), confirmation: "execute" } : block("unsafe_redirection");
     }
   }
   if (/\b(?:curl|wget)\b[^\n;&|]*(?:--(?:upload-file|data(?:-binary|-raw)?|form|post-file|post-data|request)=|-[dFT][^\s])/i.test(plain)
@@ -347,14 +343,20 @@ export function classifyAcpShellRisk(command: string, cwd?: string, writeRoots?:
   }
   for (const rule of RAW_HARD_RED_LINE_RES) {
     if (!rule.re.test(plain)) continue;
-    if (rule.reason === "sensitive_secret_path") return block(rule.reason);
+    if (rule.reason === "sensitive_secret_path") {
+      if (!action || /<<|\b(?:sh|bash|zsh)\s+-\w*c/.test(raw)) return block(rule.reason);
+      continue;
+    }
     const remote = /\b(?:push|publish|curl|kubectl|gh)\b/.test(plain);
     return { ...block(rule.reason), confirmation: remote ? "external_write" : "delete" };
   }
   if (/\b(?:scp|sftp|rsync|sendmail|ssh)\s|\bgh\s+(?:pr|issue|release)\s+(?:create|edit|merge|delete)/.test(plain)) {
     return { ...block("external_write"), confirmation: "external_write" };
   }
-  return READ_DIAGNOSTICS.has(raw) || /^ping -c [1-5] -t [1-5] [0-9.]+$/.test(raw) || /^git status(?: --short)?$/.test(raw)
+  const remoteInspection = action && !action.redirects.length && !/[;&|$\x60<>\n]/.test(raw)
+    && /^git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|[^\s]+)\s+)?ls-remote(?:\s+(?:--(?:heads|tags|refs|symref|exit-code)|[a-zA-Z0-9_./:@*-]+))*$/.test(raw)
+    && !/\s(?:--?upload-pack|--?exec|ext::)/.test(raw) && boundary?.environment !== "readonly";
+  return remoteInspection || READ_DIAGNOSTICS.has(raw) || /^ping -c [1-5] -t [1-5] [0-9.]+$/.test(raw) || /^git status(?: --short)?$/.test(raw)
     || (boundary?.environment === "readonly" && boundary.verified && boundary.sandboxed && isReadonlyGitInspection(raw))
     ? { level: "read" }
     : { level: "unknown_syntax" };

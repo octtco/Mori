@@ -59,6 +59,8 @@ export interface LifecycleHooks {
 
 // 4. TaskExecutor — pluggable backend for Work Sessions / external Coding Agents
 export interface TaskExecutionRequest {
+  sourceKind?: import("../execution/execution_policy.ts").ExecutionSource;
+  approvalGrantId?: string;
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
   /** Reserved multi-device execution routing target (omit for local execution). */
   targetDeviceId?: string;

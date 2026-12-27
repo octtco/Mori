@@ -506,7 +506,7 @@ export function decideIntent(
   } else {
     const personal = capability === "fs" && intent.toolName !== "workspace_write" && !targets.every(t => t.startsWith("workspace:"));
     const auto = effect === "read" || (profile !== "strict" && (effect === "execute"
-      ? environment === "isolated"
+      ? environment === "isolated" || (capability === "acp" && profile === "autonomous" && intent.interaction === "foreground")
       : !personal || profile === "autonomous" || authorization === "task"));
     result = { decision: auto ? "allow" : "ask", reasonCode: auto ? "profile_allow" : "approval_required" };
   }

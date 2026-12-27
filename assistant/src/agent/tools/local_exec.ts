@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import { decideIntent, scopeResult, toolTaskContext, type ActionIntent, type PermissionPolicyManager } from "../core/permission_policy.ts";
-import { classifyAcpShellRisk, READ_DIAGNOSTICS } from "../execution/execution_boundary.ts";
+import { classifyLocalShellRisk, READ_DIAGNOSTICS } from "../execution/execution_boundary.ts";
 import { scrubLocal } from "./local_paths.ts";
 
 interface LocalExecOptions {
@@ -89,7 +89,7 @@ export function createLocalExecTool(options: LocalExecOptions = {}): ToolHandler
     if (bin === "python3" && (argv[1] !== "-I" || argv[2] !== "-c" || !argv[3]?.trim())) throw new Error("Expected python3 -I -c SCRIPT");
     const executable = systemPath.split(":").map(root => path.join(root, bin)).find(file => fs.existsSync(file));
     if (!executable) throw new Error(`Unavailable executable: ${bin}`);
-    const risk = classifyAcpShellRisk(command);
+    const risk = classifyLocalShellRisk(command);
     const environment = !read && canSandbox() ? "isolated" : "host";
     const intent: ActionIntent = {
       capability: "process", toolName: "local_exec", targets: [`process:${bin}`, JSON.stringify(argv)],

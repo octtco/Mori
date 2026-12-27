@@ -173,7 +173,8 @@ export interface AcpOutcomeDerivationInput {
   attemptId: string;
   taskRevision: number;
   stopReason: string;
-  cancelled: boolean;
+  cancelled?: boolean;
+  cancellationSource?: "user" | "superseded" | "approval_release" | "permission_denied" | "approval_expired" | "provider" | "shutdown";
   promptError?: string;
   promptErrorCode?: string | null;
   pauseDetail?: string;
@@ -216,24 +217,48 @@ export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): Exe
     } satisfies ExecutionEvidence,
   };
 
-  if (input.backgroundApprovalBlocked) {
-    const { approvalId, toolTitle } = input.backgroundApprovalBlocked;
+  const source = input.cancellationSource ?? (input.cancelled ? "user" : undefined);
+  if (source === "user" || source === "superseded") {
+    return { ...base, kind: "cancelled", reason: source, detail: source === "user" ? "用户已取消任务。" : "任务已被新版本取代。" };
+  }
+
+  if (input.backgroundApprovalBlocked || source === "approval_release") {
+    const { approvalId, toolTitle } = input.backgroundApprovalBlocked ?? {};
     return {
       ...base,
       kind: "blocked",
       reason: "approval_required",
       approvalId,
-      detail: `后台任务等待人工审批（${approvalId}：${toolTitle}），已释放执行进程；批准后可继续执行。`,
+      detail: approvalId ? "后台任务等待人工审批（" + approvalId + "：" + toolTitle + "），已释放执行进程；批准后可继续执行。"
+        : "后台任务等待人工审批，已释放执行进程。",
     };
   }
 
-  if (input.cancelled || input.stopReason === "cancelled") {
+  // Guard against silent false-completion (B1): once a permission is denied or expires,
+  // earlier read-only approvals or plain-text refusal prose MUST NOT mask the failure into `succeeded`.
+  // Only verified work succeeding AFTER the last permission failure can recover `succeeded`.
+  if (source === "permission_denied" || source === "approval_expired"
+    || ((input.permissionExpiredCount > 0 || input.permissionDeniedCount > 0)
+      && (input.stopReason === "cancelled" || !input.recoveredAfterPermissionFailure))) {
+    const expired = source === "approval_expired" || (source !== "permission_denied"
+      && input.permissionExpiredCount > 0 && input.lastPermissionFailure?.kind !== "denied");
+    const toolLabel = input.lastPermissionFailure?.toolTitle ? `「${input.lastPermissionFailure.toolTitle}」` : "";
     return {
       ...base,
-      kind: "cancelled",
-      reason: "user",
-      detail: "外部代理执行已取消。",
+      kind: "blocked",
+      reason: expired ? "approval_expired" : "permission_denied",
+      approvalId: input.lastPermissionFailure?.approvalId ?? null,
+      detail: expired
+        ? `权限审批${toolLabel}已过期，任务已暂停。`
+        : `操作${toolLabel}权限被拒绝，任务已暂停。`,
     };
+  }
+
+  if (source === "shutdown") {
+    return { ...base, kind: "failed", errorCode: "acp_shutdown", reason: "服务关闭，代理执行中断。", retryable: true };
+  }
+  if (source === "provider" || (input.stopReason === "cancelled" && !input.promptErrorCode)) {
+    return { ...base, kind: "failed", errorCode: "acp_provider_cancelled", reason: "外部代理自行中断了执行，任务未完成。", retryable: true };
   }
 
   if (input.promptError) {
@@ -278,23 +303,6 @@ export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): Exe
       kind: "blocked",
       reason: "exhausted_steps",
       detail: input.pauseDetail || `外部编码代理以非完成状态结束（stopReason=${input.stopReason}）。`,
-    };
-  }
-
-  // Guard against silent false-completion (B1): once a permission is denied or expires,
-  // earlier read-only approvals or plain-text refusal prose MUST NOT mask the failure into `succeeded`.
-  // Only verified work succeeding AFTER the last permission failure can recover `succeeded`.
-  if ((input.permissionExpiredCount > 0 || input.permissionDeniedCount > 0) && !input.recoveredAfterPermissionFailure) {
-    const expired = input.permissionExpiredCount > 0 && input.lastPermissionFailure?.kind !== "denied";
-    const toolLabel = input.lastPermissionFailure?.toolTitle ? `「${input.lastPermissionFailure.toolTitle}」` : "";
-    return {
-      ...base,
-      kind: "blocked",
-      reason: expired ? "approval_expired" : "permission_denied",
-      approvalId: input.lastPermissionFailure?.approvalId ?? null,
-      detail: expired
-        ? `权限审批${toolLabel}已过期，代理未在后续完成有效交付即结束，已阻止误判完成。`
-        : `操作${toolLabel}权限被拒绝，代理未在后续完成有效交付即结束，已阻止误判完成。`,
     };
   }
 

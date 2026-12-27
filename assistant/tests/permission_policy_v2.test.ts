@@ -303,6 +303,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
     ];
 
     const ws1 = app.workSessions.spawnWorkSession({
+      backgroundApprovalPolicy: "wait",
       title: "Balanced ACP session 1",
       goal: `SCENARIO:${JSON.stringify(s1Steps)}`,
       profile: "coding",

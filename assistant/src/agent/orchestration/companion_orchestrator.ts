@@ -1,3 +1,4 @@
+import { redactSecretString } from "../observability/redaction.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
@@ -10,7 +11,7 @@ export type FastPathControlResult =
   | {
       handled: true;
       fastPath: true;
-      action: "revoked_approval" | "cancelled_task" | "paused_task" | "aborted_stream" | "disambiguation_needed";
+      action: "approved" | "rejected" | "approval_failed" | "revoked_approval" | "cancelled_task" | "paused_task" | "aborted_stream" | "disambiguation_needed";
       session: SessionRecord;
       userMessage: MessageRecord;
       assistantMessage: MessageRecord;
@@ -83,6 +84,18 @@ export class CompanionOrchestrator {
     return { userMessage, assistantMessage };
   }
 
+  private revoke(id: string, note: string) {
+    const ledger = this.toolGateway.ledger;
+    if (this.workSessions.approvals && ledger.getApproval(id)?.details.acpPermission) {
+      this.workSessions.approvals.resolve(id, "revoke", { note });
+      return { execution: null };
+    }
+    const result = ledger.revokeApproval(id, note);
+    this.onApprovalRevoked?.(id);
+    this.runtime.emit({ type: "inbox.updated", approvalId: id });
+    return result;
+  }
+
   public async tryHandleControlFastPath(
     sessionId: string,
     rawContent: string,
@@ -93,6 +106,39 @@ export class CompanionOrchestrator {
 
     const session = this.db.getSession(sessionId);
     if (!session || session.kind !== "bot" || resolveSideChatCapabilities(session).isIsolated) return { handled: false };
+
+    const reply = /^(批准并继续|批准|同意|拒绝)(?:\s*第\s*([一二三四五六七八九十\d]+)\s*个?)?[！!。.\s]*$/.exec(trimmed);
+    const coordinator = this.workSessions.approvals;
+    if (reply && coordinator) {
+      const ordinal = reply[2] && parseOrdinal(reply[2]);
+      const target = session.lastPresentedTaskList?.find(entry => entry.index === ordinal);
+      if (reply[2] && (!target || this.db.hasNewerUserMessageAfter(sessionId, target.presentedAt))) return { handled: false };
+      const pending = this.toolGateway.ledger.listApprovals("pending").filter(a => {
+        if (target && a.id !== target.taskId && a.sessionId !== target.taskId) return false;
+        if (a.sessionId === sessionId) return true;
+        const owner = this.db.getSession(a.sessionId);
+        return owner?.kind === "work" && coordinator.chatSessionId(owner) === sessionId;
+      });
+      if (!pending.some(a => a.details.acpPermission)) return { handled: false };
+      if (pending.length > 1) {
+        const presentedAt = new Date().toISOString();
+        const list = pending.map((a, i) => ({ index: i + 1, taskId: a.id, presentedAt,
+          title: redactSecretString(this.db.getSession(a.sessionId)?.title ?? "待确认操作").value.slice(0, 100)
+            + "（" + a.id.slice(-6) + "）" }));
+        this.db.setLastPresentedTaskList(sessionId, list);
+        const text = list.map(item => item.index + ". " + item.title).join("\n") + "\n请指定序号，例如「批准第二个」或「拒绝第二个」。";
+        const exchange = this.persistFastPathExchange(session, trimmed, text, { fastPathAction: "disambiguation_needed" }, requestMeta);
+        return { handled: true, fastPath: true, action: "disambiguation_needed", session: this.db.getSession(sessionId)!, ...exchange };
+      }
+      const approvalId = pending[0]!.id;
+      const reject = reply[1] === "拒绝";
+      const result = coordinator.resolve(approvalId, reject ? "reject" : "approve", { device: requestMeta?.originDevice, viaChat: true });
+      const failure = result.error ?? ("resumeBlockedReason" in result ? result.resumeBlockedReason : undefined);
+      const action = failure ? "approval_failed" : reject ? "rejected" : "approved";
+      const exchange = this.persistFastPathExchange(session, trimmed, failure ?? (reject ? "已拒绝本次操作。" : "已批准本次操作，任务继续执行。"),
+        { fastPathAction: action, approvalId }, requestMeta);
+      return { handled: true, fastPath: true, action, session, ...exchange };
+    }
 
     // 1. Ordinal task/approval cancel (R05: "刚才第二个不用了") strictly via persisted `last_presented_task_list_json`.
     const ordMatch = ORDINAL_CANCEL_RE.exec(trimmed);
@@ -119,10 +165,7 @@ export class CompanionOrchestrator {
             ? approvalOwner.parentSessionId === sessionId
             : (approvalOwner.parentSessionId === sessionId || !approvalOwner.parentSessionId)));
         if (!ownerMatches) return { handled: false };
-        const { execution } = this.toolGateway.ledger.revokeApproval(targetApproval.id, "用户通过序号控制快路径取消待确认操作");
-        // R06: Notify external ACP subprocess immediately so pending permission Promise NEVER deadlocks!
-        this.onApprovalRevoked?.(targetApproval.id);
-        this.runtime.emit({ type: "inbox.updated", approvalId: targetApproval.id });
+        const { execution } = this.revoke(targetApproval.id, "用户通过序号控制快路径取消待确认操作");
         const verifiedStates: Array<{ executionId: string; status: string; executionState?: string }> = [];
         if (execution) {
           if (execution.status === "unknown" || execution.executionState === "unknown") {
@@ -163,10 +206,8 @@ export class CompanionOrchestrator {
       const revokedApprovalIds: string[] = [];
       for (const a of this.toolGateway.ledger.listApprovals("pending")) {
         if (a.sessionId !== target.taskId || a.kind === "unknown_side_effect") continue;
-        this.toolGateway.ledger.revokeApproval(a.id, "用户通过序号控制快路径取消任务");
-        this.onApprovalRevoked?.(a.id);
+        this.revoke(a.id, "用户通过序号控制快路径取消任务");
         revokedApprovalIds.push(a.id);
-        this.runtime.emit({ type: "inbox.updated", approvalId: a.id });
       }
       const ctrl = this.workSessions.controlWorkSession(target.taskId, "cancel", "用户通过序号控制快路径取消");
       const receipt = `已取消原列表第 ${ordinal} 项任务「${target.title}」（${ctrl.effectTiming}），其他并行任务不受影响。`;
@@ -218,10 +259,8 @@ export class CompanionOrchestrator {
       let affectedTaskId: string | undefined;
 
       for (const a of waitingApprovals) {
-        const { execution } = this.toolGateway.ledger.revokeApproval(a.id, "用户立即停止（0ms 控制快路径）");
-        this.onApprovalRevoked?.(a.id);
+        const { execution } = this.revoke(a.id, "用户立即停止（0ms 控制快路径）");
         revokedApprovalIds.push(a.id);
-        this.runtime.emit({ type: "inbox.updated", approvalId: a.id });
         if (execution) {
           if (execution.status === "unknown" || execution.executionState === "unknown") {
             const v = await this.toolGateway.verifyUnknownExecution(execution.id);
