@@ -12,7 +12,7 @@ import type {
   ModelToolCall,
   ToolDescriptor,
 } from "../../types.ts";
-import { formatLocalTimestamp } from "../core/rolling_context.ts";
+import { formatLocalTimestamp, isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { getCurrentTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService } from "../observability/trace_queries.ts";
@@ -75,8 +75,11 @@ export interface DreamingAuditResult {
   toolCallsUsed: number;
   truncated?: boolean;
   reportTruncated?: boolean;
+  reportTruncationReason?: string;
   structuredRecovered?: boolean;
+  structuredRecoveryFailed?: boolean;
   structuredExtractionTruncated?: boolean;
+  structuredExtractionTruncationReason?: string;
   error?: string;
 }
 
@@ -291,8 +294,9 @@ const AUDIT_TOOL_DESCRIPTORS: ToolDescriptor[] = [
   },
 ];
 
-function isTruncatedFinishReason(reason: string | undefined): boolean {
-  return reason === "length" || reason === "max_tokens" || reason === "max_output_tokens";
+function normalizeFinishReason(reason: string | undefined): string | undefined {
+  const normalized = reason?.trim().toLowerCase();
+  return normalized || undefined;
 }
 
 function sanitizeSingleLine(raw: string, maxChars: number): string {
@@ -1991,6 +1995,7 @@ export class DreamingAuditAgent {
       }
 
       const reportTruncated = isTruncatedFinishReason(finalFinishReason);
+      const reportTruncationReason = reportTruncated ? normalizeFinishReason(finalFinishReason) : undefined;
       let parsed = this.parseAuditOutput(finalText, reportTruncated);
       const looksLikeTruncatedJson = reportTruncated
         && (!parsed.markdownReport || parsed.markdownReport.trimStart().startsWith("{"));
@@ -2000,7 +2005,12 @@ export class DreamingAuditAgent {
           stepsUsed,
           toolCallsUsed,
           truncated: reportTruncated,
-          ...(reportTruncated ? { reportTruncated: true } : {}),
+          ...(reportTruncated
+            ? {
+                reportTruncated: true,
+                ...(reportTruncationReason ? { reportTruncationReason } : {}),
+              }
+            : {}),
         };
       }
 
@@ -2010,7 +2020,9 @@ export class DreamingAuditAgent {
       // Keep original prose truncation fact separate from structured recovery state because
       // `parsed.markdownReport` still comes from the initial response.
       let structuredRecovered = false;
+      let structuredRecoveryFailed = false;
       let structuredExtractionTruncated = false;
+      let structuredExtractionTruncationReason: string | undefined;
       if (
         parsed.markdownReport
         && parsed.markdownReport.length >= 120
@@ -2070,6 +2082,7 @@ export class DreamingAuditAgent {
           const extractWasTruncated = isTruncatedFinishReason(extractFinishReason);
           if (extractWasTruncated) {
             structuredExtractionTruncated = true;
+            structuredExtractionTruncationReason = normalizeFinishReason(extractFinishReason);
           }
           const wrappedExtract = /<audit_json>/i.test(extractText)
             ? extractText
@@ -2090,10 +2103,13 @@ export class DreamingAuditAgent {
               evolutionProposals: extracted.evolutionProposals,
             };
             structuredRecovered = true;
+          } else {
+            structuredRecoveryFailed = true;
           }
         } catch (extractErr) {
           // Fail-open: preserve the completed Markdown report even if JSON follow-up fails.
           void extractErr;
+          structuredRecoveryFailed = true;
         }
       }
 
@@ -2110,8 +2126,11 @@ export class DreamingAuditAgent {
         toolCallsUsed,
         ...(truncated ? { truncated: true } : {}),
         ...(reportTruncated ? { reportTruncated: true } : {}),
+        ...(reportTruncationReason ? { reportTruncationReason } : {}),
         ...(structuredRecovered ? { structuredRecovered: true } : {}),
+        ...(structuredRecoveryFailed ? { structuredRecoveryFailed: true } : {}),
         ...(structuredExtractionTruncated ? { structuredExtractionTruncated: true } : {}),
+        ...(structuredExtractionTruncationReason ? { structuredExtractionTruncationReason } : {}),
       };
     } catch (err) {
       return {
