@@ -37,6 +37,7 @@ import {
 export type DebugWireCaptureMode = "off" | "errors_only" | "24h";
 
 export interface TraceStoreOptions {
+  allowGlobalDiagnostics?: (sessionId: string) => boolean;
   dataDir: string;
   fingerprintProvider?: () => RuntimeFingerprintInput;
   getDynamicSecrets?: () => string[];
@@ -457,6 +458,7 @@ export class TraceStore {
   private readonly maxQueueSize: number;
   private readonly flushIntervalMs: number;
   private readonly seqByTrace = new Map<string, number>();
+  private readonly privateRuns = new Set<string>();
   private readonly activeRunIds = new Set<string>();
   private readonly syntheticModelRuns = new Map<string, { traceId: string; ownsRun: boolean; startedAtMs: number }>();
   private readonly lastManifestByTrace = new Map<string, { blobHash: string; structuralKey: string; stepIndex: number }>();
@@ -676,6 +678,7 @@ export class TraceStore {
     manifest: ContextManifest;
     extraSourceRefs?: readonly TraceBlobSourceRef[];
   }): { spanId: string; blobHash: string | null } {
+    if (!this.allowDiagnostics(params.sessionId)) throw new Error("Context manifests are disabled for private sessions.");
     const m = params.manifest;
     const includedMemories = m.memoryCandidates.filter((c) => c.decision === "included");
     const suppressedMemories = m.memoryCandidates.filter((c) => c.decision === "suppressed");
@@ -915,7 +918,9 @@ export class TraceStore {
   public startRun(params: StartTraceRunParams): { traceId: string; fingerprintId: string | null } {
     const isFreshId = !(params.traceId && isValidTraceId(params.traceId));
     const traceId = isFreshId ? newTraceId() : params.traceId!;
-    const fp = this.getCurrentFingerprint();
+    const isPrivate = !this.allowDiagnostics(params.sessionId);
+    if (isPrivate) this.privateRuns.add(traceId);
+    const fp = isPrivate ? null : this.getCurrentFingerprint();
     const at = params.startedAt ?? nowIso();
     this.activeRunIds.add(traceId);
     if (isFreshId && !this.seqByTrace.has(traceId)) {
@@ -939,6 +944,7 @@ export class TraceStore {
 
   public finishRun(traceId: string, status: "ok" | "error" | "aborted" | "orphaned", endedAt?: string): void {
     if (!isValidTraceId(traceId)) return;
+    this.privateRuns.delete(traceId);
     this.activeRunIds.delete(traceId);
     this.lastManifestByTrace.delete(traceId);
     this.enqueue({ priority: "critical", kind: "finish_run", traceId, status, at: endedAt ?? nowIso() });
@@ -1037,7 +1043,7 @@ export class TraceStore {
     const status = params.status ?? (params.endedAt ? "ok" : "running");
     const eventSeq = this.nextEventSeq(params.traceId);
     const redactedSummary = params.summary
-      ? (redactUnknown(params.summary, { extraSecrets: this.getSecrets() }).value as Record<string, unknown>)
+      ? (redactUnknown(params.summary, { extraSecrets: this.privateRuns.has(params.traceId) ? [] : this.getSecrets() }).value as Record<string, unknown>)
       : {};
     this.enqueue({
       priority: params.priority ?? "critical",
@@ -1057,7 +1063,7 @@ export class TraceStore {
   public finishSpan(params: FinishSpanParams): void {
     const endedAt = params.endedAt ?? nowIso();
     const redactedPatch = params.summaryPatch
-      ? (redactUnknown(params.summaryPatch, { extraSecrets: this.getSecrets() }).value as Record<string, unknown>)
+      ? (redactUnknown(params.summaryPatch, { extraSecrets: this.privateRuns.has(params.traceId) ? [] : this.getSecrets() }).value as Record<string, unknown>)
       : undefined;
     this.enqueue({
       priority: "critical",
@@ -1941,9 +1947,33 @@ export class TraceStore {
   /**
    * Fail-open `KernelTraceSink` injected into `KernelGatewayOptions.traceSink` (preserves kernel <- agent DAG).
    */
+  public allowDiagnostics(sessionId?: string | null): boolean {
+    return !sessionId || (this.options.allowGlobalDiagnostics?.(sessionId) ?? true);
+  }
+
   public createKernelTraceSink(): KernelTraceSink {
+    const isolated = new Map<string, string>();
+    const finishIsolated = (ev: KernelModelTraceComplete | KernelModelTraceError) => {
+      const traceId = isolated.get(ev.modelSpanId);
+      if (!traceId) return !this.allowDiagnostics(ev.sessionId);
+      isolated.delete(ev.modelSpanId);
+      const failed = "outcome" in ev;
+      const status = failed ? ev.outcome : "ok";
+      this.finishSpan({ traceId, spanId: ev.modelSpanId, status, errorCode: failed ? "model_" + status : null,
+        summaryPatch: { ttftMs: ev.ttftMs, latencyMs: ev.latencyMs, retryCount: ev.retryCount,
+          ...(failed ? { httpStatus: ev.httpStatus } : { usage: ev.usage }) } });
+      return true;
+    };
     return {
       onModelStart: (ev: KernelModelTraceStart) => {
+        if (!this.allowDiagnostics(ev.sessionId)) {
+          if (!ev.traceId) return;
+          isolated.set(ev.modelSpanId, ev.traceId);
+          this.startSpan({ traceId: ev.traceId, spanId: ev.modelSpanId, sessionId: ev.sessionId,
+            kind: "model", name: "model.isolated", status: "running",
+            summary: { roleSlot: ev.roleSlot, taskKind: ev.taskKind, provider: ev.provider, model: ev.model } });
+          return;
+        }
         try {
           const active = getCurrentTraceContext();
           let traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : active?.traceId) ?? null;
@@ -1998,6 +2028,7 @@ export class TraceStore {
       },
 
       onProviderRetry: (ev: KernelProviderRetryEvent) => {
+        if (isolated.has(ev.modelSpanId) || !this.allowDiagnostics(ev.sessionId)) return;
         try {
           const list = this.retriesByModelSpan.get(ev.modelSpanId) ?? [];
           list.push(ev.detail);
@@ -2039,6 +2070,7 @@ export class TraceStore {
       },
 
       onModelComplete: (ev: KernelModelTraceComplete) => {
+        if (finishIsolated(ev)) return;
         const tracked = this.syntheticModelRuns.get(ev.modelSpanId);
         const traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : undefined)
           ?? getCurrentTraceContext()?.traceId
@@ -2097,6 +2129,7 @@ export class TraceStore {
       },
 
       onModelError: (ev: KernelModelTraceError) => {
+        if (finishIsolated(ev)) return;
         const tracked = this.syntheticModelRuns.get(ev.modelSpanId);
         const traceId = (ev.traceId && isValidTraceId(ev.traceId) ? ev.traceId : undefined)
           ?? getCurrentTraceContext()?.traceId

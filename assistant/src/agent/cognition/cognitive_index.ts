@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "./side_chat_policy.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type {
   CognitiveAuthority, CognitiveIndexRecord, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
@@ -94,6 +95,45 @@ function isDocumentUnchangedInIndex(
  * One-way rebuildable derived index (SQLite `cognitive_index` + `lexical_terms` + `cognitive_fts`).
  * Strictly synchronized FROM `MarkdownVault` (sole writable SoT) — NEVER writes back to `.md`.
  */
+export function allowedSessionIds(db: KernelDatabase, id: string, includeSideChats: boolean) {
+  if (!includeSideChats || !resolveSideChatCapabilities(db.getSession(id)).allowGlobalIndexAndSearch) return [id];
+  const sides = db.raw.query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE parent_session_id = ?").all(id);
+  return [id, ...sides.map(r => r.session_id).filter(sid => resolveSideChatCapabilities(db.getSession(sid)).allowGlobalIndexAndSearch)];
+}
+
+export function matchSnippet(content: string, query: string) {
+  const text = content.replace(/\s+/gu, " ").trim();
+  const lower = text.toLowerCase();
+  const offsets = query.toLowerCase().split(/\s+/u).filter(Boolean)
+    .map(term => lower.indexOf(term)).filter(offset => offset >= 0);
+  const minOffset = offsets.length ? Math.min(...offsets) : 0;
+  const chars = Array.from(text);
+  const center = Array.from(text.slice(0, minOffset)).length;
+  const start = Math.max(0, Math.min(center - 60, chars.length - 120));
+  return (start ? "…" : "") + chars.slice(start, start + 120).join("") + (start + 120 < chars.length ? "…" : "");
+}
+
+export function searchAllowedMessages(db: KernelDatabase, id: string, query: string, includeSideChats: boolean, limit: number, sidesOnly = false) {
+  const ids = allowedSessionIds(db, id, includeSideChats).slice(sidesOnly ? 1 : 0);
+  const tokens = query.toLowerCase().trim().split(/\s+/u).filter(Boolean);
+  if (!ids.length || !tokens.length) return { results: [], totalMatches: 0 };
+  const rows = db.raw.query<{ id: string; title: string; channel: string; total: number }, (string | number)[]>(
+    `SELECT m.id, s.title, s.channel, COUNT(*) OVER() AS total FROM messages m JOIN sessions s ON s.id=m.session_id
+     WHERE m.session_id IN (SELECT value FROM json_each(?))
+       AND m.status IN ('committed','interrupted')
+       AND (m.session_id = ? OR m.data_class != 'restricted')
+       AND CASE WHEN json_valid(m.metadata_json) THEN json_type(m.metadata_json, '$.superseded') END IS NOT 'true'
+       AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE INSTR(LOWER(m.content), value) = 0)
+     ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
+  ).all(JSON.stringify(ids), id, JSON.stringify(tokens), Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 30);
+  const results = rows.map(row => {
+    const message = db.getMessage(row.id)!;
+    return { message, sessionId: message.sessionId, sessionTitle: row.title, isSideChat: row.channel === "web_sidechat",
+      snippet: matchSnippet(message.content, query) };
+  });
+  return { results, totalMatches: rows[0]?.total ?? 0 };
+}
+
 export class CognitiveIndex {
   private failNextUpsertError: string | null = null;
   private verifiedCompleteRowId = 0;
@@ -503,7 +543,7 @@ export class CognitiveIndex {
 
   public indexMessage(msg: Pick<MessageRecord, "id" | "sessionId" | "content" | "createdAt" | "dataClass">): void {
     // V05: never index legacy restricted messages into general search index.
-    if (msg.dataClass === "restricted") return;
+    if (msg.dataClass === "restricted" || !resolveSideChatCapabilities(this.db.getSession(msg.sessionId)).allowGlobalIndexAndSearch) return;
     const terms = extractLexicalTerms(msg.content);
     if (!terms.length) return;
     this.db.raw.transaction(() => {
@@ -522,7 +562,7 @@ export class CognitiveIndex {
     );
     this.db.raw.transaction(() => {
       for (const msg of messages) {
-        if (msg.dataClass === "restricted") continue;
+        if (msg.dataClass === "restricted" || !resolveSideChatCapabilities(this.db.getSession(msg.sessionId)).allowGlobalIndexAndSearch) continue;
         const terms = extractLexicalTerms(msg.content);
         for (const t of terms) ins.run(t, msg.id, msg.sessionId, msg.createdAt);
         indexed += 1;
@@ -577,18 +617,20 @@ export class CognitiveIndex {
       this.verifiedCompleteRowId = 0;
       this.verifiedCursorState = null;
     }
+    const excluded = this.db.listSessions("bot", { includeSideChats: true }).filter(s => !resolveSideChatCapabilities(s).allowGlobalIndexAndSearch);
+    for (const session of excluded) this.removeSessionMessageIndexes(session.id);
     const rawCursor = Number(this.db.getState("message_lexical_backfill_cursor") ?? "0");
     const cursor = Number.isFinite(rawCursor) && rawCursor > 0 ? Math.floor(rawCursor) : 0;
 
     type BackfillRow = { rowid: number; id: string; session_id: string; content: string; data_class: string; metadata_json: string; created_at: string };
-    const rows = this.db.raw.query<BackfillRow, [number, number]>(
+    const rows = this.db.raw.query<BackfillRow, [number, string, number]>(
       `SELECT rowid, id, session_id, content, data_class, metadata_json, created_at
        FROM messages
-       WHERE rowid > ?
+       WHERE rowid > ? AND session_id NOT IN (SELECT value FROM json_each(?))
          AND status IN ('committed', 'interrupted')
        ORDER BY rowid ASC
        LIMIT ?`
-    ).all(cursor, batchSize);
+    ).all(cursor, JSON.stringify(excluded.map(s => s.id)), batchSize);
 
     if (rows.length === 0) {
       if (this.db.getState("message_lexical_backfill_complete") !== "true") {
@@ -646,8 +688,8 @@ export class CognitiveIndex {
 
     let scanAfter = this.verifiedCompleteRowId;
     while (scanAfter < maxMessageRowId) {
-      const missingBatch = this.db.raw.query<{ rowid: number; content: string }, [number]>(
-        `SELECT m.rowid, m.content FROM messages m
+      const missingBatch = this.db.raw.query<{ rowid: number; session_id: string; content: string }, [number]>(
+        `SELECT m.rowid, m.session_id, m.content FROM messages m
          WHERE m.rowid > ?
            AND m.status IN ('committed', 'interrupted')
            AND m.data_class != 'restricted'
@@ -664,7 +706,7 @@ export class CognitiveIndex {
       }
 
       for (const row of missingBatch) {
-        if (extractLexicalTerms(row.content).length > 0) {
+        if (resolveSideChatCapabilities(this.db.getSession(row.session_id)).allowGlobalIndexAndSearch && extractLexicalTerms(row.content).length > 0) {
           return false;
         }
         scanAfter = row.rowid;
@@ -719,10 +761,10 @@ export class CognitiveIndex {
     const terms = extractLexicalTerms(params.query);
     if (!terms.length || !rawTokens.length) return { totalMatches: 0, messages: [] };
     const limit = Math.min(Math.max(1, params.limit ?? 30), 100);
-    const sessionIds = [params.sessionId];
-    if (params.includeSideChats !== false) {
-      const sides = this.db.raw.query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE parent_session_id = ?").all(params.sessionId);
-      for (const s of sides) sessionIds.push(s.session_id);
+    const sessionIds = allowedSessionIds(this.db, params.sessionId, params.includeSideChats !== false);
+    if (!resolveSideChatCapabilities(this.db.getSession(params.sessionId)).allowGlobalIndexAndSearch) {
+      const hits = searchAllowedMessages(this.db, params.sessionId, params.query, false, limit);
+      return { messages: hits.results.map(r => r.message), totalMatches: hits.totalMatches };
     }
 
     const termPlaceholders = terms.map(() => "?").join(", ");

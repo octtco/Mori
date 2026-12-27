@@ -1,3 +1,5 @@
+import { parseVaultMarkdown } from "../cognition/markdown_vault.ts";
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { compareHlc, type KernelDatabase } from "../../kernel/db.ts";
@@ -24,6 +26,22 @@ export class MultiDeviceSyncService {
     private readonly transportAdapter?: SyncTransportAdapter,
   ) {}
 
+  private blockedSources() {
+    const blocked = new Set<string>();
+    for (const session of this.db.listSessions(undefined, { includeSideChats: true })) {
+      if (resolveSideChatCapabilities(session).allowOfflineSync) continue;
+      blocked.add(session.id);
+      const messages = this.db.raw.query<{ id: string }, [string]>("SELECT id FROM messages WHERE session_id=?").all(session.id);
+      for (const m of messages) blocked.add(m.id);
+    }
+    return blocked;
+  }
+
+  private eligible(source: { sourceRefs: string[]; itemId?: string; visibility?: { kind: string; id?: string | null } }, blocked: Set<string>) {
+    if (source.visibility?.kind === "side_chat" && blocked.has(source.visibility.id ?? "")) return false;
+    return ![source.itemId ?? "", ...source.sourceRefs].some(ref => blocked.has(ref.split(":").at(-1)!));
+  }
+
   public getLocalIdentity(): LocalDeviceIdentity {
     return this.db.getLocalDeviceIdentity();
   }
@@ -46,14 +64,16 @@ export class MultiDeviceSyncService {
     const highWaterClock = this.db.getLatestSyncClock() ?? this.db.tickSyncClock(Date.now(), true);
     const vault = this.cognitiveIndex.vault;
 
+    const blocked = this.blockedSources();
     const revocations = vault.readRevocations().filter((t) => {
+      if (!this.eligible(t, blocked)) return false;
       if (!sinceClock) return true;
       return !t.syncClock || compareHlc(t.syncClock, sinceClock) > 0;
     });
 
     const documents: SyncMarkdownDocumentPayload[] = [];
     for (const doc of vault.scanAll()) {
-      if (doc.state === "malformed") continue;
+      if (doc.state === "malformed" || !this.eligible(doc, blocked)) continue;
       if (sinceClock && doc.syncClock && compareHlc(doc.syncClock, sinceClock) <= 0) continue;
       const relPath = path.relative(vault.memoryDir, doc.filePath).split(path.sep).join("/");
       const rawMarkdown = fs.readFileSync(doc.filePath, "utf8");
@@ -69,8 +89,9 @@ export class MultiDeviceSyncService {
       });
     }
 
-    const sessions = this.db.listSessionsForSync();
-    const messages = this.db.listMessagesForSync(sinceClock);
+    const sessions = this.db.listSessionsForSync().filter(s => !blocked.has(s.id) && !blocked.has(s.parentSessionId ?? ""));
+    const exportable = new Set(sessions.map(s => s.id));
+    const messages = this.db.listMessagesForSync(sinceClock).filter(m => exportable.has(m.sessionId));
 
     return {
       schemaVersion: 1,
@@ -120,7 +141,15 @@ export class MultiDeviceSyncService {
     const vault = this.cognitiveIndex.vault;
 
     // 1. Tombstones G-Set union ALWAYS runs before remote document imports (R11).
-    const tombRes = vault.mergeRemoteTombstones(bundle.revocations);
+    const blocked = this.blockedSources();
+    for (const remote of bundle.sessions) {
+      const local = this.db.getSession(remote.id);
+      if (remote.dataClass === "restricted" || (local && (local.dataClass === "restricted" || local.channel !== remote.channel))
+        || (remote.channel === "web_sidechat" && (!remote.sideChat || remote.isPrimary || "taskSpecJson" in remote
+          || "lockedProvider" in remote || "modelBinding" in remote.sideChat || "mode" in remote.sideChat))) blocked.add(remote.id);
+    }
+    for (const m of bundle.messages) if (blocked.has(m.sessionId)) blocked.add(m.id);
+    const tombRes = vault.mergeRemoteTombstones(bundle.revocations.filter(t => this.eligible(t, blocked)));
 
     // 2. Causal Markdown merge (never silently overwrites concurrent offline edits).
     let docsImported = 0;
@@ -131,6 +160,7 @@ export class MultiDeviceSyncService {
     const docConflicts: SyncConflictRecord[] = [];
 
     for (const remoteDoc of bundle.documents) {
+      if (!this.eligible(parseVaultMarkdown(remoteDoc.rawMarkdown, remoteDoc.relPath), blocked)) continue;
       const outcome = vault.mergeRemoteDocument(remoteDoc);
       if (outcome.status === "imported") docsImported += 1;
       else if (outcome.status === "fast_forward") docsFastForwarded += 1;
@@ -160,15 +190,17 @@ export class MultiDeviceSyncService {
 
     // First map primary sessions so side-chat parentSessionId resolves to localPrimary.id!
     for (const remoteSess of bundle.sessions) {
-      if (remoteSess.dataClass === "restricted") continue;
+      if (blocked.has(remoteSess.id)) continue;
       if (remoteSess.isPrimary) {
         sessionIdMap.set(remoteSess.id, localPrimary.id);
       }
     }
     for (const remoteSess of bundle.sessions) {
-      if (remoteSess.dataClass === "restricted" || remoteSess.isPrimary) continue;
+      if (blocked.has(remoteSess.id) || remoteSess.isPrimary) continue;
       const rawParent = remoteSess.sideChat?.parentSessionId ?? remoteSess.parentSessionId ?? null;
-      const mappedParent = rawParent ? (sessionIdMap.get(rawParent) ?? rawParent) : null;
+      const mappedParent = rawParent ? sessionIdMap.get(rawParent) : null;
+      if (rawParent && !mappedParent) continue;
+      if (remoteSess.channel === "web_sidechat" && (!mappedParent || this.db.getSession(mappedParent)?.channel === "web_sidechat")) continue;
       const res = this.db.importRemoteSessionIfMissing(remoteSess, mappedParent);
       sessionIdMap.set(remoteSess.id, res.session.id);
       if (res.imported) sessionsImported += 1;
@@ -179,8 +211,8 @@ export class MultiDeviceSyncService {
     for (const remoteMsg of bundle.messages) {
       // R09 / V05: Defensively refuse restricted remote messages even if sent by an older peer!
       if (remoteMsg.dataClass === "restricted") continue;
-      const targetSessionId = sessionIdMap.get(remoteMsg.sessionId) ?? remoteMsg.sessionId;
-      if (!this.db.getSession(targetSessionId)) continue;
+      const targetSessionId = sessionIdMap.get(remoteMsg.sessionId);
+      if (!targetSessionId || !resolveSideChatCapabilities(this.db.getSession(targetSessionId)).allowOfflineSync) continue;
       const res = this.db.importRemoteMessageIdempotent(remoteMsg, targetSessionId);
       if (res.imported) {
         messagesImported += 1;

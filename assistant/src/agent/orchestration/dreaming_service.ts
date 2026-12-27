@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { causeMetadata, rankCandidates, proposalPriority, type RootCause } from "./evolution_candidates.ts";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -1360,7 +1361,7 @@ export class DreamingService {
     const session = this.db.getSession(id);
     if (!session) return false;
 
-    if (session.dataClass === "restricted" || this.isSideChatSession(session)) {
+    if (session.dataClass === "restricted" || !resolveSideChatCapabilities(session).allowDreaming || this.isSideChatSession(session)) {
       cache.set(id, true);
       return true;
     }

@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -270,6 +271,10 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
         const until = typeof args.until === "string" && args.until.trim() ? args.until.trim() : undefined;
         const activeTraceId = getCurrentTraceContext()?.traceId;
 
+        const allowed = (id?: string | null) => !id || resolveSideChatCapabilities(deps.db.getSession(id)).allowGlobalDiagnostics;
+        if (!allowed(explicitSessionId) || (messageId && !allowed(deps.db.getMessage(messageId)?.sessionId))) {
+          throw new Error("Private conversation diagnostics are unavailable.");
+        }
         const classes: DataClass[] = ["personal"];
         const out: Record<string, unknown> = {
           section,
@@ -429,7 +434,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
             out.stuckRunningTraces = [];
             out.recentAuditErrors = deps.db
               .listAuditEvents(Math.min(limit * 4, 150))
-              .filter((e) => /(?:fail|error|reject|block|abort|timeout)/i.test(e.eventType))
+              .filter((e) => allowed(e.sessionId) && /(?:fail|error|reject|block|abort|timeout)/i.test(e.eventType))
               .slice(0, limit);
           }
           return {
@@ -448,6 +453,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
                   : allAudit;
                 return filtered.slice(0, limit);
               })();
+          items = items.filter(e => allowed(e.sessionId));
           if (resolvedTraceId && !deps.traceQueries) {
             items = items.filter((e) => e.traceId === resolvedTraceId);
           }
@@ -502,7 +508,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
         }
 
         if (section === "summary" || section === "traces") {
-          const traces = deps.db.listTurnTraces(limit, explicitSessionId);
+          const traces = deps.db.listTurnTraces(limit, explicitSessionId).filter(t => allowed(t.sessionId));
           for (const t of traces) classes.push(t.dataClass);
           out.turnTraces = traces.map((t) => {
             const meta = t.metadata ?? {};
@@ -557,6 +563,8 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
           if (!deps.traceQueries) {
             out.trace = { available: false, reason: "Trace query service not initialized." };
           } else if (resolvedTraceId) {
+            const timeline = deps.traceQueries.getTimeline(resolvedTraceId, { depth: 0, maxSpans: 1 });
+            if (!allowed(timeline?.run.sessionId)) throw new Error("Private trace unavailable.");
             const historicalContextSummary = deps.traceQueries.getHistoricalContextSummary(resolvedTraceId);
             if (historicalContextSummary && view !== "acp_summary") {
               out.historicalContextSummary = historicalContextSummary;

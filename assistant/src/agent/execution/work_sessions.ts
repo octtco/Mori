@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1149,6 +1150,7 @@ export class WorkSessionManager {
     const requestedParentId = params.parentSessionId?.trim() || null;
     if (requestedParentId) {
       const parentSession = this.db.getSession(requestedParentId);
+      if (parentSession && !resolveSideChatCapabilities(parentSession).allowWorkDispatch) throw new Error("Work dispatch forbidden.");
       if (parentSession?.kind === "work") {
         throw new Error(`单层派发限制：后台 Worker（${requestedParentId}）禁止继续派发子 Work Session；请直接完成当前任务或向主对话汇报。`);
       }

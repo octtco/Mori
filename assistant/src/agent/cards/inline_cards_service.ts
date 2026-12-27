@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { DeviceContext, MessageRecord, RuntimeEvent } from "../../types.ts";
@@ -201,6 +202,7 @@ export class InlineCardsService {
     messageId: string,
     digest: string,
   ): { message: MessageRecord; records: CardRecordsMap; record: CardState } | { status: 404; error: string } {
+    if (!resolveSideChatCapabilities(this.db.getSession(sessionId)).allowInlineCards) throw new Error("Inline cards disabled.");
     const msg = this.db.getMessage(messageId);
     if (!msg || msg.sessionId !== sessionId || msg.role !== "assistant") {
       return { status: 404, error: "Assistant message not found in session." };

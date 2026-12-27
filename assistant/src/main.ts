@@ -1,3 +1,5 @@
+import { LiveSlotDescriptorRegistry } from "./agent/execution/side_chat_model.ts";
+import { resolveSideChatCapabilities } from "./agent/cognition/side_chat_policy.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -292,6 +294,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     return vals;
   };
   const traceStore = new TraceStore({
+    allowGlobalDiagnostics: id => resolveSideChatCapabilities(db.getSession(id)).allowGlobalDiagnostics,
     dataDir: config.dataDir,
     debugWireCapture: rawDebugWire,
     getDynamicSecrets,
@@ -346,6 +349,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const gateway = new KernelGateway({
     db, budget: budgetLedger, provider: buildProvider(config, db, credBroker, overrides.provider),
     maxOutputTokensCap: config.maxOutputTokens, traceSink: traceStore.createKernelTraceSink(),
+  });
+  LiveSlotDescriptorRegistry.register(gateway, "companion", {
+    protocol: "openai_responses", baseUrl: db.getState("openai_base_url")?.trim() || config.openaiBaseUrl,
   });
   gatewayRef = gateway;
   const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger, { fetchImpl: overrides.fetchImpl });
@@ -728,6 +734,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       }
       for (const sp of traceQueries.listRecentErrors({ since, limit: 6 })) {
         if (activeTraceId && sp.traceId === activeTraceId) continue;
+        if (sp.sessionId && !resolveSideChatCapabilities(db.getSession(sp.sessionId)).allowGlobalDiagnostics) continue;
         if (sp.kind === "provider_retry") continue;
         const msg = typeof sp.summary.errorMessage === "string"
           ? sp.summary.errorMessage
@@ -771,6 +778,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
     segmentedContext,
+    readGlobalMemory: (session, userQuery, allowRestricted) => memoryStore.recall({
+      session, userQuery, allowRestricted, scope: "full_trust",
+    })?.text ?? "",
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
     onBeforeBotTurn: (session, userContent) => {
       const matched = workSessions?.matchClarificationReference(session.id, userContent);
@@ -1345,6 +1355,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   );
   let routinesRef: RoutineManager | null = null;
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, (context) => {
+    runtime.resetAfterRestore();
     workSessions.reloadArtifactsFromDisk();
     identity.reloadFromDisk();
     modelSettings.reload();
@@ -1428,6 +1439,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     const model = db.getState("openai_model")?.trim() || config.openaiModel;
     const baseUrl = (db.getState("openai_base_url")?.trim() || config.openaiBaseUrl).replace(/\/+$/, "");
     gateway.setProvider(apiKey ? new OpenAIResponsesProvider({ apiKey, model, baseUrl }) : (overrides.provider ?? new MockModelProvider()));
+    LiveSlotDescriptorRegistry.register(gateway, "companion", { protocol: "openai_responses", baseUrl });
     modelSettings.reload();
     runtime.emit({ type: "system.status", status: { online: true, provider: gateway.getProviderInfo() } });
   };

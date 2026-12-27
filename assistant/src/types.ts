@@ -528,8 +528,85 @@ export interface IdentityRevisionRecord {
   approvalId: string | null; createdAt: string; resolvedAt: string | null;
 }
 
+export type SideChatMode = "standard" | "chat_only" | "group_chat";
+export type SideChatPrivacyMode = "standard" | "local_only";
+export type GroupDirectorMode = "auto" | "deterministic";
+
+export type SideChatModelBinding =
+  | { kind: "default_slot" } // 仅用于无 spec 且无模型锁的旧旁聊兼容
+  | {
+      kind: "cloud_slot";
+      slot: "companion" | "worker" | "utility";
+      provider: string;
+      model: string;
+      protocol: "mock" | "openai_responses" | "chat_completions" | "anthropic";
+      normalizedBaseUrl: string;      // "" 表示官方默认端点
+      channelDataScope: "full_trust";
+      companionProvider: string;      // 锁定创建时 companion 厂商，防止后续改 companion 导致 worker 历史被静默裁切
+    }
+  | {
+      kind: "local_preset";
+      presetId: string;
+      label: string;
+      runtime: "ollama" | "mlx" | "lmstudio" | "openai_compatible";
+      baseUrl: string;                // 规范化字面数字回环 URL，如 http://127.0.0.1:11434/v1
+      resolvedHost: "127.0.0.1" | "::1";
+      port: number;
+      model: string;
+      contextWindowTokens: number;
+    };
+
+export interface SideChatSpec {
+  version: 2;
+  mode: SideChatMode;
+  privacyMode: SideChatPrivacyMode;
+  modelBinding: SideChatModelBinding;
+  personaId?: string | null;           // 仅 chat_only（null = Alcor）
+  participantPersonaIds?: string[];    // 仅 group_chat（2..4 个去重 ID）
+  includeUserProfile?: boolean;        // 仅定制人设 chat_only / group_chat，默认 false
+  scenePrompt?: string | null;         // 置顶背景/剧情设定（≤ 4000 字符）
+  maxAutoReplies?: number;             // 仅 group_chat（默认 4，范围 2..6）
+  directorMode?: GroupDirectorMode;    // 仅 group_chat（默认 "auto"）
+}
+
+export type LocalModelPreset = Omit<Extract<SideChatModelBinding, { kind: "local_preset" }>, "kind">;
+export interface PersonaCard {
+  id: string;
+  name: string;
+  content: string;
+  avatar?: string;
+  color?: string;
+  tagline?: string;
+}
+export type RelayReason = "completed" | "director_stop" | "aborted" | "preempted" | "error";
+export interface ActiveRelay { relayId: string; phase: "queued" | "directing" | "generating"; maxBatons: number }
+export interface GroupRelayMetadata {
+  relayId: string;
+  batonIndex: number;
+  maxBatons: number;
+  isBudgetLastBaton: boolean;
+  speakerPersonaId: string;
+  speakerName?: string;
+  speakerAvatar?: string;
+  speakerColor?: string;
+}
+export type EventVisibility = "normal" | "isolated" | "local_only";
+
 // The 7 interfaces below keep one property per line for `arch_guard.test.ts` TS <-> Swift DTO checks.
 export interface SideChatRecord {
+  corrupt?: boolean;
+  corruptReason?: string;
+  mode?: SideChatMode;
+  privacyMode?: SideChatPrivacyMode;
+  learningEligible?: boolean;
+  modelBinding?: SideChatModelBinding;
+  personaId?: string | null;
+  participantPersonaIds?: string[];
+  includeUserProfile?: boolean;
+  scenePrompt?: string | null;
+  maxAutoReplies?: number;
+  directorMode?: GroupDirectorMode;
+  participants?: Array<Pick<PersonaCard, "id" | "name" | "avatar" | "color" | "tagline">>;
   sessionId: string;
   parentSessionId: string;
   anchorMessageId: string | null;
@@ -588,6 +665,11 @@ export interface MessageRecord {
     toolTrace?: PersistedToolTraceEntry[];
     images?: MessageImageAttachment[];
     reasoningSummary?: string;
+    groupRelay?: GroupRelayMetadata;
+    speakerPersonaId?: string;
+    speakerName?: string;
+    speakerAvatar?: string;
+    speakerColor?: string;
     steered?: boolean;
     superseded?: boolean;
     supersededAt?: string;
@@ -1137,6 +1219,8 @@ export type RuntimeEvent = (
   | { type: "tool.started"; sessionId: string; messageId: string; callId: string; toolName: string; summary: string }
   | { type: "tool.completed"; sessionId: string; messageId: string; callId: string; toolName: string; status: string; detail?: string; approval?: ApprovalRequestRecord }
   | { type: "identity.updated"; botId?: string; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
+  | { type: "side_chat.relay_started"; sessionId: string; relayId: string; maxBatons: number }
+  | { type: "side_chat.relay_finished"; sessionId: string; relayId: string; reason: RelayReason; messageIds: string[] }
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
   | { type: "side_chat.deleted"; sessionId: string; parentSessionId: string }
   | { type: "inbox.updated"; botId?: string; approvalId: string }

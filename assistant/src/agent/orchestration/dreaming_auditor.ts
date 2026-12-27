@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { causeMetadata } from "./evolution_candidates.ts";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -435,7 +436,7 @@ export class DreamingAuditAgent {
     if (!sess) return false;
 
     // V05 hard boundary: NEVER include restricted sessions.
-    if (sess.dataClass === "restricted") {
+    if (sess.dataClass === "restricted" || !resolveSideChatCapabilities(sess).allowDreaming) {
       cache.set(id, true);
       return true;
     }

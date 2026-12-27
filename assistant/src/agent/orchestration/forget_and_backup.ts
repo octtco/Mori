@@ -1,3 +1,4 @@
+import { PersonaStore, formatCard, parseCard } from "../execution/persona_store.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,6 +34,7 @@ export interface ManifestFileEntry {
 }
 
 export interface BackupManifest {
+  hasPersonasDir?: boolean;
   version: 1;
   createdAt: string;
   reason: string;
@@ -351,6 +353,14 @@ export class ForgetAndBackupService {
     copyTreeFiltered(path.join(this.db.dataDir, "identity"), path.join(snapshotDir, "identity"));
     copyTreeFiltered(path.join(this.db.dataDir, "memory"), path.join(snapshotDir, "memory"));
     copyTreeFiltered(path.join(this.db.dataDir, "work_artifacts"), path.join(snapshotDir, "work_artifacts"), (rel) => rel.startsWith("archived"));
+    const hasPersonasDir = fs.existsSync(path.join(this.db.dataDir, "personas"));
+    if (hasPersonasDir) {
+      const target = path.join(snapshotDir, "personas");
+      fs.mkdirSync(target, { mode: 0o700 });
+      for (const card of new PersonaStore(this.db).list()) {
+        fs.writeFileSync(path.join(target, card.id + ".md"), formatCard(card), { mode: 0o600 });
+      }
+    }
     const traceTombstonesSrc = this.traceStore?.tombstonesPath ?? path.join(this.db.dataDir, "trace", "tombstones.jsonl");
     if (fs.existsSync(traceTombstonesSrc) && fs.lstatSync(traceTombstonesSrc).isFile()) {
       const traceBackupDir = path.join(snapshotDir, "trace");
@@ -372,7 +382,7 @@ export class ForgetAndBackupService {
       reason: cleanReason,
       originDeviceId: originDevice.deviceId,
       syncClock: this.db.getLatestSyncClock(),
-      files: entries,
+      hasPersonasDir, files: entries,
     };
     const manifestPath = path.join(snapshotDir, "manifest.json");
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { encoding: "utf8", mode: 0o600 });
@@ -424,6 +434,7 @@ export class ForgetAndBackupService {
 
     const missingFiles: string[] = [];
     const corruptedFiles: string[] = [];
+    const personas = new Map<string, Buffer>();
     for (const entry of manifest.files) {
       // V1.1 §4.2 Path safety validation: reject traversal (`..`), absolute paths, symlinks, and oversized entries.
       const relRaw = typeof entry?.relPath === "string" ? entry.relPath : "";
@@ -453,7 +464,19 @@ export class ForgetAndBackupService {
         corruptedFiles.push(entry.relPath);
         continue;
       }
-      if (sha256File(full) !== entry.sha256) corruptedFiles.push(entry.relPath);
+      if (normRel.startsWith("personas/")) {
+        const id = /^personas\/([a-zA-Z0-9_-]{1,80})\.md$/.exec(relRaw)?.[1];
+        if (!id || lstat.nlink !== 1 || fs.realpathSync(full) !== path.join(fs.realpathSync(resolved), normRel)) {
+          corruptedFiles.push(relRaw);
+          continue;
+        }
+        const bytes = fs.readFileSync(full);
+        if (createHash("sha256").update(bytes).digest("hex") !== entry.sha256) corruptedFiles.push(relRaw);
+        else {
+          try { parseCard(id, bytes.toString("utf8")); personas.set(id, bytes); }
+          catch { corruptedFiles.push(relRaw); }
+        }
+      } else if (sha256File(full) !== entry.sha256) corruptedFiles.push(entry.relPath);
     }
 
     const sqliteBackup = path.join(resolved, "assistant.sqlite");
@@ -503,6 +526,15 @@ export class ForgetAndBackupService {
       if (fs.existsSync(dst)) fs.rmSync(dst, { recursive: true, force: true });
       if (fs.existsSync(src)) copyTreeFiltered(src, dst);
       else fs.mkdirSync(dst, { recursive: true, mode: 0o700 });
+    }
+
+    if (manifest.hasPersonasDir !== undefined) {
+      const dir = path.join(this.db.dataDir, "personas");
+      fs.rmSync(dir, { recursive: true, force: true });
+      if (manifest.hasPersonasDir) {
+        fs.mkdirSync(dir, { mode: 0o700 });
+        for (const [id, bytes] of personas) fs.writeFileSync(path.join(dir, id + ".md"), bytes, { flag: "wx", mode: 0o600 });
+      }
     }
 
     // Pause active work & mark dispatching executions unknown, keep restore_paused=true

@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { DeviceContext, MessageRecord, PresentedTaskEntry, SessionRecord } from "../../types.ts";
@@ -91,7 +92,7 @@ export class CompanionOrchestrator {
     if (!trimmed || trimmed.length > 36 || META_OR_QUOTED_RE.test(trimmed)) return { handled: false };
 
     const session = this.db.getSession(sessionId);
-    if (!session || session.kind !== "bot") return { handled: false };
+    if (!session || session.kind !== "bot" || resolveSideChatCapabilities(session).isIsolated) return { handled: false };
 
     // 1. Ordinal task/approval cancel (R05: "刚才第二个不用了") strictly via persisted `last_presented_task_list_json`.
     const ordMatch = ORDINAL_CANCEL_RE.exec(trimmed);

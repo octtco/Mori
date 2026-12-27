@@ -166,9 +166,13 @@ export async function* streamWithRetry<T>(
   }
 }
 
+export function isDirector(request: ModelProviderRequest): boolean {
+  return request.promptCacheKey?.endsWith(":group:director") === true;
+}
+
 export function retryOptions(options: ProviderRetryOptions, request: ModelProviderRequest) {
   return {
-    maxRetries: options.maxRetries, baseDelayMs: options.retryBaseDelayMs, signal: request.signal, onRetry: request.onRetry,
+    maxRetries: isDirector(request) ? 0 : options.maxRetries, baseDelayMs: options.retryBaseDelayMs, signal: request.signal, onRetry: request.onRetry,
     isOutputChunk: (c: ModelStreamChunk) => c.type === "tool_call" || c.type === "completed" || c.text.length > 0,
   };
 }

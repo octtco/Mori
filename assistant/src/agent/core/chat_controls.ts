@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { toolTaskContext } from "./permission_policy.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, computeApprovalBindingHash, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
@@ -13,10 +14,13 @@ export interface ChatOptions {
 
 // A conversation may opt into an existing trusted slot, never a new endpoint or a broader scope.
 export function chatOptions(value: unknown, session: SessionRecord, gateway: KernelGateway): ChatOptions | undefined {
+  const policy = resolveSideChatCapabilities(session);
+  if (policy.corrupt) throw new Error("Invalid side chat configuration.");
   if (value === undefined) return;
   if (!value || typeof value !== "object" || Array.isArray(value) || session.kind !== "bot") throw new Error("Invalid chat options.");
   const { effort, slot, provider, model } = value as ChatOptions;
   if (effort !== undefined && !isValidReasoningEffort(effort)) throw new Error("Invalid reasoning effort.");
+  if (policy.spec && (slot || provider || model)) throw new Error("Side chat model is locked.");
   if (slot === undefined) return { effort };
   if (slot !== "worker" && slot !== "utility") throw new Error("Invalid chat model slot.");
   const base = gateway.getSlotInfo("companion"), target = gateway.getSlotInfo(slot);

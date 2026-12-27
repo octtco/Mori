@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { isIP } from "node:net";
@@ -282,6 +283,7 @@ export async function executeToolBatch(params: {
   const activeTrace = getCurrentTraceContext();
   const traceId = params.traceId ?? activeTrace?.traceId ?? null;
   const parentSpanId = params.parentSpanId ?? activeTrace?.spanId ?? null;
+  if (!resolveSideChatCapabilities(session).allowTools) throw new Error("Tools disabled in this conversation.");
   const initialCount = params.executedTools.length;
   const batchFailure: { error?: unknown; failed: boolean } = { failed: false };
   const batchRepeatSeen = new Map<string, number>();

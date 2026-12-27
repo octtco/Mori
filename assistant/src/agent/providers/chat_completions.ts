@@ -1,10 +1,10 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
 import { createToolCallIdMap, parseToolArguments, splitTurnContextEnvelope } from "../core/rolling_context.ts";
-import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
+import { isDirector, extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 import { parseSseStream } from "./openai.ts";
 
 export interface ChatCompletionsOptions extends ProviderRetryOptions {
-  apiKey: string; model: string; baseUrl?: string;
+  apiKey?: string; model: string; baseUrl?: string;
   vendor?: "openai" | "gemini" | "deepseek" | "openrouter" | "custom_relay";
   fetchImpl?: typeof fetch;
   pricing?: { inputPerMillion: number; cachedInputPerMillion: number; outputPerMillion: number };
@@ -149,7 +149,7 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     const send = () => this.fetchImpl(`${this.baseUrl}/chat/completions`, {
       method: "POST", body: JSON.stringify(payload), signal: request.signal,
       headers: {
-        Authorization: `Bearer ${this.options.apiKey}`,
+        ...(this.options.apiKey?.trim() && { Authorization: `Bearer ${this.options.apiKey}` }),
         "Content-Type": "application/json",
         ...(cacheKey && openRouter
           ? { "x-session-id": cacheKey }
@@ -157,7 +157,7 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
       },
     });
     let res = await send();
-    for (let compatRetry = 0; !res.ok && compatRetry < 2; compatRetry += 1) {
+    for (let compatRetry = 0; !res.ok && !isDirector(request) && compatRetry < 2; compatRetry += 1) {
       const error = await readProviderHttpError(this.name, res);
       if (res.status !== 400) throw error;
       const rejectedCacheKey = compat.promptCacheKey

@@ -1,3 +1,4 @@
+import { BindingError, streamBoundModel } from "../execution/side_chat_model.ts";
 import type { KernelDatabase, SessionCompaction } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import type { ModelConversationItem, ModelInputMessage, ModelProviderRequest, ModelStreamRequest, StoredDataClass } from "../../types.ts";
@@ -318,7 +319,7 @@ export async function compactConversation(input: {
   const fits = (s: string) => Boolean(s.trim()) && !detectInlineSecretPattern([s]) && estimateTokens([checkpointItem(s, dataClass), ...keptItems]) < tokensBefore;
   let summary = "", finishReason: string | undefined, source: CompactionEvent["source"] = "model";
   try {
-    for await (const chunk of input.gateway.streamModel({
+    for await (const chunk of streamBoundModel(input.db, input.gateway, {
       ...request, instructions: COMPACTION_SYSTEM_PROMPT, queryPreview: "", recalledMemoryIds: [],
       messages: [{ role: "user", content: prompt, dataClass }], items: undefined, tools: undefined,
       contextDataClasses: [dataClass], maxOutputTokens: 1500, pool: "background_research",
@@ -331,7 +332,8 @@ export async function compactConversation(input: {
         if (chunk.finishReason) finishReason = chunk.finishReason;
       }
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof BindingError) throw error;
     request.signal?.throwIfAborted();
     summary = "";
   }

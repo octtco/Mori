@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -275,12 +276,22 @@ export class ObjectRegistryService {
     }));
   }
 
-  public listRailPrefs(): { prefs: RailUserPrefRecord[]; objects: ObjectRegistryRecord[] } {
+  public canAccessRail(input: { objectId?: string; kind?: RegisteredObjectKind; stableKey?: string }, v2: boolean) {
+    const obj = (input.objectId && this.getObject(input.objectId)) || input;
+    const id = obj.objectId?.startsWith("side:") ? obj.objectId.slice(5)
+      : obj.kind === "side_chat" ? obj.stableKey?.replace(/^side:/, "") : undefined;
+    if (!id) return obj.kind !== "side_chat";
+    const session = this.db.getSession(id);
+    return session?.channel === "web_sidechat" && (v2 || !resolveSideChatCapabilities(session).isLocalOnly);
+  }
+
+  public listRailPrefs(v2 = false): { prefs: RailUserPrefRecord[]; objects: ObjectRegistryRecord[] } {
     const prefs = this.db.raw.query<RowObj, []>(
       "SELECT * FROM rail_user_prefs ORDER BY pinned DESC, pin_order ASC, last_visited_at DESC, updated_at DESC"
     ).all().map((r) => this.mapPref(r));
-    const objects = this.listObjects();
-    return { prefs, objects };
+    const objects = this.listObjects().filter(o => o.kind !== "side_chat" && !o.objectId.startsWith("side:") || this.canAccessRail(o, v2));
+    const visible = new Set(objects.map(o => o.objectId));
+    return { prefs: prefs.filter(p => visible.has(p.objectId)), objects };
   }
 
   public upsertRailPref(params: {
@@ -292,7 +303,8 @@ export class ObjectRegistryService {
     pinned?: boolean;
     hidden?: boolean;
     markVisited?: boolean;
-  }): { pref: RailUserPrefRecord; object: ObjectRegistryRecord } {
+  }, v2 = false): { pref: RailUserPrefRecord; object: ObjectRegistryRecord } {
+    if (!this.canAccessRail(params, v2)) throw new Error("Side chat is not accessible.");
     const now = nowIso();
     let obj = params.objectId ? this.getObject(params.objectId) : null;
     if (!obj) {

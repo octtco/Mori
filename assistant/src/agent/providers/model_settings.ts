@@ -1,3 +1,4 @@
+import { LiveSlotDescriptorRegistry } from "../execution/side_chat_model.ts";
 import { CredentialBroker, type ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { BudgetLedger, KernelGateway, SlotConfig } from "../../kernel/gateway.ts";
@@ -253,7 +254,10 @@ export class ModelSettingsManager {
     if (patch.proactiveDailyCap !== undefined) this.db.setState("proactive_daily_cap", String(patch.proactiveDailyCap));
     this.db.appendAuditEvent({ eventType: "settings.models_updated", actor: "user", dataClass: "public", payload: { slots: [...providers.keys()], researchBudgetChanged: patch.researchDailyBudgetUsd !== undefined } });
 
-    for (const [slot, cfg] of providers) this.gateway.setSlotConfig(slot, cfg);
+    for (const [slot, cfg] of providers) {
+      this.gateway.setSlotConfig(slot, cfg);
+      LiveSlotDescriptorRegistry.register(this.gateway, slot, next[slot]);
+    }
     for (const slot of SLOTS) if (scopes[slot]) this.gateway.setSlotScope(slot, scopes[slot]!);
     for (const slot of SLOTS) if (reasoningMap[slot]) this.gateway.setSlotReasoning(slot, reasoningMap[slot]!.reasoningEffort, reasoningMap[slot]!.reasoningSummary);
     return this.getSettings();
@@ -276,11 +280,13 @@ export class ModelSettingsManager {
           reasoningSummary: s.reasoningSummary ?? saved.slotReasoning?.[slot]?.reasoningSummary,
           channelDataScope: saved.slotScopes?.[slot] ?? s.channelDataScope ?? defaultChannelScope(slot),
         } : null);
+        LiveSlotDescriptorRegistry.register(this.gateway, slot, s);
       } catch (err) {
         if (slot === "companion") {
           this.gateway.setSlotConfig(slot, { provider: new MockModelProvider(), reasoningEffort: saved.slotReasoning?.companion?.reasoningEffort,
             reasoningSummary: saved.slotReasoning?.companion?.reasoningSummary, channelDataScope: this.gateway.getChannelDataScope(slot) });
         } else this.gateway.setSlotConfig(slot, null);
+        LiveSlotDescriptorRegistry.register(this.gateway, slot);
         this.db.appendAuditEvent({ eventType: "settings.slot_unavailable", actor: "kernel", payload: { slot, error: err instanceof Error ? err.message : String(err) } });
       }
     }

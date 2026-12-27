@@ -1,6 +1,6 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
 import { createToolCallIdMap, parseToolArguments, splitTurnContextEnvelope } from "../core/rolling_context.ts";
-import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamIdleTimeoutError, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
+import { isDirector, extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamIdleTimeoutError, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 
 export interface OpenAIResponsesOptions extends ProviderRetryOptions {
   apiKey: string; model: string; baseUrl?: string; fetchImpl?: typeof fetch;
@@ -142,7 +142,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
     let res = await send();
     if (!res.ok) {
       const error = await readProviderHttpError(this.name, res);
-      if (res.status === 400 && sendPromptCacheKey && /prompt_cache_key/i.test(error.body)) {
+      if (!isDirector(request) && res.status === 400 && sendPromptCacheKey && /prompt_cache_key/i.test(error.body)) {
         request.signal?.throwIfAborted();
         this.promptCacheKeySupported = false;
         delete payload.prompt_cache_key;

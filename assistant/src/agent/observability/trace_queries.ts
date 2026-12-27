@@ -671,7 +671,7 @@ export class TraceQueryService {
         if (since && ev.createdAt < since) return false;
         if (traceId && ev.traceId !== traceId) return false;
         if (sessionId && ev.sessionId && ev.sessionId !== sessionId) return false;
-        return isErrorLikeAuditEvent(ev);
+        return this.getStore().allowDiagnostics(ev.sessionId) && isErrorLikeAuditEvent(ev);
       },
       {
         limit,
@@ -1107,7 +1107,7 @@ export class TraceQueryService {
        LIMIT ?`,
     ).all(cutoffIso, lim + excluded.size);
 
-    const filtered = rows.map(mapRun).filter((r) => !excluded.has(r.traceId)).slice(0, lim);
+    const filtered = rows.map(mapRun).filter((r) => !excluded.has(r.traceId) && this.getStore().allowDiagnostics(r.sessionId)).slice(0, lim);
     if (filtered.length === 0) return [];
 
     const ids = filtered.map((r) => r.traceId);
@@ -1998,7 +1998,7 @@ export class TraceQueryService {
        ORDER BY s.started_at DESC
        LIMIT ?`,
     ).all(...args);
-    return rows.map((row) => ({
+    return rows.filter(row => this.getStore().allowDiagnostics(row.session_id as string | null)).map((row) => ({
       ...mapSpan(row),
       rootKind: String(row.root_kind),
       fingerprintId: row.fingerprint_id == null ? null : String(row.fingerprint_id),

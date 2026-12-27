@@ -1,6 +1,11 @@
+import type { SideChatSpec, ModelRoleSlot, SideChatRecord, StoredDataClass } from "../../types.ts";
+import { resolveSideChatCapabilities, validateSideChatSpec } from "../cognition/side_chat_policy.ts";
+import { BindingError, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
+import { LocalModelStore } from "./local_models.ts";
+import { PersonaStore } from "./persona_store.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import type { KernelGateway } from "../../kernel/gateway.ts";
-import type { SideChatRecord, StoredDataClass } from "../../types.ts";
+import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gateway.ts";
+import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { MemoryModule } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
 import { deriveSafeTitle } from "../core/context_builder.ts";
@@ -35,9 +40,15 @@ function cleanGeneratedSideTitle(raw: string): string {
 }
 
 interface RawSide {
-  session_id: string; parent_session_id: string; anchor_message_id: string | null; topic: string;
-  status: SideChatRecord["status"]; distilled_summary: string | null; distilled_refs_json: string;
-  created_at: string; updated_at: string;
+  session_id: string;
+  parent_session_id: string;
+  anchor_message_id: string | null;
+  topic: string;
+  status: SideChatRecord["status"];
+  distilled_summary: string | null;
+  distilled_refs_json: string;
+  created_at: string;
+  updated_at: string;
 }
 
 interface PendingAutoTitle {
@@ -46,7 +57,29 @@ interface PendingAutoTitle {
   dataClass: StoredDataClass;
 }
 
+type CreateSideChat = Partial<Omit<SideChatSpec, "version" | "modelBinding">> & {
+  parentSessionId?: string;
+  anchorMessageId?: string | null;
+  topic?: string;
+  modelSlot?: ModelRoleSlot;
+  presetId?: string;
+};
+const editable = ["topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode"];
+const legacy = ["topic", "parentSessionId", "anchorMessageId"];
+const allowed = new Set([...legacy, ...editable, "modelSlot", "presetId", "mode", "privacyMode", "personaId", "participantPersonaIds"]);
+
+function validateForStorage(spec: SideChatSpec) {
+  const validated = validateSideChatSpec(spec);
+  const prompt = validated.scenePrompt;
+  if (prompt && (classifyLocalSensitivity(prompt).level === "secret" || detectInlineSecretPattern([prompt]))) {
+    throw new Error("Scene prompt must not contain credentials.");
+  }
+  return validated;
+}
+
 export class SideChatManager {
+  readonly personas: PersonaStore;
+  readonly presets: LocalModelStore;
   private readonly inFlightDistills = new Map<string, Promise<SideChatRecord>>();
   private readonly pendingLlmTitles = new Map<string, PendingAutoTitle>();
   private readonly inFlightTitleTasks = new Map<string, Promise<SideChatRecord | null>>();
@@ -59,6 +92,8 @@ export class SideChatManager {
     private readonly identity?: IdentityStore,
     private traceStore?: TraceStore,
   ) {
+    this.personas = new PersonaStore(db);
+    this.presets = new LocalModelStore(db);
     this.runtime.subscribe((event) => {
       if (event.type === "message.created" && event.message.role === "user") {
         const isSys = event.message.metadata.systemContinuation === true
@@ -74,8 +109,25 @@ export class SideChatManager {
     this.traceStore = traceStore;
   }
 
+  private describe(id: string): Partial<SideChatRecord> {
+    const policy = resolveSideChatCapabilities(this.db.getSession(id));
+    if (policy.corrupt) return { corrupt: true, corruptReason: policy.corruptReason, learningEligible: false };
+    if (!policy.spec) return {};
+    const { version, ...fields } = policy.spec;
+    try {
+      if (fields.modelBinding.kind === "local_preset") this.presets.get(fields.modelBinding.presetId);
+      const participants = referencedPersonas(this.db, policy.spec).map(({ id, name, avatar, color, tagline }) => ({
+        id, name, avatar, color, tagline,
+      }));
+      return { ...fields, participants, learningEligible: policy.allowLearning };
+    } catch {
+      return { ...fields, corrupt: true, corruptReason: "Missing or unsafe side chat reference.", learningEligible: false };
+    }
+  }
+
   private map(r: RawSide): SideChatRecord {
     return {
+      ...this.describe(r.session_id),
       sessionId: r.session_id, parentSessionId: r.parent_session_id, anchorMessageId: r.anchor_message_id, spaceId: null,
       topic: r.topic, status: r.status, distilledSummary: r.distilled_summary,
       distilledRefs: JSON.parse(r.distilled_refs_json), createdAt: r.created_at, updatedAt: r.updated_at,
@@ -94,22 +146,84 @@ export class SideChatManager {
     return r ? this.map(r) : null;
   }
 
-  public createSideChat(input: { parentSessionId?: string; anchorMessageId?: string | null; topic?: string }): SideChatRecord {
+  private createSpec(input: CreateSideChat, parentId: string): SideChatSpec | undefined {
+    if (Object.keys(input).every(key => legacy.includes(key))) return undefined;
+    const {
+      parentSessionId, anchorMessageId, topic, modelSlot, presetId,
+      mode = "standard", privacyMode = "standard", ...options
+    } = input;
+    let modelBinding: SideChatSpec["modelBinding"];
+    if (privacyMode === "local_only") {
+      if (!presetId || modelSlot !== undefined) throw new Error("Local chat requires a local preset only.");
+      modelBinding = { ...this.presets.get(presetId), kind: "local_preset" };
+    } else {
+      if (presetId !== undefined) throw new Error("Cloud chat cannot use a local preset.");
+      if (!this.gateway) throw new BindingError("Model gateway unavailable.");
+      modelBinding = LiveSlotDescriptorRegistry.snapshot(this.gateway, parentId, modelSlot === undefined ? "companion" : modelSlot);
+    }
+    const spec = validateForStorage({ version: 2, mode, privacyMode, modelBinding, ...options });
+    referencedPersonas(this.db, spec);
+    return spec;
+  }
+
+  public createSideChat(input: CreateSideChat): SideChatRecord {
+    this.runtime.assertAcceptingTurns();
+    if (Object.keys(input).some(k => !allowed.has(k))) throw new Error("Unknown side chat field.");
     const parentId = input.parentSessionId ?? this.db.getOrCreatePrimaryBotSession().id;
     const parent = this.db.getSession(parentId);
-    if (!parent || parent.kind !== "bot") throw new Error("Valid bot parent required.");
-    if (input.anchorMessageId && this.db.getMessage(input.anchorMessageId)?.sessionId !== parentId) throw new Error("Anchor message does not belong to parent.");
-    const topic = input.topic?.trim() ? input.topic.trim().slice(0, 200) : DEFAULT_SIDE_CHAT_TOPIC;
-    const session = this.db.createSession({ kind: "bot", channel: "web_sidechat", title: topic.slice(0, 80), dataClass: parent.dataClass });
-    const now = new Date().toISOString();
-    this.db.raw.query("INSERT INTO side_chats (session_id, parent_session_id, anchor_message_id, topic, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(session.id, parentId, input.anchorMessageId ?? null, topic, now, now);
-    const side = this.getSideChat(session.id)!;
+    if (!parent || parent.kind !== "bot" || parent.channel === "web_sidechat") throw new Error("Valid bot parent required.");
+    if (input.anchorMessageId && this.db.getMessage(input.anchorMessageId)?.sessionId !== parentId) {
+      throw new Error("Anchor message does not belong to parent.");
+    }
+    const topic = input.topic?.trim().slice(0, 200) || DEFAULT_SIDE_CHAT_TOPIC;
+    const side = this.db.raw.transaction(() => {
+      const spec = this.createSpec(input, parentId);
+      const session = this.db.createSession({
+        kind: "bot",
+        channel: "web_sidechat",
+        title: topic.slice(0, 80),
+        dataClass: spec?.privacyMode === "local_only" ? "restricted" : parent.dataClass,
+        taskSpecJson: spec ? JSON.stringify({ sideChat: spec }) : null,
+      });
+      const binding = spec?.modelBinding;
+      if (binding?.kind === "cloud_slot") {
+        LiveSlotDescriptorRegistry.snapshot(this.gateway!, session.id, binding.slot);
+        this.db.lockSessionModel(session.id, binding.slot, binding.provider, binding.model);
+      } else if (binding?.kind === "local_preset") {
+        this.db.lockSessionModel(session.id, "companion", "local_preset", binding.model);
+      }
+      const now = new Date().toISOString();
+      this.db.raw.query("INSERT INTO side_chats (session_id, parent_session_id, anchor_message_id, topic, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(session.id, parentId, input.anchorMessageId ?? null, topic, now, now);
+      return this.getSideChat(session.id)!;
+    }).immediate();
     this.runtime.emit({ type: "side_chat.updated", sideChat: side });
     return side;
   }
 
-  public deleteSideChat(id: string): { deleted: true; sessionId: string; parentSessionId: string } {
+  public patchSideChat(id: string, patch: Record<string, unknown>) {
+    this.runtime.assertSessionAdmission(id);
+    const side = this.getSideChat(id);
+    if (!side || side.corrupt || Object.keys(patch).some(k => !editable.includes(k))) throw new Error("Invalid side chat patch.");
+    const { topic, ...options } = patch;
+    if (topic !== undefined && (typeof topic !== "string" || !topic.trim() || topic.length > 200)) throw new Error("Invalid topic.");
+    const { spec } = resolveSideChatCapabilities(this.db.getSession(id));
+    this.db.raw.transaction(() => {
+      if (Object.keys(options).length) {
+        if (!spec) throw new Error("Legacy side chats only support renaming.");
+        const sideChat = validateForStorage({ ...spec, ...options });
+        this.db.updateSessionTaskSpec(id, JSON.stringify({ sideChat }));
+      }
+      const name = typeof topic === "string" ? topic.trim() : side.topic;
+      if (topic !== undefined) this.db.updateSessionTitle(id, name);
+      this.db.raw.query("UPDATE side_chats SET topic=?, updated_at=? WHERE session_id=?").run(name, new Date().toISOString(), id);
+    }).immediate();
+    const updated = this.getSideChat(id)!;
+    this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
+    return updated;
+  }
+
+  public deleteSideChat(id: string) {
     const trimmed = id.trim();
     const side = this.getSideChat(trimmed);
     if (!side) throw new Error("Side chat not found.");
@@ -118,7 +232,13 @@ export class SideChatManager {
       throw new Error("Cannot delete primary conversation.");
     }
 
-    this.runtime.abortSession(side.sessionId);
+    const idle = this.runtime.closeSession(trimmed);
+    const tasks = [idle, this.inFlightTitleTasks.get(trimmed), this.inFlightDistills.get(trimmed)].filter(Boolean);
+    return tasks.length ? Promise.allSettled(tasks).then(() => this.remove(side)) : this.remove(side);
+  }
+
+  private remove(side: SideChatRecord) {
+    const { eventVisibility } = resolveSideChatCapabilities(this.db.getSession(side.sessionId));
     this.pendingLlmTitles.delete(side.sessionId);
     this.inFlightTitleTasks.delete(side.sessionId);
     this.inFlightDistills.delete(side.sessionId);
@@ -126,16 +246,17 @@ export class SideChatManager {
     const objectId = `side:${side.sessionId}`;
     this.db.raw.transaction(() => {
       this.db.raw.query("DELETE FROM learning_outbox WHERE session_id = ?").run(side.sessionId);
-      this.db.raw.query("DELETE FROM object_registry WHERE object_id = ?").run(objectId);
+      this.db.raw.query("DELETE FROM object_registry WHERE object_id = ? OR (kind = 'side_chat' AND stable_key IN (?, ?))").run(objectId, side.sessionId, objectId);
       this.db.raw.query("DELETE FROM side_chats WHERE session_id = ?").run(side.sessionId);
       this.db.raw.query("DELETE FROM sessions WHERE id = ?").run(side.sessionId);
     })();
 
+    this.runtime.forgetSession(side.sessionId);
     this.runtime.emit({
       type: "side_chat.deleted",
       sessionId: side.sessionId,
       parentSessionId: side.parentSessionId,
-    });
+    }, { visibility: eventVisibility });
     return { deleted: true, sessionId: side.sessionId, parentSessionId: side.parentSessionId };
   }
 
@@ -143,16 +264,17 @@ export class SideChatManager {
     const trimmed = userContent.trim();
     if (!trimmed || isSystemContinuation) return null;
     const side = this.getSideChat(sessionId);
-    if (!side || !isPlaceholderSideChatTopic(side.topic)) return null;
+    if (!side || side.corrupt || !isPlaceholderSideChatTopic(side.topic)) return null;
     const session = this.db.getSession(sessionId);
-    const isRestricted = dataClass === "restricted" || session?.dataClass === "restricted";
+    const policy = resolveSideChatCapabilities(session);
+    const isRestricted = policy.isLocalOnly || dataClass === "restricted" || session?.dataClass === "restricted";
     const nextTopic = deriveSafeTitle(trimmed, sessionId, isRestricted).slice(0, 80);
     if (!nextTopic || isPlaceholderSideChatTopic(nextTopic)) return null;
     this.db.updateSessionTitle(sessionId, nextTopic);
     this.db.raw.query("UPDATE side_chats SET topic = ?, updated_at = ? WHERE session_id = ?").run(nextTopic, new Date().toISOString(), sessionId);
     const updated = this.getSideChat(sessionId)!;
     this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
-    if (!isRestricted && this.gateway) {
+    if (policy.allowBringBack && !isRestricted && this.gateway) {
       this.pendingLlmTitles.set(sessionId, { fallbackTopic: nextTopic, userContent: trimmed, dataClass });
     }
     return updated;
@@ -182,20 +304,24 @@ export class SideChatManager {
   ): Promise<SideChatRecord | null> {
     if (!this.gateway) return null;
     const side = this.getSideChat(sessionId);
-    if (!side || side.topic !== pending.fallbackTopic) return null;
+    if (!side || side.corrupt || side.topic !== pending.fallbackTopic) return null;
     const session = this.db.getSession(sessionId);
     if (!session || session.dataClass === "restricted" || pending.dataClass === "restricted") return null;
+    if (!resolveSideChatCapabilities(session).allowBringBack) return null;
 
     const promptClass: StoredDataClass = session.dataClass === "public" ? "public" : "personal";
-    const utilityInfo = this.gateway.getSlotInfo("utility");
-    const utilityScope = this.gateway.getChannelDataScope("utility");
-    const companionInfo = this.gateway.getSlotInfo("companion");
-    const companionScope = this.gateway.getChannelDataScope("companion");
-
-    const canUseUtility = !utilityInfo.isMock && (utilityScope === "full_trust" || promptClass === "public");
-    const canUseCompanion = !companionInfo.isMock && (companionScope !== "public_only" || promptClass === "public");
-    const roleSlot = canUseUtility ? "utility" : canUseCompanion ? "companion" : null;
-    if (!roleSlot) return null;
+    let roleSlot: ModelRoleSlot;
+    if (side.modelBinding?.kind === "cloud_slot") {
+      roleSlot = side.modelBinding.slot;
+    } else {
+      const utilityAllowed = !this.gateway.getSlotInfo("utility").isMock
+        && (this.gateway.getChannelDataScope("utility") === "full_trust" || promptClass === "public");
+      roleSlot = utilityAllowed ? "utility" : "companion";
+      if (roleSlot === "companion" && promptClass !== "public" && this.gateway.getChannelDataScope(roleSlot) === "public_only") {
+        return null;
+      }
+    }
+    if (this.gateway.getSlotInfo(roleSlot).isMock) return null;
 
     const userSnippet = pending.userContent.replace(/\s+/g, " ").trim().slice(0, 360);
     const replySnippet = assistantContent.replace(/\s+/g, " ").trim().slice(0, 360);
@@ -213,8 +339,8 @@ export class SideChatManager {
 
     try {
       let generated = "";
-      for await (const chunk of this.gateway.streamModel({
-        sessionId: side.parentSessionId,
+      for await (const chunk of streamBoundModel(this.db, this.gateway, {
+        sessionId: side.modelBinding ? sessionId : side.parentSessionId,
         roleSlot,
         taskKind: "side_chat",
         instructions: "你是一个极简对话标题生成器。只返回一行简短标题，不加任何前后缀或标点。",
@@ -259,7 +385,9 @@ export class SideChatManager {
   }
 
   public distillSideChat(id: string, input: { summary: string; toMemory?: boolean; parentMessageText?: string }): SideChatRecord {
-    const side = this.getSideChat(id), summary = input.summary?.trim();
+    const side = this.getSideChat(id);
+    const summary = input.summary?.trim();
+    this.checkBringBack(id);
     if (!side || !summary || summary.length > 5000) throw new Error("Side chat or summary invalid.");
     if (this.isAlreadyDistilledUpToDate(side, summary)) return side;
     const parent = this.db.getSession(side.parentSessionId);
@@ -345,6 +473,11 @@ export class SideChatManager {
     }
   }
 
+  private checkBringBack(id: string) {
+    this.runtime.assertSessionAdmission(id);
+    if (!resolveSideChatCapabilities(this.db.getSession(id)).allowBringBack) throw new Error("Bring-back forbidden.");
+  }
+
   public distillSideChatAuto(id: string, input: { summary?: string; toMemory?: boolean }): Promise<SideChatRecord> {
     const existing = this.inFlightDistills.get(id);
     if (existing) return existing;
@@ -357,6 +490,7 @@ export class SideChatManager {
 
   private async runDistillSideChatAuto(id: string, input: { summary?: string; toMemory?: boolean }): Promise<SideChatRecord> {
     const side = this.getSideChat(id);
+    this.checkBringBack(id);
     if (!side) throw new Error("Side chat or summary invalid.");
     if (this.isAlreadyDistilledUpToDate(side, input.summary)) return side;
     if (!this.traceStore) {
@@ -400,6 +534,7 @@ export class SideChatManager {
 
   public async previewSummary(id: string, text?: string) {
     const side = this.getSideChat(id);
+    this.checkBringBack(id);
     if (!side) throw new Error("Side chat or summary invalid.");
     const manual = text?.trim() ?? "";
     const parent = this.db.getSession(side.parentSessionId);
@@ -447,8 +582,8 @@ export class SideChatManager {
               const promptClass: StoredDataClass = parent.dataClass === "public" ? "public" : "personal";
               let generated = "";
               let finishReason: string | undefined;
-              for await (const chunk of this.gateway.streamModel({
-                sessionId: parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
+              for await (const chunk of streamBoundModel(this.db, this.gateway, {
+                sessionId: side.modelBinding ? id : parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
                 traceId, spanId: previewSpanId,
                 instructions, messages: [{ role: "user", content: prompt, dataClass: promptClass }], maxOutputTokens: 500,
                 metadata: { cacheLane: "side_distill" }, queryPreview: `distill:${side.topic}`,
@@ -474,7 +609,7 @@ export class SideChatManager {
             }
           }
         } catch (modelErr) {
-          void modelErr;
+          if (modelErr instanceof BindingError) throw modelErr;
           // A confirmed manual summary remains usable if the handoff wording fails.
           summary = manual;
         }

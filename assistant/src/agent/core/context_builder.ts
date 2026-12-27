@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -308,6 +309,7 @@ export function parsePersistedTurnContextSnapshot(raw: unknown): PersistedTurnCo
 }
 
 function isSideChatStillEligibleForMainReplay(db: KernelDatabase, sessionId: string): boolean {
+  if (!resolveSideChatCapabilities(db.getSession(sessionId)).allowMainReplay) return false;
   try {
     const row = db.raw
       .query<{ status: string; data_class: string }, [string]>(
@@ -674,10 +676,10 @@ export function buildRecentActiveSideChatHint(
              WHERE rm.session_id = sc.session_id AND rm.data_class = 'restricted'
            )
            AND (CASE WHEN s.updated_at > sc.updated_at THEN s.updated_at ELSE sc.updated_at END) >= ?
-         ORDER BY effective_updated_at DESC
-         LIMIT 6`,
+         ORDER BY effective_updated_at DESC`,
       )
-      .all(session.id, cutoffIso);
+      .all(session.id, cutoffIso)
+      .filter(r => resolveSideChatCapabilities(db.getSession(r.session_id)).allowMainReplay).slice(0, 6);
     if (rows.length === 0) return null;
 
     const latestMsgStmt = db.raw.query<{ id: string; content: string }, [string]>(

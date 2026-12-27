@@ -1,3 +1,8 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
+import { PersonaConflict } from "../execution/persona_store.ts";
+import { discoverLocalModels } from "../execution/local_models.ts";
+import { RelayConflict, type RelayHandle } from "../execution/group_chat_orchestrator.ts";
+import { checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
 import { causeMetadata } from "../orchestration/evolution_candidates.ts";
 import { cancelReminder, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -21,7 +26,7 @@ import {
   type SegmentedContextStore,
 } from "../core/segmented_context.ts";
 import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
-import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
+import { matchSnippet, searchAllowedMessages, type CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import type {
@@ -379,6 +384,23 @@ function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string,
   return { workspacePath: file.path, basename: safeName, sizeBytes: file.sizeBytes, preview: content.slice(0, 4_000), fullIncluded, content: fullIncluded ? content : undefined };
 }
 
+function hasV2(req: Request) {
+  return req.headers.get("X-Mori-Capabilities")?.split(/[\s,]+/).includes("side_chat_v2") === true;
+}
+
+function hasAttachments(body: object) {
+  return Object.entries(body).some(([key, value]) => ["images", "attachments", "files", "uploads", "workspacePaths"].includes(key)
+    && value != null && (!Array.isArray(value) || value.length > 0));
+}
+
+async function relayResponse(url: URL, handle: RelayHandle | { deduplicated: true; userMessage: unknown; session: SessionRecord }, supersededIds?: string[]) {
+  if ("deduplicated" in handle) return json({ accepted: true, ...handle });
+  const { completion, ...body } = handle;
+  const sync = url.searchParams.get("sync") === "true";
+  const result = sync ? await completion : undefined;
+  return json({ accepted: true, ...body, supersededIds, ...result }, sync ? 200 : 202, { "X-Trace-Id": handle.traceId });
+}
+
 function chatResponse(deps: ApiRouterDeps, session: SessionRecord, params: URLSearchParams) {
   const receiptCache = new Map<string, ApprovalRequestRecord>();
   const hydrate = (messages: import("../../types.ts").MessageRecord[]) => {
@@ -394,17 +416,18 @@ function chatResponse(deps: ApiRouterDeps, session: SessionRecord, params: URLSe
   };
   const active = deps.runtime.isSessionActive(session.id), activeTurn = deps.runtime.getActiveTurnSnapshot(session.id);
   const latestEventSeq = deps.runtime.getLatestEventSeq();
+  const eventEpoch = deps.runtime.getEventEpoch(), activeRelay = deps.runtime.groups.active(session.id);
   if (!["limit", "beforeId", "fromId"].some((key) => params.has(key))) {
     const messages = deps.db.listMessages(session.id);
     hydrate(messages);
-    return json({ session, messages, hasMore: false, oldestMessageId: messages[0]?.id ?? null, totalCount: messages.length, active, activeTurn, latestEventSeq });
+    return json({ session, messages, hasMore: false, oldestMessageId: messages[0]?.id ?? null, totalCount: messages.length, active, activeTurn, latestEventSeq, eventEpoch, activeRelay });
   }
   const page = deps.db.listMessagesPage(session.id, {
     limit: Number(params.get("limit") ?? 50), beforeId: params.get("beforeId") ?? undefined,
     fromId: params.get("fromId") ?? undefined, contextBefore: Number(params.get("contextBefore") ?? 10),
   });
   hydrate(page.messages);
-  return json({ session, ...page, active, activeTurn, latestEventSeq });
+  return json({ session, ...page, active, activeTurn, latestEventSeq, eventEpoch, activeRelay });
 }
 
 export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
@@ -497,13 +520,53 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     const session = deps.db.getOrCreatePrimaryBotSession();
     return chatResponse(deps, session, url.searchParams);
   }
-  if (p === "/api/side-chats" && m === "GET") return json({ sideChats: deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined) });
-  if (p === "/api/side-chats" && m === "POST") return json({ sideChat: deps.sideChats.createSideChat(await readJson(req)) }, 201);
+  const persona = /^\/api\/personas(?:\/([^/]+))?$/.exec(p);
+  if (persona) {
+    const store = deps.sideChats.personas, id = persona[1];
+    if (m === "GET") return json(id ? { persona: store.get(id) } : { personas: store.list() });
+    if ((!id && m === "POST") || (id && ["PATCH", "PUT"].includes(m))) {
+      return json({ persona: store.save(await readJsonObject(req), id) }, id ? 200 : 201);
+    }
+    if (id && m === "DELETE") {
+      store.delete(id, url.searchParams.get("force") === "true");
+      return json({ deleted: true });
+    }
+  }
+  if (p === "/api/settings/local-models/discover" && m === "POST") {
+    const body = await readJson<Parameters<typeof deps.sideChats.presets.save>[0]>(req);
+    if (!body.baseUrl || !body.runtime) return err("Local endpoint and runtime required.");
+    return json({ models: await discoverLocalModels(body.baseUrl, body.runtime) });
+  }
+  const preset = /^\/api\/settings\/local-models(?:\/([^/]+))?$/.exec(p);
+  if (preset) {
+    const store = deps.sideChats.presets, id = preset[1];
+    if (m === "GET") return json(id ? { preset: store.get(id) } : { presets: store.list() });
+    if ((!id && m === "POST") || (id && ["PATCH", "PUT"].includes(m))) {
+      return json({ preset: store.save(await readJsonObject(req), id) }, id ? 200 : 201);
+    }
+    if (id && m === "DELETE") { store.delete(id); return json({ deleted: true }); }
+  }
+  if (p === "/api/side-chats" && m === "GET") {
+    const v2 = hasV2(req);
+    const sideChats = deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined)
+      .filter(s => v2 || !resolveSideChatCapabilities(deps.db.getSession(s.sessionId)).isLocalOnly);
+    return json({ sideChats });
+  }
+  if (p === "/api/side-chats" && m === "POST") {
+    const input = await readJsonObject(req);
+    if (input.privacyMode === "local_only" && !hasV2(req)) return err("Upgrade required.", 426);
+    return json({ sideChat: deps.sideChats.createSideChat(input) }, 201);
+  }
   const singleSide = /^\/api\/side-chats\/([^/]+)$/.exec(p);
+  if (singleSide && m === "PATCH") return json({ sideChat: deps.sideChats.patchSideChat(decodeURIComponent(singleSide[1]!), await readJsonObject(req)) });
+  if (singleSide && m === "GET") {
+    const sideChat = deps.sideChats.getSideChat(decodeURIComponent(singleSide[1]!));
+    return sideChat ? json({ sideChat }) : err("Side chat not found.", 404);
+  }
   if (singleSide && m === "DELETE") {
     const id = decodeURIComponent(singleSide[1]!);
     if (!deps.sideChats.getSideChat(id)) return err("Side chat not found", 404);
-    return json(deps.sideChats.deleteSideChat(id));
+    return json(await deps.sideChats.deleteSideChat(id));
   }
   const takeaway = /^\/api\/side-chats\/([^/]+)\/(preview|bring-back)$/.exec(p);
   if (takeaway && m === "POST") {
@@ -515,7 +578,11 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   }
   const distill = /^\/api\/side-chats\/([^/]+)\/distill$/.exec(p);
   if (distill && m === "POST") return json({ sideChat: await deps.sideChats.distillSideChatAuto(distill[1]!, await readJson(req)) });
-  if (p === "/api/traces" && m === "GET") return json({ turnTraces: deps.db.listTurnTraces(Number(url.searchParams.get("limit") ?? "50")), budget: deps.gateway.getBudgetSummary() });
+  if (p === "/api/traces" && m === "GET") {
+    const turnTraces = deps.db.listTurnTraces(Number(url.searchParams.get("limit") ?? "50"))
+      .filter(t => !t.sessionId || resolveSideChatCapabilities(deps.db.getSession(t.sessionId)).allowGlobalDiagnostics);
+    return json({ turnTraces, budget: deps.gateway.getBudgetSummary() });
+  }
   if (deps.traceStore && p === "/api/traces/settings") {
     if (m === "GET") {
       return json({
@@ -585,6 +652,12 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     const timeline = /^\/api\/traces\/([^/]+)\/timeline$/.exec(p);
     if (timeline && m === "GET") {
       const traceId = decodeURIComponent(timeline[1]!);
+      const summary = deps.traceQueries.getTimeline(traceId, { depth: 0, maxSpans: 1 });
+      if (summary?.run.sessionId) {
+        const policy = resolveSideChatCapabilities(deps.db.getSession(summary.run.sessionId));
+        if (policy.isLocalOnly && !hasV2(req)) return err("Upgrade required.", 426);
+        if (!policy.allowGlobalDiagnostics && url.searchParams.get("includePayloads") === "true") return err("Private trace payloads unavailable.", 403);
+      }
       const result = deps.traceQueries.getTimeline(traceId, {
         depth: Number(url.searchParams.get("depth") ?? "1"),
         maxSpans: Number(url.searchParams.get("maxSpans") ?? "200"),
@@ -661,7 +734,18 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
   if (runtime.isSessionActive(sessionId)) return err("Session is active.", 409);
   if (!b || (b.action !== "edit" && b.action !== "retry" && b.action !== "regenerate")) return err("Invalid revision action.");
   runtime.assertAcceptingTurns();
-  const allowRestrictedModelEgress = b.allowRestrictedModelEgress === true;
+  runtime.assertSessionAdmission(sessionId);
+  const policy = resolveSideChatCapabilities(session);
+  if (!policy.allowAttachments && (hasAttachments(b) || target.metadata.images?.length)) return err("Attachments disabled.", 403);
+  if (policy.spec) {
+    checkBinding(db, deps.gateway, sessionId, policy.spec);
+    referencedPersonas(db, policy.spec);
+  }
+  const allowRestrictedModelEgress = policy.allowCloudEgress && b.allowRestrictedModelEgress === true;
+  if (policy.spec?.mode === "group_chat" && b.action !== "edit" && target.role === "assistant") {
+    const handle = runtime.groups.regenerate(sessionId, target, allowRestrictedModelEgress);
+    return relayResponse(url, handle, handle.supersededIds);
+  }
   let trigger = index;
   let edit: SendMessageInput | undefined;
   if (b.action === "edit") {
@@ -677,7 +761,7 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
     edit = {
       sessionId, content: b.content, images, chat: chatOptions(target.metadata.chat, session, deps.gateway), revisedFromMessageId: target.id, allowRestrictedModelEgress,
       userAuthored: true,
-      dataClass: target.dataClass === "public" ? "public" : "personal",
+      dataClass: policy.forcedDataClass ?? target.dataClass,
     };
   } else {
     while (trigger >= 0 && messages[trigger]!.role !== "user") trigger--;
@@ -701,6 +785,10 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
   runtime.emit({ type: "messages.superseded", sessionId, messageIds: supersededIds });
   const prevTraceId = typeof messages[trigger]?.metadata?.traceId === "string" ? messages[trigger]!.metadata.traceId : undefined;
   const linkFrom = prevTraceId && isValidTraceId(prevTraceId) ? { traceId: prevTraceId, relation: "retry_of" as const } : undefined;
+  if (policy.spec?.mode === "group_chat") {
+    if (edit) return relayResponse(url, runtime.groups.submitUserTurn({ ...edit, traceId: requestTraceId }), supersededIds);
+    return relayResponse(url, runtime.groups.continue(sessionId), supersededIds);
+  }
   const handle = edit
     ? runtime.sendMessage({ ...edit, traceId: requestTraceId, clientRequestId, linkFrom })
     : runtime.retryUserMessage({ sessionId, userMessageId: messages[trigger]!.id, allowRestrictedModelEgress, traceId: requestTraceId, clientRequestId, linkFrom });
@@ -732,6 +820,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       lastBackupAt: deps.db.getState("last_backup_at"), migrations: deps.db.getAppliedMigrations(),
       device: deps.db.getLocalDeviceIdentity(),
       latestEventSeq: deps.runtime.getLatestEventSeq(),
+      eventEpoch: deps.runtime.getEventEpoch(),
       connectedDevices: deps.getConnectedDevices?.() ?? [],
       ...(traceHealth ? { traceDegraded: traceHealth.degraded, traceHealth } : {}),
     });
@@ -863,7 +952,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   // --- Workspace Uploads & Images ---
   if (p === "/api/workspace/import-image" && m === "POST") {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
-    const b = await readJson<{ filename?: unknown; dataBase64?: unknown } | null>(req);
+    const b = await readJson<{ filename?: unknown; dataBase64?: unknown; sessionId?: string } | null>(req);
+    if (b?.sessionId !== undefined && (typeof b.sessionId !== "string" || !resolveSideChatCapabilities(deps.db.getSession(b.sessionId)).allowAttachments)) return err("Upload forbidden.", 403);
     if (typeof b?.dataBase64 !== "string" || (b.filename !== undefined && typeof b.filename !== "string")) return err("Expected image base64 and an optional filename.");
     const image = saveUploadedImage(deps.workspace.workspaceDir, { filename: typeof b.filename === "string" ? b.filename : "image", dataBase64: b.dataBase64 });
     return json({ image, url: "/api/workspace/image?path=" + encodeURIComponent(image.workspacePath) }, 201);
@@ -881,7 +971,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (p === "/api/workspace/import-upload" && m === "POST") {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
-    const b = await readJson<{ filename?: unknown; content?: unknown } | null>(req);
+    const b = await readJson<{ filename?: unknown; content?: unknown; sessionId?: string } | null>(req);
+    if (b?.sessionId !== undefined && (typeof b.sessionId !== "string" || !resolveSideChatCapabilities(deps.db.getSession(b.sessionId)).allowAttachments)) return err("Upload forbidden.", 403);
     if (typeof b?.filename !== "string" || !b.filename.trim()) return err("A filename is required.");
     if (typeof b.content !== "string" || b.content.includes("\0") || Buffer.byteLength(b.content) > MAX_UPLOAD_TEXT_BYTES) {
       return err(`Content must be text without NUL bytes and at most ${MAX_UPLOAD_TEXT_BYTES} bytes.`);
@@ -896,6 +987,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (m === "POST" && p === "/api/sessions") {
     const b = await readJson<{ title?: string; kind?: string; dataClass?: string; channel?: string }>(req);
+    if (b.channel === "web_sidechat") return err("Use the side chat endpoint.");
     return json({ session: deps.db.createSession({ title: typeof b.title === "string" ? b.title : undefined, kind: (b.kind === "work" ? "work" : "bot") as SessionKind, dataClass: parseClass(b.dataClass) ?? "personal", channel: typeof b.channel === "string" ? b.channel : "native" }) }, 201);
   }
 
@@ -949,45 +1041,21 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const sessionId = decodeURIComponent(search[1]!);
     if (!deps.db.getSession(sessionId)) return err("Session not found", 404);
     const query = url.searchParams.get("q") ?? "";
-    if (url.searchParams.get("scope") === "side") {
-      if (!query.trim()) return json({ query, results: [] });
-      const results = deps.sideChats.listSideChats(sessionId).flatMap(side =>
-        deps.db.searchMessages(side.sessionId, query, { limit: 30, includeSideChats: false }));
-      return json({ query, results: results.sort((a, b) => b.message.createdAt.localeCompare(a.message.createdAt)).slice(0, 50) });
-    }
-    const limit = Number(url.searchParams.get("limit") ?? 30);
-    const includeSideChats = url.searchParams.get("includeSideChats") !== "false";
-    if (deps.cognitiveIndex && query.trim()) {
-      const indexComplete = deps.cognitiveIndex.isMessageIndexComplete();
+    const sidesOnly = url.searchParams.get("scope") === "side";
+    const limit = sidesOnly ? 50 : Number(url.searchParams.get("limit") ?? 30);
+    const includeSideChats = sidesOnly || url.searchParams.get("includeSideChats") !== "false";
+    if (!sidesOnly && deps.cognitiveIndex?.isMessageIndexComplete()) {
       const indexed = deps.cognitiveIndex.searchMessagesIndexed({ sessionId, query, includeSideChats, limit });
-      const toHit = (message: (typeof indexed.messages)[number]) => {
-        const sess = deps.db.getSession(message.sessionId);
-        return {
-          message,
-          sessionId: message.sessionId,
-          sessionTitle: sess?.title ?? "",
-          isSideChat: sess?.channel === "web_sidechat",
-          snippet: message.content.replace(/\s+/gu, " ").trim().slice(0, 120),
-        };
-      };
-      if (indexComplete) {
-        if (indexed.totalMatches > 0) {
-          return json({ query, totalMatches: indexed.totalMatches, results: indexed.messages.map(toHit) });
-        }
-      } else {
-        // Backfill still incomplete or legacy unindexed rows present: merge fallback (authoritative createdAt DESC, rowid DESC) + indexed hits deduplicated by message.id!
-        const fallback = deps.db.searchMessages(sessionId, query, { limit, includeSideChats });
-        const merged = new Map<string, ReturnType<typeof toHit>>();
-        for (const hit of fallback) merged.set(hit.message.id, hit);
-        for (const msg of indexed.messages) if (!merged.has(msg.id)) merged.set(msg.id, toHit(msg));
-        const results = Array.from(merged.values())
-          .sort((a, b) => b.message.createdAt.localeCompare(a.message.createdAt))
-          .slice(0, limit);
-        return json({ query, totalMatches: Math.max(indexed.totalMatches, results.length), results });
+      if (indexed.totalMatches) {
+        const results = indexed.messages.map(message => {
+          const owner = deps.db.getSession(message.sessionId)!;
+          return { message, sessionId: owner.id, sessionTitle: owner.title, isSideChat: owner.channel === "web_sidechat",
+            snippet: matchSnippet(message.content, query) };
+        });
+        return json({ query, totalMatches: indexed.totalMatches, results });
       }
     }
-    const results = deps.db.searchMessages(sessionId, query, { limit, includeSideChats });
-    return json({ query, totalMatches: results.length, results });
+    return json({ query, ...searchAllowedMessages(deps.db, sessionId, query, includeSideChats, limit, sidesOnly) });
   }
 
   const sessMsg = /^\/api\/sessions\/([^/]+)\/(messages|steer)$/.exec(p);
@@ -1001,6 +1069,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (m === "POST") {
       const b = await readJson<{ content?: unknown; images?: unknown; dataClass?: string; allowRestrictedModelEgress?: boolean; autoClassify?: boolean; steerIfActive?: boolean; chat?: unknown; clientMutationId?: string } | null>(req);
       if (!b || (b.content !== undefined && typeof b.content !== "string")) return err("`content` must be a string.");
+      const policy = resolveSideChatCapabilities(session);
+      if (!policy.allowAttachments && hasAttachments(b)) return err("Attachments disabled.", 403);
       const content = typeof b.content === "string" ? b.content : "";
       const clientMutationId = (req.headers.get("Idempotency-Key") ?? (typeof b.clientMutationId === "string" ? b.clientMutationId : "")).trim().slice(0, 120) || undefined;
       if (clientMutationId) {
@@ -1030,7 +1100,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       const scan = checkMessageSensitivity(deps.db, sessionId, content, images, b);
       if (scan instanceof Response) return scan;
       // V1.3 §3.1 / C09 / R05: 0ms deterministic control fast-path BEFORE steerSession / queueTurn.
-      if (!images.length && deps.orchestrator) {
+      if (policy.allowWorkDispatch && !images.length && deps.orchestrator) {
         const fastStartedAt = new Date().toISOString();
         const fast = await deps.orchestrator.tryHandleControlFastPath(sessionId, content, {
           ...(requestDevice ? { originDevice: requestDevice } : {}),
@@ -1099,12 +1169,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       const input: SendMessageInput = {
         sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway),
         userAuthored: true,
-        dataClass: parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
+        dataClass: policy.forcedDataClass ?? parseClass(b.dataClass), allowRestrictedModelEgress: policy.allowCloudEgress && b.allowRestrictedModelEgress === true,
         traceId: requestTraceId,
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(requestDevice ? { originDevice: requestDevice } : {}),
         ...(clientMutationId ? { clientMutationId } : {}),
       };
+      if (policy.spec?.mode === "group_chat") return relayResponse(url, deps.runtime.groups.submitUserTurn(input));
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
         const { mode, session: steeredSession, userMessage, traceId, completion } = deps.runtime.steerSession(input);
         completion?.catch(() => undefined);
@@ -1119,10 +1190,22 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       return json({ session: handle.session, userMessage: handle.userMessage, traceId: handle.traceId, accepted: true }, 202, { "X-Trace-Id": handle.traceId });
     }
   }
+  const groupContinue = /^\/api\/side-chats\/([^/]+)\/continue$/.exec(p);
+  if (m === "POST" && groupContinue) {
+    const { count, targetPersonaId } = await readOptionalJsonObject(req);
+    if (count !== undefined && typeof count !== "number") return err("Invalid count.");
+    if (targetPersonaId !== undefined && typeof targetPersonaId !== "string") return err("Invalid targetPersonaId.");
+    const id = decodeURIComponent(groupContinue[1]!);
+    const key = req.headers.get("Idempotency-Key") ?? undefined;
+    const named = targetPersonaId === undefined ? [] : [targetPersonaId];
+    return relayResponse(url, deps.runtime.groups.continue(id, count, key, named));
+  }
   const abortM = /^\/api\/sessions\/([^/]+)\/abort$/.exec(p);
   if (m === "POST" && abortM) {
     const id = decodeURIComponent(abortM[1]!);
-    return deps.db.getSession(id) ? json({ sessionId: id, aborted: deps.runtime.abortSession(id) }) : err("Session not found", 404);
+    const { expectedRelayId } = await readOptionalJsonObject(req);
+    if (expectedRelayId !== undefined && typeof expectedRelayId !== "string") return err("Invalid relay id.");
+    return deps.db.getSession(id) ? json({ sessionId: id, aborted: deps.runtime.abortSession(id, expectedRelayId) }) : err("Session not found", 404);
   }
 
   // --- Phase 2B: Session-Scoped Segmented Context Compression & Working State ---
@@ -1387,7 +1470,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (m === "GET" && p === "/api/audit") {
     const limit = Number(url.searchParams.get("limit") ?? 50);
-    return json({ events: deps.db.listAuditEvents(Number.isFinite(limit) ? limit : 50) });
+    const events = deps.db.listAuditEvents(Number.isFinite(limit) ? limit : 50)
+      .filter(e => !e.sessionId || resolveSideChatCapabilities(deps.db.getSession(e.sessionId)).allowGlobalDiagnostics);
+    return json({ events });
   }
 
   // --- Inbox Approvals ---
@@ -1804,6 +1889,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       allowedPaths?: string[]; forbiddenPaths?: string[];
       allowRestrictedModelEgress?: boolean;
     }>(req);
+    if (b.parentSessionId && !resolveSideChatCapabilities(deps.db.getSession(b.parentSessionId.trim())).allowWorkDispatch) return err("Work dispatch forbidden.", 403);
     if (!b.title?.trim() || !b.goal?.trim()) return err("`title` and `goal` are required.");
     if (b.nodePolicy !== undefined && (typeof b.nodePolicy !== "string" || !VALID_NODE_POLICIES.has(b.nodePolicy as NodeExecutionPolicy))) {
       return err("`nodePolicy` must be one of 'local' | 'any_online' | 'pinned_node'.");
@@ -2320,15 +2406,16 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     return json({ ok: true, resolvedDoc: res.resolvedDoc ?? null });
   }
   if (deps.objectRegistry && p === "/api/rail/prefs" && m === "GET") {
-    return json(deps.objectRegistry.listRailPrefs());
+    return json(deps.objectRegistry.listRailPrefs(hasV2(req)));
   }
   if (deps.objectRegistry && p === "/api/rail/prefs" && m === "PUT") {
     const b = await readJson<{
       objectId?: string; kind?: RegisteredObjectKind; stableKey?: string; currentPath?: string | null; title?: string;
       pinned?: boolean; hidden?: boolean; markVisited?: boolean;
     }>(req);
-    const saved = deps.objectRegistry.upsertRailPref(b);
-    return json({ ...saved, ...deps.objectRegistry.listRailPrefs() });
+    if (!deps.objectRegistry.canAccessRail(b, hasV2(req))) return err("Upgrade required.", 426);
+    const saved = deps.objectRegistry.upsertRailPref(b, hasV2(req));
+    return json({ ...saved, ...deps.objectRegistry.listRailPrefs(hasV2(req)) });
   }
 
   // --- Phase 2 Unified ACP External Coding Agent Executors ---
@@ -2826,7 +2913,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (p === "/api/sync/events" && m === "GET") {
     const afterEventSeq = Number(url.searchParams.get("afterEventSeq") ?? "0");
     const eventEpoch = url.searchParams.get("eventEpoch")?.trim() || null;
-    return json(deps.runtime.getEventsSince(Number.isFinite(afterEventSeq) ? afterEventSeq : 0, eventEpoch));
+    return json(deps.runtime.getEventsSince(afterEventSeq, eventEpoch, { normalOnly: true }));
   }
   if (deps.multiDeviceSync && p === "/api/sync/delta" && m === "GET") {
     const sinceClock = url.searchParams.get("sinceClock")?.trim() || null;
@@ -2854,7 +2941,15 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
 
-  const finalizeResponse = (res: Response, caughtErrorMessage?: string): Response => {
+  const resource = /^\/api\/(side-chats|sessions)\/([^/]+)(\/.*)?$/.exec(url.pathname);
+  let boundSession: SessionRecord | null = null;
+  if (resource) {
+    try { boundSession = deps.db.getSession(decodeURIComponent(resource[2]!)); }
+    catch (error) { if (error instanceof URIError) return err("Malformed session id."); throw error; }
+  }
+  const policy = resolveSideChatCapabilities(boundSession);
+  const finalizeResponse = (res: Response): Response => {
+    if (url.pathname === "/api/settings/local-models/discover") return res;
     const existingTraceId = res.headers.get("X-Trace-Id");
     if (existingTraceId) {
       return withTraceHeaders(res, existingTraceId);
@@ -2871,25 +2966,26 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
       deps.traceStore.startRun({
         traceId: requestTraceId,
         rootKind: "http_request",
-        clientRequestId: clientRequestId ?? null,
+        sessionId: boundSession?.id,
+        clientRequestId: policy.allowGlobalDiagnostics ? clientRequestId ?? null : null,
         startedAt,
       });
       deps.traceStore.startSpan({
         spanId: requestSpanId,
         traceId: requestTraceId,
         kind: "http_request",
-        name: `${method} ${url.pathname}`,
+        sessionId: boundSession?.id,
+        name: policy.isIsolated && boundSession ? "http.side_chat" : `${method} ${url.pathname}`,
         status,
         startedAt,
         endedAt,
         errorCode: isError ? `http_${res.status}` : null,
         summary: {
           method,
-          path: url.pathname,
+          path: policy.isIsolated && boundSession ? undefined : url.pathname,
           status: res.status,
           durationMs,
           ...(isSlow ? { slow: true } : {}),
-          ...(caughtErrorMessage ? { error: caughtErrorMessage.slice(0, 240) } : {}),
         },
         priority: isError ? "critical" : "low",
       });
@@ -2901,6 +2997,14 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
 
   return runWithTraceContext({ traceId: requestTraceId, spanId: requestSpanId, rootKind: "http_request", clientRequestId }, async () => {
     try {
+      if (boundSession?.channel === "web_sidechat") {
+        if (policy.isLocalOnly && !hasV2(req)) return err("Upgrade required.", 426);
+        const path = resource![3] ?? "";
+        if (policy.corrupt && method !== "GET" && !(method === "DELETE" && resource?.[1] === "side-chats")) return err("Invalid side chat configuration.", 403);
+        if ((!policy.allowBringBack && /^\/(preview|bring-back|distill)$/.test(path))
+          || (!policy.allowInlineCards && path.includes("/cards/"))
+          || (!policy.allowCloudCompaction && ["/context/working-state", "/context/compress"].includes(path) && method !== "GET")) return err("Operation disabled.", 403);
+      }
       const res = (await handleCoreAndCapabilityRoutes(req, url, deps, requestTraceId))
         ?? (await handleMuseRoutes(req, url, deps))
         ?? err(`Unknown API route: ${req.method} ${url.pathname}`, 404);
@@ -2908,7 +3012,7 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : String(error);
       const safeMessage = redactSecretString(rawMessage).value;
-      return finalizeResponse(err(safeMessage, 400), safeMessage);
+      return finalizeResponse(err(safeMessage, error instanceof PersonaConflict || error instanceof RelayConflict ? 409 : 400));
     }
   });
 }

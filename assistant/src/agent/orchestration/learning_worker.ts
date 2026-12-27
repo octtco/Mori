@@ -1,3 +1,4 @@
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { createHash } from "node:crypto";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
@@ -433,6 +434,14 @@ export class LearningWorker {
   }
 
   private validateFourGates(event: LearningOutboxRecord): { ok: true; visibility: CognitiveVisibility } | { ok: false; reason: "revoked" | "stale_source" | "disjoint_visibility"; detail: string } {
+    const allowed = (id: string) => resolveSideChatCapabilities(this.db.getSession(id)).allowLearning;
+    if (!allowed(event.sessionId) || event.sourceRefs.some(ref => {
+      if (ref.startsWith("message:")) {
+        const message = this.db.getMessage(ref.slice(8));
+        return message && !allowed(message.sessionId);
+      }
+      return /^(session|side_chat):/.test(ref) && !allowed(ref.slice(ref.indexOf(":") + 1));
+    })) return { ok: false, reason: "stale_source", detail: "Isolated learning source." };
     const isMultiMessageFlush = event.eventType === "pre_compaction_flush";
 
     if (!isMultiMessageFlush) {

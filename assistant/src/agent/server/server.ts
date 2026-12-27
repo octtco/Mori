@@ -9,6 +9,7 @@ export interface AssistantServerOptions { host: string; port: number; deps: ApiR
 
 export interface WsUiClientData {
   kind: "client";
+  sideChatV2: boolean;
   connectionId: string;
   device: DeviceContext;
   connectedAt: string;
@@ -43,9 +44,12 @@ export function isAllowedLocalOrigin(req: Request): boolean {
   catch { return false; }
 }
 
-function isAuthorized(req: Request, url: URL, expectedToken?: string): boolean {
+export function isAuthorized(req: Request, url: URL, expectedToken?: string, address?: string): boolean {
+  const direct = !!address && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address)
+    && !Array.from(req.headers.keys()).some(h => /^(forwarded$|x-forwarded-|x-real-ip$|cf-connecting-ip$)/i.test(h));
   const token = expectedToken?.trim();
-  if (!token) return true;
+  if (direct && req.method === "GET" && url.pathname === "/api/health") return true;
+  if (!token) return direct;
   const auth = req.headers.get("Authorization")?.trim() ?? "";
   return (auth.startsWith("Bearer ") && auth.slice(7).trim() === token) || url.searchParams.get("token")?.trim() === token;
 }
@@ -87,10 +91,11 @@ export function shouldRecordWsCloseError(code: number, reason?: string | null): 
 export function createAssistantServer(options: AssistantServerOptions): RunningAssistantServer {
   const sockets = new Set<ServerWebSocket<WsUiClientData>>();
   const nodeSockets = new Set<ServerWebSocket<WsDeviceNodeData>>();
-  const unsubscribe = options.deps.runtime.subscribeEnveloped((event) => {
+  const unsubscribe = options.deps.runtime.subscribeEnveloped((event, visibility) => {
     if (sockets.size === 0) return;
     const payload = JSON.stringify(event);
     for (const ws of sockets) {
+      if (visibility === "local_only" && !ws.data.sideChatV2) continue;
       try { ws.send(payload); } catch { sockets.delete(ws); }
     }
   });
@@ -143,7 +148,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
       }
       if (url.pathname === "/ws") {
         if (!isAllowedLocalOrigin(req)) return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
-        if (!isAuthorized(req, url, options.apiToken)) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!isAuthorized(req, url, options.apiToken, bunServer.requestIP(req)?.address)) return Response.json({ error: "Unauthorized" }, { status: 401 });
         const now = new Date().toISOString();
         const device = extractDeviceContext(req, url) ?? { deviceId: "legacy_client", platform: "unknown" };
         const rawAfter = url.searchParams.get("afterEventSeq");
@@ -151,6 +156,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         const rawEpoch = url.searchParams.get("eventEpoch")?.trim() || undefined;
         const data: WsUiClientData = {
           kind: "client",
+          sideChatV2: url.searchParams.get("capabilities")?.split(/[\s,]+/).includes("side_chat_v2") === true,
           connectionId: `ws_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
           device,
           connectedAt: now,
@@ -162,11 +168,11 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         return bunServer.upgrade(req, { data }) ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
       }
       if (url.pathname.startsWith("/api/")) {
-        if (req.method === "GET" && url.pathname === "/api/health") return Response.json({ ok: true });
         if (req.method !== "GET" && req.method !== "HEAD" && !isAllowedLocalOrigin(req)) {
           return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
         }
-        if (!isAuthorized(req, url, options.apiToken)) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!isAuthorized(req, url, options.apiToken, bunServer.requestIP(req)?.address)) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (req.method === "GET" && url.pathname === "/api/health") return Response.json({ ok: true });
         // Approval waits for the browser command (up to 60s), not just for an inbox update.
         if (req.method === "POST" && /^\/api\/inbox\/[^/]+\/approve$/.test(url.pathname)) bunServer.timeout(req, 80);
         const res = await handleApiRequest(req, url, options.deps);
@@ -201,6 +207,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
           const replay = options.deps.runtime.getEventsSince(
             clientWs.data.afterEventSeq ?? 0,
             clientWs.data.afterEventEpoch,
+            { includeLocalOnly: clientWs.data.sideChatV2 },
           );
           gapDetected = replay.gapDetected;
           gapReason = replay.gapReason ?? "cursor_evicted";

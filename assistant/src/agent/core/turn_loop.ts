@@ -1,3 +1,7 @@
+import type { EventVisibility, GroupRelayMetadata } from "../../types.ts";
+import { buildBatonRequest, GroupChatOrchestrator, type Scene, type BatonResult } from "../execution/group_chat_orchestrator.ts";
+import { checkBinding, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
+import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { chatOptions, type ChatOptions } from "./chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -67,6 +71,8 @@ export class SessionConcurrencyController {
     };
   }
 
+  public hasPending(id: string) { return this.sessionQueues.has(id); }
+
   public async waitForSessionIdle(sessionId: string): Promise<void> {
     let tail: Promise<unknown> | undefined;
     while ((tail = this.sessionQueues.get(sessionId))) await tail.catch(() => undefined);
@@ -117,6 +123,7 @@ export class SessionConcurrencyController {
 // --- Core Assistant Runtime Turn Loop ---
 
 export interface RuntimeOptions {
+  readGlobalMemory?: (session: SessionRecord, query: string, allowRestricted: boolean) => string;
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
   traceStore?: TraceStore;
   segmentedContext?: SegmentedContextStore;
@@ -154,6 +161,19 @@ export interface TurnResult {
 type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; traceId: string; completion?: never };
 interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[]; allowRestrictedModelEgress?: boolean; }
 type EventListener = (event: RuntimeEvent) => void;
+type TransportListener = (event: RuntimeEvent, visibility: EventVisibility) => void;
+
+function speakerTextFilter(name: string) {
+  const escaped = name.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
+  const prefix = new RegExp("^\\[?" + escaped + "\\]?[:：]\\s*");
+  const labels = [name, "[" + name, name + "]", "[" + name + "]"];
+  return (text: string, final: boolean) => {
+    // Hold only the ambiguous first deltas until a label can be ruled out or stripped.
+    if (!final && labels.some(label => label.startsWith(text))) return "";
+    const stripped = text.replace(prefix, "");
+    return final && !stripped.trim() ? text : stripped;
+  };
+}
 
 const STREAM_FLUSH_INTERVAL_MS = 1_500;
 const REASONING_SCAN_OVERLAP_CHARS = 256;
@@ -372,13 +392,15 @@ export class AssistantRuntime {
   private readonly activeTraceIds = new Map<string, string>();
   private readonly pendingSteers = new Map<string, PendingSteer[]>();
   private readonly activeSnapshots = new Map<string, ActiveTurnSnapshot>();
-  private readonly prefixCacheTracker = new PrefixCacheTracker();
+  private prefixCacheTracker = new PrefixCacheTracker();
   private readonly listeners = new Set<EventListener>();
-  private readonly envelopedListeners = new Set<EventListener>();
+  private readonly envelopedListeners = new Set<TransportListener>();
   private acceptingTurns = true;
   private eventSeq = 0;
-  private readonly eventEpoch = `ep_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-  private readonly eventBuffer: RuntimeEvent[] = [];
+  readonly groups: GroupChatOrchestrator;
+  private readonly deletingSessions = new Set<string>();
+  private eventEpoch = `ep_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  private readonly eventBuffer: Array<{ readonly event: RuntimeEvent; readonly visibility: EventVisibility }> = [];
 
   constructor(private readonly opts: RuntimeOptions) {
     this.db = opts.db;
@@ -386,6 +408,7 @@ export class AssistantRuntime {
     this.segmentedContext = opts.segmentedContext;
     this.workspaceDir = opts.workspaceDir ?? path.join(opts.db.dataDir, "workspace");
     this.concurrency = new SessionConcurrencyController(opts.maxConcurrentSessions ?? 3);
+    this.groups = new GroupChatOrchestrator(this.db, this.gateway, this, this.concurrency);
   }
 
   public subscribe(listener: EventListener): () => void {
@@ -394,19 +417,23 @@ export class AssistantRuntime {
   }
 
   /** Transport-level subscription receiving events stamped with monotonic `eventSeq`, `emittedAt`, and `originDeviceId`. */
-  public subscribeEnveloped(listener: EventListener): () => void {
+  public subscribeEnveloped(listener: TransportListener): () => void {
     this.envelopedListeners.add(listener);
     return () => { this.envelopedListeners.delete(listener); };
   }
 
-  public emit(event: RuntimeEvent): void {
+  public emit(event: RuntimeEvent, options?: { visibility?: EventVisibility }): void {
+    const sessionId = event.type === "side_chat.updated" ? event.sideChat.sessionId : "sessionId" in event ? event.sessionId : null;
+    const visibility = options?.visibility ?? (sessionId
+      ? resolveSideChatCapabilities(this.db.getSession(sessionId)).eventVisibility
+      : "normal");
     const stamped: RuntimeEvent = {
       ...event,
       eventSeq: ++this.eventSeq,
       emittedAt: event.emittedAt ?? new Date().toISOString(),
       originDeviceId: event.originDeviceId ?? this.db.getLocalDeviceIdentity().deviceId,
     };
-    this.eventBuffer.push(stamped);
+    this.eventBuffer.push(Object.freeze({ event: Object.freeze(stamped), visibility }));
     if (this.eventBuffer.length > MAX_EVENT_BUFFER) {
       this.eventBuffer.splice(0, this.eventBuffer.length - MAX_EVENT_BUFFER);
     }
@@ -425,7 +452,7 @@ export class AssistantRuntime {
       try { listener(event); } catch { /* Subscriber errors never crash runtime. */ }
     }
     for (const listener of this.envelopedListeners) {
-      try { listener(stamped); } catch { /* Transport subscriber errors never crash runtime. */ }
+      try { listener(stamped, visibility); } catch { /* Transport subscriber errors never crash runtime. */ }
     }
   }
 
@@ -435,6 +462,7 @@ export class AssistantRuntime {
   public getEventsSince(
     afterEventSeq: number,
     afterEventEpoch?: string | null,
+    filter?: { includeLocalOnly?: boolean; normalOnly?: boolean },
   ): {
     events: RuntimeEvent[];
     gapDetected: boolean;
@@ -445,7 +473,7 @@ export class AssistantRuntime {
   } {
     const cursor = Number.isFinite(afterEventSeq) ? Math.max(0, Math.trunc(afterEventSeq)) : 0;
     const latestEventSeq = this.eventSeq;
-    const oldestEventSeq = this.eventBuffer[0]?.eventSeq ?? latestEventSeq;
+    const oldestEventSeq = this.eventBuffer[0]?.event.eventSeq ?? latestEventSeq;
     const reqEpoch = typeof afterEventEpoch === "string" && afterEventEpoch.trim() ? afterEventEpoch.trim() : null;
     if (reqEpoch && reqEpoch !== this.eventEpoch) {
       return {
@@ -471,7 +499,15 @@ export class AssistantRuntime {
       return { events: [], gapDetected: false, oldestEventSeq, latestEventSeq, eventEpoch: this.eventEpoch };
     }
     const gapDetected = this.eventBuffer.length > 0 && cursor > 0 && cursor < oldestEventSeq - 1;
-    const events = gapDetected ? [] : this.eventBuffer.filter((e) => (e.eventSeq ?? 0) > cursor);
+    const events: RuntimeEvent[] = [];
+    if (!gapDetected) {
+      for (const { event, visibility } of this.eventBuffer) {
+        if ((event.eventSeq ?? 0) <= cursor) continue;
+        if (filter?.normalOnly && visibility !== "normal") continue;
+        if (filter?.includeLocalOnly === false && visibility === "local_only") continue;
+        events.push(event);
+      }
+    }
     return {
       events,
       gapDetected,
@@ -483,7 +519,7 @@ export class AssistantRuntime {
   }
 
   public getConcurrencyStats(): ConcurrencyStats { return this.concurrency.getStats(); }
-  public isSessionActive(sessionId: string): boolean { return this.activeControllers.has(sessionId); }
+  public isSessionActive(sessionId: string): boolean { return this.activeControllers.has(sessionId) || !!this.groups.active(sessionId); }
   public getActiveTurnSnapshot(sessionId: string): ActiveTurnSnapshot | null {
     const s = this.activeSnapshots.get(sessionId);
     return s ? structuredClone(s) : null;
@@ -493,7 +529,36 @@ export class AssistantRuntime {
   }
   public waitForSessionIdle(sessionId: string): Promise<void> { return this.concurrency.waitForSessionIdle(sessionId); }
 
-  public abortSession(sessionId: string): boolean {
+  public assertSessionAdmission(id: string) {
+    this.assertAcceptingTurns();
+    if (this.deletingSessions.has(id)) throw new Error("Session is being deleted.");
+  }
+  public closeSession(id: string) {
+    this.assertSessionAdmission(id);
+    this.deletingSessions.add(id);
+    this.abortSession(id);
+    return this.concurrency.hasPending(id) ? this.waitForSessionIdle(id) : undefined;
+  }
+  public forgetSession(id: string) {
+    this.deletingSessions.delete(id);
+    this.groups.forget(id);
+    for (let i = this.eventBuffer.length - 1; i >= 0; i--) {
+      const e = this.eventBuffer[i]!.event;
+      if (e.type === "side_chat.updated" ? e.sideChat.sessionId === id : "sessionId" in e && e.sessionId === id) this.eventBuffer.splice(i, 1);
+    }
+  }
+  public resetAfterRestore() {
+    this.abortAll();
+    this.groups.reset();
+    this.activeTraceIds.clear();
+    this.deletingSessions.clear();
+    this.prefixCacheTracker = new PrefixCacheTracker();
+    this.eventBuffer.length = this.eventSeq = 0;
+    this.eventEpoch = "ep_" + randomUUID().replace(/-/g, "").slice(0, 12);
+  }
+
+  public abortSession(sessionId: string, expectedRelayId?: string): boolean {
+    if (expectedRelayId !== undefined || this.groups.active(sessionId)) return this.groups.abort(sessionId, expectedRelayId);
     const c = this.activeControllers.get(sessionId);
     if (!c) return false;
     c.abort();
@@ -501,12 +566,14 @@ export class AssistantRuntime {
   }
 
   public abortAll(): void {
+    this.groups.abortAll();
     for (const c of this.activeControllers.values()) c.abort();
     this.activeControllers.clear(); this.activeSnapshots.clear(); this.pendingSteers.clear();
   }
 
   public async quiesce(timeoutMs = 5000): Promise<boolean> {
     this.acceptingTurns = false;
+    this.groups.abortAll();
     for (const c of this.activeControllers.values()) c.abort();
     this.pendingSteers.clear();
     return this.concurrency.waitForAllIdle(timeoutMs);
@@ -517,13 +584,19 @@ export class AssistantRuntime {
     if (!this.acceptingTurns) throw new Error("Runtime is temporarily paused for maintenance/restore.");
   }
 
-  private prepareMessage(input: SendMessageInput) {
-    this.assertAcceptingTurns();
+  public prepareMessage(input: SendMessageInput) {
+    this.assertSessionAdmission(input.sessionId);
+    const session = this.db.getSession(input.sessionId);
+    if (!session) throw new Error("Session not found.");
+    const policy = resolveSideChatCapabilities(session);
+    if (policy.corrupt || (!policy.allowAttachments && input.images?.length)) throw new Error("Invalid side chat request.");
+    if (policy.spec) {
+      checkBinding(this.db, this.gateway, session.id, policy.spec);
+      chatOptions(input.chat, session, this.gateway);
+    }
     const images = (input.images ?? []).map(({ workspacePath }) => readWorkspaceImage(this.workspaceDir, workspacePath, false).attachment);
     const trimmed = input.content.trim() || (images.length ? "请查看我发送的图片。" : "");
     if (!trimmed) throw new Error("Message content cannot be empty.");
-    const session = this.db.getSession(input.sessionId);
-    if (!session) throw new Error(`Session not found: ${input.sessionId}`);
     if (session.kind === "work" && this.db.getState("restore_paused") === "true") {
       throw new Error("Background work sessions are paused after database restore; verify state and resume first.");
     }
@@ -532,12 +605,13 @@ export class AssistantRuntime {
     }
     const scan = classifyLocalSensitivity([trimmed, ...images.map(({ basename }) => basename)].join("\n"));
     if (scan.level === "secret") throw new EgressBlockedError("Message contains sensitive secret patterns and was rejected before storage.", "secret");
-    const dataClass: StoredDataClass = input.dataClass ?? session.dataClass;
-    return { session, images, content: trimmed, dataClass };
+    const dataClass = policy.forcedDataClass ?? input.dataClass ?? session.dataClass;
+    const members = policy.spec ? referencedPersonas(this.db, policy.spec) : [];
+    return { session, images, content: trimmed, dataClass, policy, members };
   }
 
   public steerSession(input: SendMessageInput): SteerHandle {
-    if (!this.isSessionActive(input.sessionId)) return { mode: "started", ...this.sendMessage(input) };
+    if (!this.isSessionActive(input.sessionId) || resolveSideChatCapabilities(this.db.getSession(input.sessionId)).isIsolated) return { mode: "started", ...this.sendMessage(input) };
     const { session, images, content, dataClass } = this.prepareMessage(input);
     const localNode = this.db.getLocalDeviceIdentity();
     const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
@@ -563,7 +637,7 @@ export class AssistantRuntime {
       steerMeta.learningEligible = this.db.getState("auto_learning_enabled") !== "false"
         && isMessageStructurallyEligibleForLearning({ role: "user", content, dataClass, metadata: steerMeta });
     }
-    if (session.kind === "bot" && !input.systemContinuation && !input.skipFreezeOpenCards) {
+    if (session.kind === "bot" && resolveSideChatCapabilities(session).allowInlineCards && !input.systemContinuation && !input.skipFreezeOpenCards) {
       freezeOpenCardsInSession(this.db, session.id, "用户已发送新消息", (ev) => this.emit(ev));
     }
     const userMessage = this.db.insertMessage({
@@ -592,8 +666,9 @@ export class AssistantRuntime {
   }
 
   public sendMessage(input: SendMessageInput): TurnHandle {
-    const { session, images, content, dataClass } = this.prepareMessage(input);
-    if (session.title === "新对话" && this.db.listMessages(session.id).length === 0) {
+    const { session, images, content, dataClass, policy } = this.prepareMessage(input);
+    if (policy.spec?.mode === "group_chat") throw new Error("Group chat requires a relay.");
+    if (!policy.isIsolated && session.title === "新对话" && this.db.listMessages(session.id).length === 0) {
       const nextTitle = deriveSafeTitle(content, session.id, dataClass === "restricted" || session.dataClass === "restricted");
       this.db.updateSessionTitle(session.id, nextTitle);
       session.title = nextTitle;
@@ -621,10 +696,10 @@ export class AssistantRuntime {
       ...(input.cardSubmission ? { cardSubmission: input.cardSubmission } : {}),
     };
     if (session.kind === "bot") {
-      precomputedMeta.learningEligible = this.db.getState("auto_learning_enabled") !== "false"
+      precomputedMeta.learningEligible = policy.allowLearning && this.db.getState("auto_learning_enabled") !== "false"
         && isMessageStructurallyEligibleForLearning({ role: "user", content, dataClass, metadata: precomputedMeta });
     }
-    if (session.kind === "bot" && !input.systemContinuation && !input.skipFreezeOpenCards) {
+    if (session.kind === "bot" && resolveSideChatCapabilities(session).allowInlineCards && !input.systemContinuation && !input.skipFreezeOpenCards) {
       freezeOpenCardsInSession(this.db, session.id, "用户已发送新消息", (ev) => this.emit(ev));
     }
     const userMessage = this.db.insertMessage({
@@ -635,13 +710,13 @@ export class AssistantRuntime {
       this.opts.traceStore.startRun({
         traceId,
         rootKind: "user_turn",
-        clientRequestId: input.clientRequestId ?? input.clientMutationId ?? null,
+        clientRequestId: policy.allowGlobalDiagnostics ? input.clientRequestId ?? input.clientMutationId ?? null : null,
         sessionId: session.id,
         messageId: userMessage.id,
         taskId: session.kind === "work" ? session.id : null,
         taskRevision: session.kind === "work" ? (session.taskRevision ?? 1) : null,
       });
-      if (input.linkFrom && isValidTraceId(input.linkFrom.traceId)) {
+      if (policy.allowGlobalDiagnostics && input.linkFrom && isValidTraceId(input.linkFrom.traceId)) {
         this.opts.traceStore.addLink({
           fromTraceId: input.linkFrom.traceId,
           toTraceId: traceId,
@@ -656,7 +731,7 @@ export class AssistantRuntime {
       session,
       userMessage,
       traceId,
-      completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: input.clientRequestId, transientWorkContext: input.transientWorkContext }),
+      completion: this.queueTurn(session, userMessage, policy.allowCloudEgress && input.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: input.clientRequestId, transientWorkContext: input.transientWorkContext }),
     };
   }
 
@@ -665,8 +740,10 @@ export class AssistantRuntime {
     traceId?: string; clientRequestId?: string;
     linkFrom?: { traceId: string; spanId?: string | null; relation: TraceLinkRelation };
   }): TurnHandle {
-    this.assertAcceptingTurns();
+    this.assertSessionAdmission(params.sessionId);
     const session = this.db.getSession(params.sessionId);
+    const policy = resolveSideChatCapabilities(session);
+    if (policy.corrupt || policy.spec?.mode === "group_chat") throw new Error("Invalid retry target.");
     const userMessage = this.db.getMessage(params.userMessageId);
     if (!session || session.kind === "work") throw new Error("Invalid conversation session.");
     if (!userMessage || userMessage.sessionId !== session.id || userMessage.role !== "user" || userMessage.metadata.superseded) {
@@ -680,12 +757,12 @@ export class AssistantRuntime {
       this.opts.traceStore.startRun({
         traceId,
         rootKind: "user_turn",
-        clientRequestId: params.clientRequestId ?? null,
+        clientRequestId: policy.allowGlobalDiagnostics ? params.clientRequestId ?? null : null,
         sessionId: session.id,
         messageId: userMessage.id,
       });
       const prevTraceId = params.linkFrom?.traceId ?? (typeof userMessage.metadata.traceId === "string" ? userMessage.metadata.traceId : undefined);
-      if (prevTraceId && isValidTraceId(prevTraceId) && prevTraceId !== traceId) {
+      if (policy.allowGlobalDiagnostics && prevTraceId && isValidTraceId(prevTraceId) && prevTraceId !== traceId) {
         this.opts.traceStore.addLink({
           fromTraceId: prevTraceId,
           toTraceId: traceId,
@@ -699,8 +776,90 @@ export class AssistantRuntime {
       session,
       userMessage,
       traceId,
-      completion: this.queueTurn(session, userMessage, params.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: params.clientRequestId }),
+      completion: this.queueTurn(session, userMessage, policy.allowCloudEgress && params.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: params.clientRequestId }),
     };
+  }
+
+  get modelTraceStore() { return this.opts.traceStore; }
+
+  public batonRequest(scene: Scene, signal: AbortSignal, traceId: string, baton?: GroupRelayMetadata | "director") {
+    const { spec, session } = scene;
+    const alcor = spec.mode !== "group_chat" && !spec.personaId;
+    const policy = resolveSideChatCapabilities(session);
+    const query = scene.history.findLast(m => m.role === "user")?.content ?? "";
+    const identity = alcor && this.opts.identityStore
+      ? [this.opts.identityStore.read("SOUL.md"), this.opts.identityStore.read("STYLE.md")].filter(doc => doc.trim()).join("\n\n")
+      : "";
+    const profile = alcor || spec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
+    const memory = alcor ? this.opts.readGlobalMemory?.(session, query, false) ?? "" : "";
+    if (!policy.includeOwnLocalHistory && !scene.allowRestricted) {
+      scene = { ...scene, history: scene.history.filter(m => m.dataClass !== "restricted" || m.id === scene.triggerId) };
+    }
+    return buildBatonRequest(scene, { identity, profile, memory, output: this.opts.maxOutputTokens ?? 4096,
+      window: this.opts.contextWindowTokens, workspaceDir: this.workspaceDir }, signal, traceId, baton);
+  }
+
+  public async executeSingleBaton(scene: Scene, signal: AbortSignal, traceId: string, groupRelay?: GroupRelayMetadata): Promise<BatonResult> {
+    const sessionId = scene.session.id;
+    const speakerId = groupRelay?.speakerPersonaId ?? scene.spec.personaId;
+    const card = scene.members.find(member => member.id === speakerId);
+    const filterSpeaker = card && speakerTextFilter(card.name);
+    let firstDelta = true;
+    let message: MessageRecord | undefined;
+    let content = "";
+    try {
+      signal.throwIfAborted();
+      const req = this.batonRequest(scene, signal, traceId, groupRelay);
+      const dataClass = resolveSideChatCapabilities(scene.session).forcedDataClass
+        ?? resolveEffectiveDataClass([...req.contextDataClasses!, ...req.messages.map(m => m.dataClass)]) as StoredDataClass;
+      const speaker = card && {
+        speakerPersonaId: card.id,
+        speakerName: card.name,
+        speakerAvatar: card.avatar,
+        speakerColor: card.color,
+      };
+      message = this.db.insertMessage({
+        sessionId, role: "assistant", content, dataClass, status: "streaming",
+        metadata: { traceId, ...speaker, groupRelay: groupRelay && { ...groupRelay, ...speaker }, learningEligible: false },
+      });
+      this.emit({ type: "message.created", sessionId, message });
+      req.messageId = message.id;
+      let completed = false, finishReason: string | undefined, usage: ModelUsage | undefined;
+      signal.throwIfAborted();
+      for await (const chunk of streamBoundModel(this.db, this.gateway, req, this.opts.traceStore)) {
+        signal.throwIfAborted();
+        if (chunk.type === "tool_call" || (chunk.type === "completed" && chunk.toolCalls?.length)) throw new Error("Tools disabled.");
+        if (chunk.type === "delta") {
+          content += chunk.text;
+          const delta = firstDelta && filterSpeaker ? filterSpeaker(content, false) : chunk.text;
+          if (!delta) continue;
+          firstDelta = false;
+          this.emit({ type: "message.delta", sessionId, messageId: message.id, delta });
+        }
+        if (chunk.type === "completed") {
+          completed = true;
+          content = chunk.text || content;
+          usage = chunk.usage;
+          finishReason = chunk.finishReason;
+        }
+      }
+      signal.throwIfAborted();
+      if (!completed || !content.trim()) throw new Error("Incomplete model response.");
+      if (filterSpeaker) content = filterSpeaker(content, true);
+      message = this.db.updateMessage(message.id, { content, status: "committed",
+        metadata: { finishReason, truncated: isTruncatedFinishReason(finishReason) } });
+      this.emit({ type: "message.completed", sessionId, message, usage });
+      return { kind: "committed", message };
+    } catch {
+      const error = "side_chat_generation_failed";
+      if (message) {
+        if (filterSpeaker) content = filterSpeaker(content, true);
+        message = this.db.updateMessage(message.id, { content, status: signal.aborted ? "interrupted" : "error" });
+        this.emit(signal.aborted ? { type: "message.interrupted", sessionId, message, reason: "aborted" }
+          : { type: "message.error", sessionId, message, error });
+      }
+      return signal.aborted ? { kind: "aborted", message } : { kind: "failed", message, error };
+    }
   }
 
   private queueTurn(
@@ -744,11 +903,31 @@ export class AssistantRuntime {
       return { ...request, items, messages: modelMessagesFromItems(items ?? []) };
     };
     const fresh = this.db.getSession(session.id);
-    if (!this.acceptingTurns || !fresh || (fresh.kind === "work" && (fresh.status !== "active" || this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true"))) {
+    if (!this.acceptingTurns || this.deletingSessions.has(session.id) || !fresh || (fresh.kind === "work" && (fresh.status !== "active" || this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true"))) {
       this.opts.traceStore?.finishRun(traceId, "aborted");
       return { assistantMessage: { ...userMessage, role: "assistant", content: "", status: "interrupted" }, toolExecutions: [], aborted: true, traceId };
     }
     session = fresh;
+    const policy = resolveSideChatCapabilities(session);
+    if (policy.corrupt) throw new Error("Invalid side chat configuration.");
+    if (policy.isIsolated) {
+      const spec = policy.spec!;
+      const controller = new AbortController();
+      this.activeControllers.set(session.id, controller);
+      try {
+        const messages = this.db.listMessages(session.id);
+        const historyEndMessageId = userMessage.id;
+        const end = messages.findIndex(m => m.id === historyEndMessageId);
+        const history = messages.slice(0, end + 1);
+        const result = await this.executeSingleBaton({
+          session, spec, members: referencedPersonas(this.db, spec), history, triggerId: userMessage.id, allowRestricted: initialRestrictedOptIn,
+        }, controller.signal, traceId);
+        this.opts.traceStore?.finishRun(traceId, result.kind === "committed" ? "ok" : result.kind === "failed" ? "error" : "aborted");
+        if (!result.message) throw new Error("Side chat execution failed.");
+        return { assistantMessage: result.message, toolExecutions: [], aborted: result.kind === "aborted", traceId,
+          error: result.kind === "failed" ? result.error : undefined };
+      } finally { this.activeControllers.delete(session.id); }
+    }
     const startedAt = Date.now(), { opts } = this;
     const taskKind: TelemetryTaskKind = session.kind === "work" ? "work_session" : session.channel === "web_sidechat" ? "side_chat" : "main_chat";
     const turnCarrier = buildTraceCarrier({ traceId, originSpanId: turnSpanId, rootKind: "user_turn" });
@@ -765,7 +944,8 @@ export class AssistantRuntime {
       summary: { taskKind, userMessageId: userMessage.id, channel: session.channel },
     });
     const chat = chatOptions(userMessage.metadata.chat, session, this.gateway);
-    const roleSlot = session.kind === "work" ? "worker" : chat?.slot ?? "companion";
+    const lockedSlot = policy.spec?.modelBinding.kind === "cloud_slot" ? policy.spec.modelBinding.slot : undefined;
+    const roleSlot = session.kind === "work" ? "worker" : lockedSlot ?? chat?.slot ?? "companion";
     const scope = this.gateway.getChannelDataScope(roleSlot);
     const maxOutputTokens = opts.maxOutputTokens ?? 4096;
     const maxContextMessages = opts.maxContextMessages ?? 200;
@@ -1274,7 +1454,7 @@ export class AssistantRuntime {
             });
           }
           try {
-            for await (const chunk of this.gateway.streamModel(withWorkContext(request))) {
+            for await (const chunk of streamBoundModel(this.db, this.gateway, withWorkContext(request))) {
               emittedOutput ||= chunk.type === "tool_call" || chunk.type === "completed" || Boolean(chunk.text);
               if (chunk.type === "reasoning_delta") {
                 if (!chunk.text) continue;
@@ -1517,7 +1697,7 @@ export class AssistantRuntime {
             signal: controller.signal,
           };
           let synthText = "";
-          for await (const chunk of this.gateway.streamModel(withWorkContext(synthRequest))) {
+          for await (const chunk of streamBoundModel(this.db, this.gateway, withWorkContext(synthRequest))) {
             if (chunk.type === "delta" && chunk.text) {
               const sep = needsStepTextSeparator ? stepTextSeparator(accumulated, chunk.text) : "";
               needsStepTextSeparator = false;
