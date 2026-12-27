@@ -578,7 +578,12 @@ describe("DreamingAuditAgent — Read-Only Multi-Step Agentic Self-Reflection", 
       });
       expect(callCount).toBe(2);
       expect(res.ok).toBe(true);
-      expect(res.truncated).toBeUndefined();
+      expect(res.truncated).toBe(true);
+      expect(res.reportTruncated).toBe(true);
+      expect(res.reportTruncationReason).toBe("length");
+      expect(res.structuredRecovered).toBe(true);
+      expect(res.structuredRecoveryFailed).toBeUndefined();
+      expect(res.structuredExtractionTruncated).toBeUndefined();
       expect(res.healthScore).toBe(7.4);
       expect(res.findings).toHaveLength(1);
       expect(res.evolutionProposals).toHaveLength(1);
@@ -586,6 +591,465 @@ describe("DreamingAuditAgent — Read-Only Multi-Step Agentic Self-Reflection", 
         "assistant/src/agent/orchestration/executors/acp_executor.ts",
       ]);
       expect(res.markdownReport).toContain("综合评分：7.4 / 10");
+    } finally {
+      app.shutdown();
+    }
+  });
+
+  test("preserves prose truncation and structured recovery status through DreamingService report, trace span, and reflection appendix", async () => {
+    let callCount = 0;
+    const provider: ModelProvider = {
+      name: "two_stage_service_stub",
+      model: "gpt-6.3-astra",
+      isMock: false,
+      async *stream() {
+        callCount += 1;
+        if (callCount === 1) {
+          yield {
+            type: "completed",
+            text: "# Alcor 每日只读反思报告（Alcor Agentic Auditor）\n\n## 1. 过去 24 小时运行健康总评（满分 10 分）\n**综合评分：7.6 / 10**\n\n长篇审计正文在结尾前触及输出上限而被截断，尚未输出末尾结构化 JSON 块，包含完整的一手取证与源码核验。",
+            usage: { inputTokens: 3000, cachedTokens: 0, outputTokens: 16384, estimatedCostUsd: 0.05 },
+            finishReason: "length",
+          };
+          return;
+        }
+        yield {
+          type: "completed",
+          text: JSON.stringify({
+            healthScore: 7.6,
+            summary: "正文截断后补提取成功恢复结构化字段。",
+            findings: [
+              {
+                title: "P1-01 截断状态覆盖",
+                blindSpot: "正文触顶截断后补提取成功会清空截断标记。",
+                minimalImprovement: "分离 reportTruncated 与 structuredRecovered。",
+                evidenceRefs: ["trace:tr_trunc_demo"],
+                suggestedArea: "observability",
+              },
+            ],
+            decisionPointCandidates: [],
+            evolutionProposals: [],
+          }),
+          usage: { inputTokens: 19000, cachedTokens: 18500, outputTokens: 220, estimatedCostUsd: 0.01 },
+          finishReason: "stop",
+        };
+      },
+    };
+
+    const { app } = makeTempApp(provider);
+    try {
+      const res = await app.dreamingService.runDream({ force: true, windowHours: 24 });
+      expect(res.ran).toBe(true);
+      const report = res.report!;
+
+      expect(report.agenticAuditMeta).toEqual({
+        stepsUsed: 2,
+        toolCallsUsed: 0,
+        healthScore: 7.6,
+        truncated: true,
+        reportTruncated: true,
+        reportTruncationReason: "length",
+        structuredRecovered: true,
+      });
+      expect(report.notes.some((n) => n.includes("正文输出触及 token 上限") && n.includes("已通过补提取恢复"))).toBe(true);
+
+      const reflectionMd = fs.readFileSync(report.reflectionMarkdownPath!, "utf8");
+      expect(reflectionMd).toContain("报告完整性状态：正文输出触及上限已截断；结构化 JSON 已通过补提取恢复");
+
+      const timeline = app.traceQueries.getTimeline(report.traceId!, { depth: 1 });
+      const synthSpan = timeline?.spans.find((s) => s.name === "dreaming.synthesis");
+      const summary = synthSpan?.summary as Record<string, unknown> | undefined;
+      expect(summary?.uxReflectionTruncated).toBe(true);
+      expect(summary?.agenticTruncated).toBe(true);
+      expect(summary?.agenticReportTruncated).toBe(true);
+      expect(summary?.agenticReportTruncationReason).toBe("length");
+      expect(summary?.agenticStructuredRecovered).toBe(true);
+      expect(summary?.agenticStructuredRecoveryFailed).toBeUndefined();
+      expect(summary?.agenticStructuredExtractionTruncated).toBeUndefined();
+    } finally {
+      app.shutdown();
+    }
+  });
+
+  test("distinguishes non-truncated prose recovery and truncated follow-up JSON extraction", async () => {
+    const makeProvider = (secondFinishReason: "stop" | "length", secondText: string): ModelProvider => {
+      let calls = 0;
+      return {
+        name: `extract_state_${secondFinishReason}`,
+        model: "gpt-6.3-astra",
+        isMock: false,
+        async *stream() {
+          calls += 1;
+          if (calls === 1) {
+            yield {
+              type: "completed",
+              text: "# Alcor 每日只读反思报告（Alcor Agentic Auditor）\n\n## 1. 过去 24 小时运行健康总评（满分 10 分）\n**综合评分：8.5 / 10**\n\n这是一份正文完整结束、但模型遗漏输出末尾结构化 JSON 块的长篇反思报告，包含足够丰富的取证与核验细节，覆盖所有关键指标与源码分析。",
+              usage: { inputTokens: 2000, cachedTokens: 0, outputTokens: 2200, estimatedCostUsd: 0.02 },
+              finishReason: "stop",
+            };
+            return;
+          }
+          yield {
+            type: "completed",
+            text: secondText,
+            usage: { inputTokens: 4200, cachedTokens: 4000, outputTokens: secondFinishReason === "length" ? 8192 : 180, estimatedCostUsd: 0.01 },
+            finishReason: secondFinishReason,
+          };
+        },
+      };
+    };
+
+    const cleanRecoveryApp = makeTempApp(
+      makeProvider(
+        "stop",
+        JSON.stringify({
+          healthScore: 8.5,
+          summary: "正文完整且补提取成功。",
+          findings: [],
+          decisionPointCandidates: [],
+          evolutionProposals: [],
+        }),
+      ),
+    );
+    try {
+      const res = await cleanRecoveryApp.app.dreamingAuditor.runAudit({
+        windowHours: 24,
+        nowDate: new Date(),
+        headSha: "9107a62",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.truncated).toBeUndefined();
+      expect(res.reportTruncated).toBeUndefined();
+      expect(res.structuredRecovered).toBe(true);
+      expect(res.structuredExtractionTruncated).toBeUndefined();
+      expect(res.healthScore).toBe(8.5);
+    } finally {
+      cleanRecoveryApp.app.shutdown();
+    }
+
+    const truncatedExtractApp = makeTempApp(
+      makeProvider("length", '{"healthScore":8.5,"summary":"截断在半路'),
+    );
+    try {
+      const res = await truncatedExtractApp.app.dreamingAuditor.runAudit({
+        windowHours: 24,
+        nowDate: new Date(),
+        headSha: "9107a62",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.truncated).toBe(true);
+      expect(res.reportTruncated).toBeUndefined();
+      expect(res.structuredRecovered).toBeUndefined();
+      expect(res.structuredRecoveryFailed).toBe(true);
+      expect(res.structuredExtractionTruncated).toBe(true);
+      expect(res.structuredExtractionTruncationReason).toBe("length");
+      expect(res.healthScore).toBeNull();
+    } finally {
+      truncatedExtractApp.app.shutdown();
+    }
+  });
+
+  test.each([
+    {
+      finishReason: "length",
+      expectedAppendixProse: "正文输出触及上限已截断",
+      expectedNoteCause: "触及 token 上限",
+      forbiddenInNote: [] as string[],
+    },
+    {
+      finishReason: "max_tokens",
+      expectedAppendixProse: "正文输出触及上限已截断",
+      expectedNoteCause: "触及 token 上限",
+      forbiddenInNote: [] as string[],
+    },
+    {
+      finishReason: "max_output_tokens",
+      expectedAppendixProse: "正文输出触及上限已截断",
+      expectedNoteCause: "触及 token 上限",
+      forbiddenInNote: [] as string[],
+    },
+    {
+      finishReason: "model_context_window_exceeded",
+      expectedAppendixProse: "正文因模型上下文窗口超限已截断",
+      expectedNoteCause: "触及模型上下文窗口上限",
+      forbiddenInNote: ["触及 token 上限"],
+    },
+    {
+      finishReason: "content_filter",
+      expectedAppendixProse: "正文因触发内容安全过滤已截断",
+      expectedNoteCause: "触发内容安全过滤",
+      forbiddenInNote: ["触及 token 上限"],
+    },
+  ])(
+    "recognizes unified truncated finishReason=$finishReason on initial report and emits accurate completeness wording",
+    async ({ finishReason, expectedAppendixProse, expectedNoteCause, forbiddenInNote }) => {
+      let calls = 0;
+      const provider: ModelProvider = {
+        name: `trunc_reason_${finishReason}`,
+        model: "gpt-6.3-astra",
+        isMock: false,
+        async *stream() {
+          calls += 1;
+          if (calls === 1) {
+            yield {
+              type: "completed",
+              text: "# Alcor 每日只读反思报告（Alcor Agentic Auditor）\n\n## 1. 过去 24 小时运行健康总评（满分 10 分）\n**综合评分：7.8 / 10**\n\n这是一份在结束前被模型中断截断的长篇盲审正文，包含足够丰富的证据与源码核验，但未输出末尾结构化 JSON 块。",
+              usage: { inputTokens: 3000, cachedTokens: 0, outputTokens: 4000, estimatedCostUsd: 0.03 },
+              finishReason,
+            };
+            return;
+          }
+          yield {
+            type: "completed",
+            text: JSON.stringify({
+              healthScore: 7.8,
+              summary: `原因 ${finishReason} 截断后补提取成功。`,
+              findings: [],
+              decisionPointCandidates: [],
+              evolutionProposals: [],
+            }),
+            usage: { inputTokens: 7000, cachedTokens: 6500, outputTokens: 160, estimatedCostUsd: 0.01 },
+            finishReason: "stop",
+          };
+        },
+      };
+
+      const { app } = makeTempApp(provider);
+      try {
+        const res = await app.dreamingService.runDream({ force: true, windowHours: 24 });
+        expect(res.ran).toBe(true);
+        const report = res.report!;
+
+        expect(report.agenticAuditMeta).toEqual({
+          stepsUsed: 2,
+          toolCallsUsed: 0,
+          healthScore: 7.8,
+          truncated: true,
+          reportTruncated: true,
+          reportTruncationReason: finishReason,
+          structuredRecovered: true,
+        });
+
+        const matchingNote = report.notes.find((n) => n.includes(expectedNoteCause) && n.includes("已通过补提取恢复"));
+        expect(matchingNote).toBeDefined();
+        for (const forbidden of forbiddenInNote) {
+          expect(matchingNote).not.toContain(forbidden);
+        }
+
+        const reflectionMd = fs.readFileSync(report.reflectionMarkdownPath!, "utf8");
+        expect(reflectionMd).toContain(`报告完整性状态：${expectedAppendixProse}；结构化 JSON 已通过补提取恢复`);
+        expect(reflectionMd).not.toContain("报告完整性状态：正文完整");
+
+        const timeline = app.traceQueries.getTimeline(report.traceId!, { depth: 1 });
+        const synthSpan = timeline?.spans.find((s) => s.name === "dreaming.synthesis");
+        const summary = synthSpan?.summary as Record<string, unknown> | undefined;
+        expect(summary?.uxReflectionTruncated).toBe(true);
+        expect(summary?.agenticTruncated).toBe(true);
+        expect(summary?.agenticReportTruncated).toBe(true);
+        expect(summary?.agenticReportTruncationReason).toBe(finishReason);
+        expect(summary?.agenticStructuredRecovered).toBe(true);
+        expect(summary?.agenticStructuredRecoveryFailed).toBeUndefined();
+      } finally {
+        app.shutdown();
+      }
+    },
+  );
+
+  test.each([
+    {
+      extractFinishReason: "model_context_window_exceeded",
+      expectedAppendixExtract: "结构化 JSON 补提取因模型上下文窗口超限已截断",
+      expectedNoteCause: "触及模型上下文窗口上限",
+    },
+    {
+      extractFinishReason: "content_filter",
+      expectedAppendixExtract: "结构化 JSON 补提取因触发内容安全过滤已截断",
+      expectedNoteCause: "触发内容安全过滤",
+    },
+  ])(
+    "recognizes unified truncated finishReason=$extractFinishReason on follow-up extraction",
+    async ({ extractFinishReason, expectedAppendixExtract, expectedNoteCause }) => {
+      let calls = 0;
+      const provider: ModelProvider = {
+        name: `extract_trunc_${extractFinishReason}`,
+        model: "gpt-6.3-astra",
+        isMock: false,
+        async *stream() {
+          calls += 1;
+          if (calls === 1) {
+            yield {
+              type: "completed",
+              text: "# Alcor 每日只读反思报告（Alcor Agentic Auditor）\n\n## 1. 过去 24 小时运行健康总评（满分 10 分）\n**综合评分：8.1 / 10**\n\n这是一份正文完整结束、但遗漏结构化 JSON 块的长篇反思报告，包含完整的一手取证记录与根因分析细节。",
+              usage: { inputTokens: 2000, cachedTokens: 0, outputTokens: 1800, estimatedCostUsd: 0.02 },
+              finishReason: "stop",
+            };
+            return;
+          }
+          yield {
+            type: "completed",
+            text: '{"healthScore":8.1,"summary":"在输出中途被截断',
+            usage: { inputTokens: 4000, cachedTokens: 3800, outputTokens: 120, estimatedCostUsd: 0.01 },
+            finishReason: extractFinishReason,
+          };
+        },
+      };
+
+      const { app } = makeTempApp(provider);
+      try {
+        const res = await app.dreamingService.runDream({ force: true, windowHours: 24 });
+        expect(res.ran).toBe(true);
+        const report = res.report!;
+
+        expect(report.agenticAuditMeta).toEqual({
+          stepsUsed: 2,
+          toolCallsUsed: 0,
+          healthScore: null,
+          truncated: true,
+          structuredRecoveryFailed: true,
+          structuredExtractionTruncated: true,
+          structuredExtractionTruncationReason: extractFinishReason,
+        });
+
+        const matchingNote = report.notes.find(
+          (n) => n.includes(expectedNoteCause) && n.includes("补提取失败") && n.includes("未完整恢复"),
+        );
+        expect(matchingNote).toBeDefined();
+        expect(matchingNote).not.toContain("触及 token 上限");
+
+        const reflectionMd = fs.readFileSync(report.reflectionMarkdownPath!, "utf8");
+        expect(reflectionMd).toContain(`报告完整性状态：正文完整；${expectedAppendixExtract}，补提取失败（未完整恢复）`);
+
+        const timeline = app.traceQueries.getTimeline(report.traceId!, { depth: 1 });
+        const synthSpan = timeline?.spans.find((s) => s.name === "dreaming.synthesis");
+        const summary = synthSpan?.summary as Record<string, unknown> | undefined;
+        expect(summary?.uxReflectionTruncated).toBe(true);
+        expect(summary?.agenticTruncated).toBe(true);
+        expect(summary?.agenticReportTruncated).toBeUndefined();
+        expect(summary?.agenticStructuredRecoveryFailed).toBe(true);
+        expect(summary?.agenticStructuredExtractionTruncated).toBe(true);
+        expect(summary?.agenticStructuredExtractionTruncationReason).toBe(extractFinishReason);
+      } finally {
+        app.shutdown();
+      }
+    },
+  );
+
+  test.each([
+    { mode: "invalid_json" as const },
+    { mode: "throws_error" as const },
+  ])(
+    "records explicit structured recovery failure while preserving truncated prose when follow-up $mode",
+    async ({ mode }) => {
+      const originalProse = [
+        "# Alcor 每日只读反思报告（Alcor Agentic Auditor）",
+        "",
+        "## 1. 过去 24 小时运行健康总评（满分 10 分）",
+        "**综合评分：7.3 / 10**",
+        "",
+        "原始正文在末尾截断前已完成关键证据汇总与根因定位，必须在补提取失败时完整保留，不得丢失或伪装成完整恢复。",
+      ].join("\n");
+      let calls = 0;
+      const provider: ModelProvider = {
+        name: `prose_trunc_extract_${mode}`,
+        model: "gpt-6.3-astra",
+        isMock: false,
+        async *stream() {
+          calls += 1;
+          if (calls === 1) {
+            yield {
+              type: "completed",
+              text: originalProse,
+              usage: { inputTokens: 3000, cachedTokens: 0, outputTokens: 16384, estimatedCostUsd: 0.05 },
+              finishReason: "length",
+            };
+            return;
+          }
+          if (mode === "throws_error") {
+            throw new Error("upstream 502 bad gateway during json follow-up");
+          }
+          yield {
+            type: "completed",
+            text: "这不是合法 JSON：{{{ broken",
+            usage: { inputTokens: 19000, cachedTokens: 18500, outputTokens: 40, estimatedCostUsd: 0.01 },
+            finishReason: "stop",
+          };
+        },
+      };
+
+      const { app } = makeTempApp(provider);
+      try {
+        const res = await app.dreamingService.runDream({ force: true, windowHours: 24 });
+        expect(res.ran).toBe(true);
+        expect(calls).toBe(2);
+        const report = res.report!;
+
+        expect(report.agenticAuditMeta).toEqual({
+          stepsUsed: 2,
+          toolCallsUsed: 0,
+          healthScore: null,
+          truncated: true,
+          reportTruncated: true,
+          reportTruncationReason: "length",
+          structuredRecoveryFailed: true,
+        });
+        expect(report.notes.some((n) => n.includes("触及 token 上限") && n.includes("补提取失败") && n.includes("未完整恢复"))).toBe(true);
+
+        const reflectionMd = fs.readFileSync(report.reflectionMarkdownPath!, "utf8");
+        expect(reflectionMd).toContain("原始正文在末尾截断前已完成关键证据汇总与根因定位");
+        expect(reflectionMd).toContain("报告完整性状态：正文输出触及上限已截断；结构化 JSON 补提取失败（未完整恢复）");
+
+        const timeline = app.traceQueries.getTimeline(report.traceId!, { depth: 1 });
+        const synthSpan = timeline?.spans.find((s) => s.name === "dreaming.synthesis");
+        const summary = synthSpan?.summary as Record<string, unknown> | undefined;
+        expect(summary?.uxReflectionTruncated).toBe(true);
+        expect(summary?.agenticTruncated).toBe(true);
+        expect(summary?.agenticReportTruncated).toBe(true);
+        expect(summary?.agenticReportTruncationReason).toBe("length");
+        expect(summary?.agenticStructuredRecovered).toBeUndefined();
+        expect(summary?.agenticStructuredRecoveryFailed).toBe(true);
+        expect(summary?.agenticStructuredExtractionTruncated).toBeUndefined();
+      } finally {
+        app.shutdown();
+      }
+    },
+  );
+
+  test("distinguishes unattempted follow-up extraction from failed structured recovery when truncated prose is short", async () => {
+    let calls = 0;
+    const provider: ModelProvider = {
+      name: "short_prose_trunc_no_followup",
+      model: "gpt-6.3-astra",
+      isMock: false,
+      async *stream() {
+        calls += 1;
+        yield {
+          type: "completed",
+          text: "# 简短截断正文\n\n输出过早触顶被截断，不足以触发补提取。",
+          usage: { inputTokens: 1000, cachedTokens: 0, outputTokens: 64, estimatedCostUsd: 0.01 },
+          finishReason: "length",
+        };
+      },
+    };
+
+    const { app } = makeTempApp(provider);
+    try {
+      const res = await app.dreamingService.runDream({ force: true, windowHours: 24 });
+      expect(res.ran).toBe(true);
+      expect(calls).toBe(1);
+      const report = res.report!;
+
+      expect(report.agenticAuditMeta).toEqual({
+        stepsUsed: 1,
+        toolCallsUsed: 0,
+        healthScore: null,
+        truncated: true,
+        reportTruncated: true,
+        reportTruncationReason: "length",
+      });
+
+      const reflectionMd = fs.readFileSync(report.reflectionMarkdownPath!, "utf8");
+      expect(reflectionMd).toContain("报告完整性状态：正文输出触及上限已截断；未触发结构化补提取，末尾结构化内容可能不完整");
+      expect(reflectionMd).not.toContain("补提取失败");
     } finally {
       app.shutdown();
     }

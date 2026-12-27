@@ -12,7 +12,7 @@ import type {
   ModelToolCall,
   ToolDescriptor,
 } from "../../types.ts";
-import { formatLocalTimestamp } from "../core/rolling_context.ts";
+import { formatLocalTimestamp, isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { getCurrentTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService } from "../observability/trace_queries.ts";
@@ -74,6 +74,12 @@ export interface DreamingAuditResult {
   stepsUsed: number;
   toolCallsUsed: number;
   truncated?: boolean;
+  reportTruncated?: boolean;
+  reportTruncationReason?: string;
+  structuredRecovered?: boolean;
+  structuredRecoveryFailed?: boolean;
+  structuredExtractionTruncated?: boolean;
+  structuredExtractionTruncationReason?: string;
   error?: string;
 }
 
@@ -287,6 +293,11 @@ const AUDIT_TOOL_DESCRIPTORS: ToolDescriptor[] = [
     resultDataClass: "public",
   },
 ];
+
+function normalizeFinishReason(reason: string | undefined): string | undefined {
+  const normalized = reason?.trim().toLowerCase();
+  return normalized || undefined;
+}
 
 function sanitizeSingleLine(raw: string, maxChars: number): string {
   const cleaned = raw.replace(/\s+/g, " ").trim();
@@ -1983,23 +1994,35 @@ export class DreamingAuditAgent {
         }
       }
 
-      const wasTruncated = finalFinishReason === "length" || finalFinishReason === "max_tokens";
-      let parsed = this.parseAuditOutput(finalText, wasTruncated);
-      const looksLikeTruncatedJson = wasTruncated
+      const reportTruncated = isTruncatedFinishReason(finalFinishReason);
+      const reportTruncationReason = reportTruncated ? normalizeFinishReason(finalFinishReason) : undefined;
+      let parsed = this.parseAuditOutput(finalText, reportTruncated);
+      const looksLikeTruncatedJson = reportTruncated
         && (!parsed.markdownReport || parsed.markdownReport.trimStart().startsWith("{"));
       if (looksLikeTruncatedJson || (!parsed.markdownReport && parsed.findings.length === 0)) {
         return {
-          ...empty(wasTruncated ? "truncated_empty" : "empty_output"),
+          ...empty(reportTruncated ? "truncated_empty" : "empty_output"),
           stepsUsed,
           toolCallsUsed,
-          truncated: wasTruncated,
+          truncated: reportTruncated,
+          ...(reportTruncated
+            ? {
+                reportTruncated: true,
+                ...(reportTruncationReason ? { reportTruncationReason } : {}),
+              }
+            : {}),
         };
       }
 
       // If the model produced a rich Markdown audit report but ran out of output tokens before
       // emitting `<audit_json>...</audit_json>` (or omitted it), run ONE cached follow-up turn
       // solely to emit the compact structured JSON block (preserving instructions+tools prefix!).
-      let extractionTruncated = wasTruncated;
+      // Keep original prose truncation fact separate from structured recovery state because
+      // `parsed.markdownReport` still comes from the initial response.
+      let structuredRecovered = false;
+      let structuredRecoveryFailed = false;
+      let structuredExtractionTruncated = false;
+      let structuredExtractionTruncationReason: string | undefined;
       if (
         parsed.markdownReport
         && parsed.markdownReport.length >= 120
@@ -2056,10 +2079,15 @@ export class DreamingAuditAgent {
               extractFinishReason = chunk.finishReason;
             }
           }
+          const extractWasTruncated = isTruncatedFinishReason(extractFinishReason);
+          if (extractWasTruncated) {
+            structuredExtractionTruncated = true;
+            structuredExtractionTruncationReason = normalizeFinishReason(extractFinishReason);
+          }
           const wrappedExtract = /<audit_json>/i.test(extractText)
             ? extractText
             : `<audit_json>\n${extractText}\n</audit_json>`;
-          const extracted = this.parseAuditOutput(wrappedExtract, extractFinishReason === "length" || extractFinishReason === "max_tokens");
+          const extracted = this.parseAuditOutput(wrappedExtract, extractWasTruncated);
           if (
             extracted.healthScore !== null
             || extracted.findings.length > 0
@@ -2074,14 +2102,18 @@ export class DreamingAuditAgent {
               decisionPointCandidates: extracted.decisionPointCandidates,
               evolutionProposals: extracted.evolutionProposals,
             };
-            extractionTruncated = extractFinishReason === "length" || extractFinishReason === "max_tokens";
+            structuredRecovered = true;
+          } else {
+            structuredRecoveryFailed = true;
           }
         } catch (extractErr) {
           // Fail-open: preserve the completed Markdown report even if JSON follow-up fails.
           void extractErr;
+          structuredRecoveryFailed = true;
         }
       }
 
+      const truncated = reportTruncated || structuredExtractionTruncated;
       return {
         ok: true,
         markdownReport: parsed.markdownReport,
@@ -2092,7 +2124,13 @@ export class DreamingAuditAgent {
         evolutionProposals: parsed.evolutionProposals,
         stepsUsed,
         toolCallsUsed,
-        ...(extractionTruncated ? { truncated: true } : {}),
+        ...(truncated ? { truncated: true } : {}),
+        ...(reportTruncated ? { reportTruncated: true } : {}),
+        ...(reportTruncationReason ? { reportTruncationReason } : {}),
+        ...(structuredRecovered ? { structuredRecovered: true } : {}),
+        ...(structuredRecoveryFailed ? { structuredRecoveryFailed: true } : {}),
+        ...(structuredExtractionTruncated ? { structuredExtractionTruncated: true } : {}),
+        ...(structuredExtractionTruncationReason ? { structuredExtractionTruncationReason } : {}),
       };
     } catch (err) {
       return {
