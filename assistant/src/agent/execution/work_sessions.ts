@@ -20,6 +20,8 @@ import { isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { ExecutionModeIntent } from "./execution_boundary.ts";
+import { WorkDiagnosticStore, type DiagnosticInput } from "./work_diagnostics.ts";
+import { buildWorkNotice, classifyWorkAction, parseWorkNotice, type WorkNotice } from "./work_notice.ts";
 import { reduceExecutionOutcome, type ExecutionOutcome } from "./outcome.ts";
 import { WorkDeliveryCoordinator, deliveryIntent, deliveryKey, isPending, parseDeliveryIntent, suppressDelivery, type DeliveryItem, type WorkDeliveryIntent } from "./work_delivery.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
@@ -60,6 +62,7 @@ interface AttemptFence {
 export interface WorkSessionManagerOptions {
   worktreesBaseDir?: string;
   deliveryCoalesceMs?: number;
+  getDynamicSecrets?: () => readonly string[];
   onWorkCompleted?: (outcome: WorkCompletionOutcome) => void;
 }
 
@@ -541,7 +544,7 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       approvalGrantId: typeof p.approvalGrantId === "string" ? p.approvalGrantId : undefined,
       pendingApprovalId: typeof p.pendingApprovalId === "string" && p.pendingApprovalId.trim() ? p.pendingApprovalId.trim() : null,
       lastOutcome: p.lastOutcome && typeof p.lastOutcome === "object" && typeof (p.lastOutcome as { kind?: unknown }).kind === "string"
-        ? p.lastOutcome
+        ? { ...p.lastOutcome, notice: parseWorkNotice(p.lastOutcome.notice) }
         : null,
       lastFinalMessageText: typeof p.lastFinalMessageText === "string" && p.lastFinalMessageText.trim()
         ? p.lastFinalMessageText
@@ -654,15 +657,40 @@ export class RuntimeTaskExecutor implements TaskExecutor {
 export class WorkSessionManager {
   public approvals?: import("./approval_coordinator.ts").ApprovalCoordinator;
 
-  public finishApprovalPause(approval: import("../../types.ts").ApprovalRequestRecord, detail: string) {
+  public readonly diagnostics: WorkDiagnosticStore;
+
+  private saveNotice(workId: string, notice: WorkNotice, input: DiagnosticInput): WorkNotice {
+    try {
+      const diagnosticId = this.diagnostics.write(workId, { ...input, code: notice.code, actionKind: notice.actionKind });
+      return { ...notice, diagnosticId };
+    } catch (error) {
+      // A sidecar failure must not leave an executed attempt running or publish a dangling link.
+      console.error("[work.diagnostics] write failed", (error as NodeJS.ErrnoException).code ?? "storage_error");
+      return notice;
+    }
+  }
+
+  public approvalNotice(approval: import("../../types.ts").ApprovalRequestRecord, detail?: string) {
+    const meta = approval.details.acpPermission as { command?: string; toolKind?: string; toolTitle?: string };
+    const code = approval.status === "rejected" ? "permission_denied"
+      : approval.status === "expired" ? "approval_expired"
+      : approval.status === "approved" ? "resume_failed" : "approval_required";
+    const command = meta.command === undefined ? meta.toolTitle : meta.command;
+    const notice = buildWorkNotice(code, classifyWorkAction(command, meta.toolKind));
+    return this.saveNotice(approval.sessionId, notice, { command, errorMessage: detail, stopReason: code });
+  }
+
+  public finishApprovalPause(approval: import("../../types.ts").ApprovalRequestRecord, notice: WorkNotice) {
     const work = this.db.getSession(approval.sessionId);
     if (work?.status !== "paused" || work.taskRevision !== approval.taskRevision) return;
     const spec = parseTaskSpec(work.taskSpecJson);
     if (spec.pendingApprovalId !== approval.id) return;
     spec.pendingApprovalId = null;
-    spec.pauseReason = detail;
+    spec.pauseReason = notice.summary;
     spec.lastOutcome = { kind: "blocked", reason: approval.status === "rejected" ? "permission_denied" : "approval_expired",
-      detail, approvalId: approval.id, taskId: work.id, attemptId: approval.attemptId ?? undefined, taskRevision: work.taskRevision };
+      detail: notice.summary, notice, approvalId: approval.id, taskId: work.id, attemptId: approval.attemptId ?? undefined,
+      taskRevision: work.taskRevision, evidence: spec.lastOutcome?.evidence };
+    if (approval.attemptId) this.db.updateWorkAttempt(approval.attemptId, { errorText: notice.summary });
     this.db.updateSessionTaskSpec(work.id, JSON.stringify(spec));
   }
 
@@ -692,6 +720,7 @@ export class WorkSessionManager {
     private readonly traceStore?: TraceStore,
     options?: WorkSessionManagerOptions,
   ) {
+    this.diagnostics = new WorkDiagnosticStore(db.dataDir, options?.getDynamicSecrets);
     this.vault = cognitiveIndex?.vault ?? new MarkdownVault(db.dataDir);
     this.deliveries = new WorkDeliveryCoordinator(db, runtime, {
       parse: parseTaskSpec, traceStore, coalesceMs: options?.deliveryCoalesceMs,
@@ -1068,7 +1097,7 @@ export class WorkSessionManager {
 
   // Called inside the same IMMEDIATE transaction as the terminal attempt (including no-attempt pauses).
   private commitReport(work: SessionRecord, spec: WorkTaskSpec, kind: WorkDeliveryIntent["kind"],
-    payload?: WorkDeliveryIntent["summaryPayload"], artifact?: ArtifactRecord) {
+    payload?: WorkDeliveryIntent["summaryPayload"], artifact?: ArtifactRecord, reduced?: ReturnType<typeof reduceExecutionOutcome>) {
     const status = kind === "completed" ? "completed" : kind === "cancelled" ? "cancelled" : "paused";
     const silent = !spec.parentSessionId || spec.lastOutcome?.kind === "cancelled";
     const intent = deliveryIntent(work, kind, silent, spec.lastOutcome?.attemptId);
@@ -1077,15 +1106,33 @@ export class WorkSessionManager {
     if (artifact) artifacts.unshift(artifact);
     intent.factCard = this.buildWorkFactCard({ ...work, status }, state, artifacts);
     if (!silent) intent.summaryPayload = payload;
-    const approval = spec.lastOutcome?.kind === "unknown" ? state.approvals.find((a) => a.kind === "unknown_side_effect")
-      : spec.pendingApprovalId ? this.sideEffects.getApproval(spec.pendingApprovalId) : null;
+    const outcome = spec.lastOutcome;
+    const approvalId = spec.pendingApprovalId ?? (outcome?.kind === "blocked" ? outcome.approvalId : null);
+    const candidate = outcome?.kind === "unknown" ? state.approvals.find((a) => a.kind === "unknown_side_effect")
+      : approvalId ? this.sideEffects.getApproval(approvalId) : null;
+    const approval = candidate?.sessionId === work.id ? candidate : null;
     intent.approvalId = approval?.id ?? null;
     if (approval) {
       intent.approvalAlreadyNotified = approval.details.barkNotified === true;
-      if (typeof approval.details.chatMessageId === "string") {
+      const messageId = approval.status === "pending" ? approval.details.chatMessageId : approval.details.resolutionMessageId;
+      if (typeof messageId === "string") {
         intent.state = "delivered";
-        intent.deliveredMessageId = approval.details.chatMessageId;
+        intent.deliveredMessageId = messageId;
         delete intent.summaryPayload;
+      }
+    }
+    if (outcome && status === "paused" && kind !== "clarification") {
+      const { notice: baseNotice, diagnostic } = reduced ?? reduceExecutionOutcome(outcome);
+      const notice = baseNotice?.code === "device_offline"
+        ? buildWorkNotice("device_offline", baseNotice.actionKind, spec.waitingForNodeId ?? undefined)
+        : baseNotice;
+      if (notice && diagnostic) {
+        const posted = parseWorkNotice(approval?.details.workNotice as WorkNotice | undefined);
+        outcome.notice = posted?.code === notice.code ? posted : this.saveNotice(work.id, notice, diagnostic);
+        delete outcome.diagnostic;
+        spec.pauseReason = outcome.notice.summary;
+        if (outcome.kind === "failed") outcome.reason = spec.pauseReason;
+        else if ("detail" in outcome) outcome.detail = spec.pauseReason;
       }
     }
     spec.deliveryIntent = intent;
@@ -1122,8 +1169,10 @@ export class WorkSessionManager {
       reason: kind === "waiting_for_device" ? "device_offline" : kind === "clarification" ? "clarification_required" : "needs_human",
       detail: spec.pauseReason ?? spec.pendingClarification?.question ?? "后台任务中断。" };
     spec.lastAcceptance = spec.shadowReview = undefined;
-    if (attemptId) this.db.updateWorkAttempt(attemptId, { status: "paused", errorText: spec.lastOutcome.detail, finishedAt: new Date().toISOString() });
-    return this.commitReport(work, spec, kind, payload);
+    const intent = this.commitReport(work, spec, kind, payload);
+    const attemptError = kind === "waiting_for_device" && spec.waitingForDeviceReason ? spec.waitingForDeviceReason : spec.lastOutcome.detail;
+    if (attemptId) this.db.updateWorkAttempt(attemptId, { status: "paused", errorText: attemptError, finishedAt: new Date().toISOString() });
+    return intent;
   }
 
   public pauseOrphan(workSessionId: string, fromStartup = false) {
@@ -2174,6 +2223,13 @@ export class WorkSessionManager {
     return { session: updated, disclosedSideEffects, effectTiming: "已恢复事务执行。" };
   }
 
+  public diagnosticAvailable(work: SessionRecord): boolean {
+    const spec = parseTaskSpec(work.taskSpecJson);
+    if (spec.parentSessionId && spec.parentSessionId !== work.parentSessionId) return false;
+    return !isWorkSourceRevoked(this.vault, work.id, [])
+      && !isWorkSourceRevoked(this.vault, work.parentSessionId ?? "", spec.sourceMessageIds ?? []);
+  }
+
   public getWorkSessionDetail(workSessionId: string) {
     const session = this.db.getSession(workSessionId);
     if (!session) throw new Error(`Work session not found: ${workSessionId}`);
@@ -2630,21 +2686,22 @@ export class WorkSessionManager {
       this.persistUnrecordedToolExecutions(workSessionId, taskRevision, attempt.id, result.toolExecutions);
     } catch (err) {
       const errorMessage = (err instanceof Error ? err.message : String(err)).trim() || "Work executor threw an unknown error.";
-      const clippedError = errorMessage.slice(0, 500);
+      const failureSummary = buildWorkNotice("work_attempt_exception").summary;
       const finishedAt = new Date().toISOString();
       const transitionedToPaused = this.db.raw.transaction(() => {
         const cur = this.db.getSession(workSessionId);
         if (!cur || this.fenceFailure(fence, cur)) {
           if (this.db.getWorkAttempt(attempt.id)?.status === "running") {
             this.db.updateWorkAttempt(attempt.id, { status: cur?.status === "cancelled" ? "cancelled" : "superseded",
-              errorText: clippedError, finishedAt });
+              errorText: failureSummary, finishedAt });
           }
           return false;
         }
         const lastOutcome: ExecutionOutcome = { kind: "failed", taskId: workSessionId, attemptId: attempt.id,
-          taskRevision, reason: clippedError, errorCode: "work_attempt_exception", retryable: true };
-        this.db.updateWorkAttempt(attempt.id, { status: "failed", errorText: clippedError, finishedAt });
-        this.commitReport(cur, { ...parseTaskSpec(cur.taskSpecJson), pauseReason: clippedError, lastOutcome,
+          taskRevision, reason: failureSummary, errorCode: "work_attempt_exception", retryable: true,
+          diagnostic: { errorMessage, stack: err instanceof Error ? err.stack : undefined } };
+        this.db.updateWorkAttempt(attempt.id, { status: "failed", errorText: failureSummary, finishedAt });
+        this.commitReport(cur, { ...parseTaskSpec(cur.taskSpecJson), pauseReason: failureSummary, lastOutcome,
           lastAcceptance: undefined, shadowReview: undefined }, "failed", { output: "", length: 0,
           trace: { traceId: attemptTraceId, spanId: attemptSpanId, rootKind: attemptRootKind } });
         return true;
@@ -2668,7 +2725,7 @@ export class WorkSessionManager {
         nodeId,
         taskKind: initSpec.taskKind ?? current.taskKind ?? null,
         durationMs: Math.max(0, Date.now() - attemptStartedAtMs),
-        errorText: clippedError,
+        errorText: failureSummary,
       });
       finishAttemptTrace("error", { error: errorMessage.slice(0, 300) }, "work_attempt_exception");
       throw err;
@@ -2858,7 +2915,8 @@ export class WorkSessionManager {
 
     const finalMessageText = typeof result.finalMessageText === "string" ? result.finalMessageText.trim() || undefined : undefined;
     const resolveEffectiveOutcome = (curReason: string, curState: ReturnType<WorkSessionManager["workState"]>): ExecutionOutcome => {
-      const common = { taskId: workSessionId, attemptId: attempt.id, taskRevision };
+      const ids = { taskId: workSessionId, attemptId: attempt.id, taskRevision };
+      const common = { ...ids, diagnostic: result.outcome?.diagnostic ?? { stopReason: result.truncatedReason ?? result.stopReason } };
       if (scopeViolation) {
         return { ...common, kind: "blocked", reason: "scope_violation", detail: scopeViolation.reason };
       }
@@ -2871,11 +2929,11 @@ export class WorkSessionManager {
         };
       }
       if (curState.blocker || result.pendingApprovalId) {
-        return { ...common, kind: "blocked", reason: "approval_required", detail: curState.blocker || "仍有操作等待审批。",
+        return { ...common, evidence: result.outcome?.evidence, kind: "blocked", reason: "approval_required", detail: curState.blocker || "仍有操作等待审批。",
           approvalId: result.pendingApprovalId ?? (result.outcome?.kind === "blocked" ? result.outcome.approvalId : null) ?? curState.approvals[0]?.id };
       }
       if (result.outcome && result.outcome.kind !== "succeeded") {
-        return { ...result.outcome, ...common };
+        return { ...result.outcome, ...(result.outcome.kind === "cancelled" ? ids : common) };
       }
       if (result.error) {
         return { ...common, kind: "failed", reason: result.error, retryable: false };
@@ -2897,8 +2955,7 @@ export class WorkSessionManager {
         };
       }
       return {
-        ...common,
-        kind: "succeeded",
+        ...ids, kind: "succeeded",
         evidence: { ...result.outcome?.evidence, changedFiles: effectiveChangedFiles, finalMessageText },
       };
     };
@@ -2933,10 +2990,7 @@ export class WorkSessionManager {
       }
       if (liveApproval?.status === "rejected" || liveApproval?.status === "expired") {
         finalOutcome = {
-          kind: "blocked",
-          taskId: workSessionId,
-          attemptId: attempt.id,
-          taskRevision,
+          ...finalOutcome,
           reason: liveApproval.status === "expired" ? "approval_expired" : "permission_denied",
           approvalId: blockedApprovalId,
           detail: liveApproval.status === "expired" ? "审批已失效，任务已暂停。" : "用户已拒绝该后台审批请求，任务已暂停。",
@@ -3030,7 +3084,7 @@ export class WorkSessionManager {
       }
     }
     const finalReduced = reduceExecutionOutcome(finalOutcome);
-    const effectivePauseReason = reason || finalReduced.pauseReason || "";
+    const effectivePauseReason = finalReduced.pauseReason ?? "";
     // B1: Both attempt and session terminal statuses strictly follow `reduceExecutionOutcome`.
     const sessionStatus = finalReduced.sessionStatus === "completed" && !effectivePauseReason ? "completed"
       : finalReduced.sessionStatus === "cancelled" ? "cancelled" : "paused";
@@ -3066,7 +3120,7 @@ export class WorkSessionManager {
         output: sessionStatus === "completed" ? result.outputText.slice(0, 14_000) : "",
         length: result.outputText.length, artifactId: artifact?.id,
         trace: { traceId: attemptTraceId, spanId: attemptSpanId, rootKind: attemptRootKind },
-      }, artifact);
+      }, artifact, finalReduced);
     };
     let savedArtifact: ArtifactRecord | null = null;
     if (allowDeliverable && !result.aborted && !result.error && result.outputText.trim()) {
@@ -3083,7 +3137,7 @@ export class WorkSessionManager {
         const failure = this.fenceFailure(fence, fresh);
         if (failure) return failure;
         this.db.updateWorkAttempt(attempt.id, {
-          status: finalReduced.attemptStatus, errorText: result.error ?? scopeViolation?.reason ?? finalReduced.errorText,
+          status: finalReduced.attemptStatus, errorText: finalReduced.errorText,
           finishedAt: new Date().toISOString(),
         });
         commitTerminal(fresh!);
@@ -3131,7 +3185,7 @@ export class WorkSessionManager {
       nodeId: resolvedNodeId,
       taskKind: spec.taskKind ?? current.taskKind ?? null,
       durationMs: Math.max(0, Date.now() - attemptStartedAtMs),
-      errorText: result.error ?? scopeViolation?.reason ?? (notifyFailed ? finalReduced.errorText : null),
+      errorText: notifyFailed || scopeViolation ? finalReduced.errorText : null,
     });
     const attemptTraceStatus = finalReduced.traceStatus === "error"
       ? "error"

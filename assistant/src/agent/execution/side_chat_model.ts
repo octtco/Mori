@@ -27,6 +27,26 @@ export class LiveSlotDescriptorRegistry {
     slots.set(slot, Object.freeze({ slot, provider: name, model, protocol, normalizedBaseUrl }));
   }
 
+  static availableModels(gateway: KernelGateway, sessionId: string) {
+    const models: Pick<Cloud, "slot" | "model" | "provider">[] = [];
+    const seen = new Set<string>();
+    for (const slot of ["companion", "worker", "utility"] as const) {
+      let binding: Cloud;
+      try {
+        binding = this.snapshot(gateway, sessionId, slot);
+      } catch (error) {
+        if (error instanceof BindingError) continue;
+        throw error;
+      }
+      const { model, provider, protocol, normalizedBaseUrl } = binding;
+      const key = JSON.stringify([provider, model, protocol, normalizedBaseUrl]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      models.push({ slot, model, provider });
+    }
+    return models;
+  }
+
   static snapshot(gateway: KernelGateway, sessionId: string, slot: ModelRoleSlot): Cloud {
     const info = gateway.getSlotInfo(slot), companion = gateway.getSlotInfo("companion");
     const descriptor = this.slots.get(gateway)?.get(slot);

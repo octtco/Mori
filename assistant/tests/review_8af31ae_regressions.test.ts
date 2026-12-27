@@ -412,7 +412,9 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       await t4.completion;
       const d4 = app.workSessions.getWorkSessionDetail(t4.workSession.id);
       expect(d4.session.status).toBe("paused");
-      expect(d4.spec.pauseReason).toContain("max_tokens");
+      expect(d4.spec.pauseReason).toContain("长度上限");
+      expect(app.workSessions.diagnostics.readForWork(t4.workSession.id, d4.spec.lastOutcome!.notice!.diagnosticId!))
+        .toMatchObject({ stopReason: "max_tokens" });
       expect(d4.artifacts[0]?.content).toContain("ORIGINAL_DRAFT");
     } finally {
       await app.acpExecutor.dispose();

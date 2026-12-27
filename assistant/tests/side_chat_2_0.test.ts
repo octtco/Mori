@@ -143,7 +143,11 @@ describe("Side Chat 2.0 — policy, storage and execution boundaries", () => {
     expect(store.save({ content: "changed" }, card.id)).toEqual({ ...card, content: "changed" });
     for (const [key, max] of Object.entries({ name: 80, avatar: 32, color: 32, tagline: 160 })) {
       for (const value of ["", " ", "a".repeat(max + 1), "a\ncolor: x", "a\0", 5, null]) {
-        expect(() => store.save({ [key]: value }, card.id)).toThrow();
+        if (key !== "name" && (value === null || value === "" || value === " ")) {
+          expect(store.save({ [key]: value }, card.id)).not.toHaveProperty(key);
+        } else {
+          expect(() => store.save({ [key]: value }, card.id)).toThrow();
+        }
       }
       expect(store.save({ [key]: "x".repeat(max) }, card.id)[key as keyof typeof card]).toHaveLength(max);
     }

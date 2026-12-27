@@ -1,4 +1,7 @@
 import type { SessionStatus, WorkAttemptRecord } from "../../types.ts";
+import { buildWorkNotice, classifyWorkAction, isWorkActionKind, type WorkNotice } from "./work_notice.ts";
+import type { DiagnosticInput } from "./work_diagnostics.ts";
+import { redactSecretString } from "../observability/redaction.ts";
 
 export type WorkAttemptStatus = WorkAttemptRecord["status"];
 
@@ -36,7 +39,12 @@ export interface ExecutionEvidence {
   isolationVerified?: boolean;
 }
 
-export type ExecutionOutcome =
+interface ExecutionReport {
+  notice?: WorkNotice;
+  diagnostic?: DiagnosticInput;
+}
+
+export type ExecutionOutcome = ExecutionReport & (
   | {
       kind: "succeeded";
       taskId?: string;
@@ -89,15 +97,37 @@ export type ExecutionOutcome =
       taskRevision?: number;
       detail: string;
       evidence?: ExecutionEvidence;
-    };
+    });
 
-export interface ReducedAttemptState {
+export interface ReducedAttemptState extends ExecutionReport {
   attemptStatus: WorkAttemptStatus;
   sessionStatus: SessionStatus;
   traceStatus: "ok" | "error" | "aborted" | "paused";
   traceErrorCode: string | null;
   pauseReason: string | null;
   errorText: string | null;
+}
+
+function pauseReport(outcome: Exclude<ExecutionOutcome, { kind: "succeeded" | "cancelled" }>) {
+  const input = outcome.diagnostic;
+  const action = input?.actionKind ?? outcome.notice?.actionKind;
+  const detail = outcome.kind === "failed" ? outcome.reason : outcome.detail;
+  let code: string = outcome.kind;
+  if (outcome.kind === "blocked") {
+    code = outcome.reason;
+    if (code === "exhausted_steps") {
+      if (input?.stopReason === "acp_idle_stall") code = "acp_idle_stall";
+      else if (["length", "max_tokens", "max_output_tokens"].includes(input?.stopReason ?? "")) code = "output_truncated";
+      else if (detail.startsWith("浏览器已交由用户接管")) code = "browser_handoff";
+    }
+  } else if (outcome.kind === "failed") {
+    code = outcome.errorCode ?? "failed";
+    if (code === "failed" && /timed out|执行超时/i.test(detail)) code = "execution_timeout";
+    if (code === "failed" && detail.endsWith("(V05).")) code = "restricted_egress";
+  }
+  const notice = buildWorkNotice(code, isWorkActionKind(action) ? action : undefined);
+  const diagnostic = { ...input, code, actionKind: notice.actionKind, errorMessage: input?.errorMessage ?? detail };
+  return { notice, diagnostic, pauseReason: notice.summary, errorText: notice.summary };
 }
 
 /**
@@ -126,8 +156,7 @@ export function reduceExecutionOutcome(outcome: ExecutionOutcome): ReducedAttemp
           || outcome.reason === "scope_violation"
         ) ? "error" : "paused",
         traceErrorCode: `work_blocked_${outcome.reason}`,
-        pauseReason: outcome.detail,
-        errorText: outcome.detail,
+        ...pauseReport(outcome),
       };
     case "failed":
       return {
@@ -135,8 +164,7 @@ export function reduceExecutionOutcome(outcome: ExecutionOutcome): ReducedAttemp
         sessionStatus: "paused",
         traceStatus: "error",
         traceErrorCode: outcome.errorCode ?? "work_attempt_failed",
-        pauseReason: outcome.reason,
-        errorText: outcome.reason,
+        ...pauseReport(outcome),
       };
     case "cancelled":
       return {
@@ -144,8 +172,8 @@ export function reduceExecutionOutcome(outcome: ExecutionOutcome): ReducedAttemp
         sessionStatus: "cancelled",
         traceStatus: "aborted",
         traceErrorCode: outcome.reason === "superseded" ? "work_attempt_superseded" : "work_attempt_cancelled",
-        pauseReason: outcome.detail ?? null,
-        errorText: outcome.detail ?? null,
+        pauseReason: outcome.reason === "user" ? "用户已取消任务。" : "任务已被新版本取代。",
+        errorText: outcome.reason === "user" ? "用户已取消任务。" : "任务已被新版本取代。",
       };
     case "unknown":
       return {
@@ -153,8 +181,7 @@ export function reduceExecutionOutcome(outcome: ExecutionOutcome): ReducedAttemp
         sessionStatus: "paused",
         traceStatus: "paused",
         traceErrorCode: "work_unknown_side_effect",
-        pauseReason: outcome.detail,
-        errorText: outcome.detail,
+        ...pauseReport(outcome),
       };
     case "no_change":
       return {
@@ -162,10 +189,15 @@ export function reduceExecutionOutcome(outcome: ExecutionOutcome): ReducedAttemp
         sessionStatus: "paused",
         traceStatus: "error",
         traceErrorCode: "work_no_change",
-        pauseReason: outcome.detail,
-        errorText: outcome.detail,
+        ...pauseReport(outcome),
       };
   }
+}
+
+export interface AcpActionInfo {
+  toolTitle: string;
+  command?: string | null;
+  toolKind?: string;
 }
 
 export interface AcpOutcomeDerivationInput {
@@ -176,12 +208,14 @@ export interface AcpOutcomeDerivationInput {
   cancelled?: boolean;
   cancellationSource?: "user" | "superseded" | "approval_release" | "permission_denied" | "approval_expired" | "provider" | "shutdown";
   promptError?: string;
+  stack?: string;
+  lastAction?: AcpActionInfo;
   promptErrorCode?: string | null;
   pauseDetail?: string;
-  backgroundApprovalBlocked?: { approvalId: string; toolTitle: string } | null;
+  backgroundApprovalBlocked?: (AcpActionInfo & { approvalId: string }) | null;
   permissionExpiredCount: number;
   permissionDeniedCount: number;
-  lastPermissionFailure?: { kind: "expired" | "denied"; toolTitle: string; approvalId?: string | null } | null;
+  lastPermissionFailure?: (AcpActionInfo & { kind: "expired" | "denied"; approvalId?: string | null }) | null;
   changedFiles: string[];
   headSha?: string | null;
   toolSucceededCount: number;
@@ -199,6 +233,27 @@ export interface AcpOutcomeDerivationInput {
  * silently completing as `succeeded` when the agent exits with `end_turn`.
  */
 export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): ExecutionOutcome {
+  const outcome = decideAcpOutcome(input);
+  if (outcome.kind !== "blocked" && outcome.kind !== "failed") return outcome;
+  const permission = outcome.kind === "blocked" && ["approval_required", "approval_expired", "permission_denied"].includes(outcome.reason);
+  const action = permission ? input.backgroundApprovalBlocked ?? input.lastPermissionFailure : input.lastAction;
+  const command = action?.command === undefined ? action?.toolTitle : action.command ?? undefined;
+  outcome.diagnostic = {
+    command, actionKind: classifyWorkAction(command, action?.toolKind), stopReason: input.stopReason,
+    errorMessage: input.promptError ?? input.pauseDetail, stack: input.stack,
+  };
+  const { notice, diagnostic } = pauseReport(outcome);
+  // Keep the full redacted signal until the store can also remove managed secrets before clipping.
+  for (const key of ["command", "errorMessage", "stack", "stopReason"] as const) {
+    const value = diagnostic[key];
+    if (value) diagnostic[key] = redactSecretString(value).value;
+  }
+  return outcome.kind === "blocked"
+    ? { ...outcome, detail: notice.summary, notice, diagnostic }
+    : { ...outcome, reason: notice.summary, notice, diagnostic };
+}
+
+function decideAcpOutcome(input: AcpOutcomeDerivationInput): ExecutionOutcome {
   const base = {
     taskId: input.taskId,
     attemptId: input.attemptId,
@@ -223,14 +278,13 @@ export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): Exe
   }
 
   if (input.backgroundApprovalBlocked || source === "approval_release") {
-    const { approvalId, toolTitle } = input.backgroundApprovalBlocked ?? {};
+    const approvalId = input.backgroundApprovalBlocked?.approvalId;
     return {
       ...base,
       kind: "blocked",
       reason: "approval_required",
       approvalId,
-      detail: approvalId ? "后台任务等待人工审批（" + approvalId + "：" + toolTitle + "），已释放执行进程；批准后可继续执行。"
-        : "后台任务等待人工审批，已释放执行进程。",
+      detail: "后台任务等待人工审批。",
     };
   }
 
@@ -242,15 +296,12 @@ export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): Exe
       && (input.stopReason === "cancelled" || !input.recoveredAfterPermissionFailure))) {
     const expired = source === "approval_expired" || (source !== "permission_denied"
       && input.permissionExpiredCount > 0 && input.lastPermissionFailure?.kind !== "denied");
-    const toolLabel = input.lastPermissionFailure?.toolTitle ? `「${input.lastPermissionFailure.toolTitle}」` : "";
     return {
       ...base,
       kind: "blocked",
       reason: expired ? "approval_expired" : "permission_denied",
       approvalId: input.lastPermissionFailure?.approvalId ?? null,
-      detail: expired
-        ? `权限审批${toolLabel}已过期，任务已暂停。`
-        : `操作${toolLabel}权限被拒绝，任务已暂停。`,
+      detail: expired ? "权限审批已过期。" : "操作权限被拒绝。",
     };
   }
 

@@ -146,6 +146,22 @@ export class SideChatManager {
     return r ? this.map(r) : null;
   }
 
+  private resolveParent(id?: string) {
+    const parent = id === undefined ? this.db.getOrCreatePrimaryBotSession() : this.db.getSession(id);
+    if (!parent || parent.kind !== "bot" || parent.channel === "web_sidechat") throw new Error("Valid bot parent required.");
+    return parent;
+  }
+
+  public capabilities(parentSessionId?: string) {
+    const parentId = this.resolveParent(parentSessionId).id;
+    const models = this.gateway ? LiveSlotDescriptorRegistry.availableModels(this.gateway, parentId) : [];
+    return {
+      version: 2,
+      cloud: { defaultSlot: "companion", models },
+      local: { presetCount: this.presets.list().length, hostLabel: this.db.getLocalDeviceIdentity().label },
+    };
+  }
+
   private createSpec(input: CreateSideChat, parentId: string): SideChatSpec | undefined {
     if (Object.keys(input).every(key => legacy.includes(key))) return undefined;
     const {
@@ -169,9 +185,8 @@ export class SideChatManager {
   public createSideChat(input: CreateSideChat): SideChatRecord {
     this.runtime.assertAcceptingTurns();
     if (Object.keys(input).some(k => !allowed.has(k))) throw new Error("Unknown side chat field.");
-    const parentId = input.parentSessionId ?? this.db.getOrCreatePrimaryBotSession().id;
-    const parent = this.db.getSession(parentId);
-    if (!parent || parent.kind !== "bot" || parent.channel === "web_sidechat") throw new Error("Valid bot parent required.");
+    const parent = this.resolveParent(input.parentSessionId);
+    const parentId = parent.id;
     if (input.anchorMessageId && this.db.getMessage(input.anchorMessageId)?.sessionId !== parentId) {
       throw new Error("Anchor message does not belong to parent.");
     }

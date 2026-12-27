@@ -509,8 +509,10 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
         agentId: "pi",
         nodeId: "local",
         taskKind: "quick_fix",
-        errorText: "pi process timed out",
+        errorText: expect.stringContaining("执行超时"),
       });
+      const notice = workSessions.getWorkSessionDetail(out.workSessionId).spec.lastOutcome?.notice;
+      expect(workSessions.diagnostics.readForWork(out.workSessionId, notice!.diagnosticId!)?.errorMessage).toBe("pi process timed out");
 
       // Regression: non-error pause (e.g., max_tokens / exhaustedSteps) emits status="paused" and errorText=null
       const pausedExecutor = new RecordingTaskExecutor("acp_orchestrator", async () => ({
@@ -1011,13 +1013,16 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
       expect(attempts).toHaveLength(1);
       expect(attempts[0]!.status).toBe("failed");
       expect(attempts[0]!.finishedAt).toBeTruthy();
-      expect(attempts[0]!.errorText).toContain("adapter crashed before returning result");
+      expect(attempts[0]!.errorText).toContain("任务执行失败");
 
       // session must transition out of 'active' to 'paused' with pauseReason recorded
       const refreshedSession = app.db.getSession(workSession.id)!;
       expect(refreshedSession.status).toBe("paused");
       const detail = app.workSessions.getWorkSessionDetail(workSession.id);
-      expect(detail.spec.pauseReason).toContain("adapter crashed before returning result");
+      expect(detail.spec.pauseReason).toBe(attempts[0]!.errorText!);
+      expect(detail.spec.lastOutcome?.notice?.code).toBe("work_attempt_exception");
+      expect(app.workSessions.diagnostics.readForWork(workSession.id, detail.spec.lastOutcome!.notice!.diagnosticId!))
+        .toMatchObject({ errorMessage: "adapter crashed before returning result" });
 
       // Capability scoreboard records exactly 1 failed run (zero double-counting!)
       const roster = app.acpCapabilityStore!.getRosterSnapshot();

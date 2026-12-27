@@ -545,7 +545,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       const card1 = await waitFor(() =>
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id),
       );
-      expect(card1.title).toContain("mkdir /tmp/mori-a");
+      expect(card1.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("mkdir /tmp/mori-a") });
       const approve1 = await fetch(`${base}/api/inbox/${encodeURIComponent(card1.id)}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -559,7 +559,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       const card3 = await waitFor(() =>
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id && a.id !== card1.id),
       );
-      expect(card3.title).toContain("mkdir && rm");
+      expect(card3.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("mkdir && rm") });
       const reject3 = await fetch(`${base}/api/inbox/${encodeURIComponent(card3.id)}/reject`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -603,7 +603,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       });
       expect(s2Approve.status).toBe(200);
       const other = await waitFor(() => app.toolGateway.ledger.listApprovals("pending").find(a => a.sessionId === ws2.workSession.id));
-      expect(other.title).toContain("mori-s2-b");
+      expect(other.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("mori-s2-b") });
       await fetch(`${base}/api/inbox/${other.id}/reject`, { method: "POST", body: "{}" });
       await ws2.completion;
 

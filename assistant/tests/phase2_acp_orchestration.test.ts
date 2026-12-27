@@ -494,7 +494,9 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === workSession.id && Boolean(a.details?.acpPermission)),
       );
       expect(pendingApproval.kind).toBe("confirmation");
-      expect(pendingApproval.title).toContain("Run database migration");
+      expect(pendingApproval.details.acpPermission).toMatchObject({ toolTitle: "Run database migration" });
+      expect(pendingApproval.title).not.toContain("Run database migration");
+      expect(pendingApproval.summary).toContain("需要审批");
 
       // 2. Approve via REST `/api/inbox/:id/approve` -> unblocks ACP child process!
       const approveRes = await fetch(`${base}/api/inbox/${encodeURIComponent(pendingApproval.id)}/approve`, {
@@ -604,7 +606,9 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
       await restricted.completion;
       const rDetail = app.workSessions.getWorkSessionDetail(restricted.workSession.id);
       expect(rDetail.session.status).toBe("paused");
-      expect(rDetail.spec.pauseReason).toContain("V05");
+      expect(rDetail.spec.pauseReason).toContain("受限任务");
+      expect(app.workSessions.diagnostics.readForWork(restricted.workSession.id, rDetail.spec.lastOutcome!.notice!.diagnosticId!)?.errorMessage)
+        .toContain("V05");
 
       // 2. C06: Cancel kills process group + revokes pending ACP permission card
       const hung = app.workSessions.spawnWorkSession({

@@ -1,7 +1,7 @@
 import { inlineAcpApproval } from "../execution/approval_coordinator.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { PersonaConflict } from "../execution/persona_store.ts";
-import { discoverLocalModels } from "../execution/local_models.ts";
+import { discoverLocalModels, LocalModelConflict } from "../execution/local_models.ts";
 import { RelayConflict, type RelayHandle } from "../execution/group_chat_orchestrator.ts";
 import { checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
 import { causeMetadata } from "../orchestration/evolution_candidates.ts";
@@ -538,14 +538,17 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     if (!body.baseUrl || !body.runtime) return err("Local endpoint and runtime required.");
     return json({ models: await discoverLocalModels(body.baseUrl, body.runtime) });
   }
-  const preset = /^\/api\/settings\/local-models(?:\/([^/]+))?$/.exec(p);
+  const preset = /^\/api\/(?:settings\/)?local-models(?:\/([^/]+))?$/.exec(p);
   if (preset) {
     const store = deps.sideChats.presets, id = preset[1];
     if (m === "GET") return json(id ? { preset: store.get(id) } : { presets: store.list() });
     if ((!id && m === "POST") || (id && ["PATCH", "PUT"].includes(m))) {
       return json({ preset: store.save(await readJsonObject(req), id) }, id ? 200 : 201);
     }
-    if (id && m === "DELETE") { store.delete(id); return json({ deleted: true }); }
+    if (id && m === "DELETE") { store.delete(id, url.searchParams.get("force") === "true"); return json({ deleted: true }); }
+  }
+  if (p === "/api/side-chats/capabilities" && m === "GET") {
+    return json(deps.sideChats.capabilities(url.searchParams.get("parentSessionId") ?? undefined));
   }
   if (p === "/api/side-chats" && m === "GET") {
     const v2 = hasV2(req);
@@ -1772,6 +1775,20 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
 
   // --- Work Sessions, Tools & Memories ---
+  const diagnostic = /^\/api\/work\/([^/]+)\/diagnostics\/([^/]+)$/.exec(p);
+  if (m === "GET" && diagnostic) {
+    const work = deps.db.getSession(diagnostic[1]!);
+    const missing = () => err("Work diagnostic not found.", 404);
+    if (work?.kind !== "work" || !resolveSideChatCapabilities(work).allowGlobalDiagnostics) return missing();
+    const parent = work.parentSessionId ? deps.db.getSession(work.parentSessionId) : null;
+    if (work.parentSessionId && (parent?.kind !== "bot" || !resolveSideChatCapabilities(parent).allowGlobalDiagnostics)) return missing();
+    if (!deps.workSessions.diagnosticAvailable(work)) return missing();
+    const access = parseAllowRestrictedFlag(url.searchParams.get("allowRestricted"), deps, true);
+    if (!access.ok) return access.response;
+    if ((work.dataClass === "restricted" || parent?.dataClass === "restricted") && !access.allowRestricted) return missing();
+    const detail = deps.workSessions.diagnostics.readForWork(work.id, diagnostic[2]!);
+    return detail ? json(detail, 200, { "Cache-Control": "private, no-store", Vary: "Authorization" }) : missing();
+  }
   if (m === "GET" && p === "/api/work") return json({ sessions: deps.db.listSessions("work"), artifacts: deps.workSessions.listArtifacts() });
   if (m === "POST" && p === "/api/work/spawn") {
     const b = await readJson<{
@@ -2905,7 +2922,7 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : String(error);
       const safeMessage = redactSecretString(rawMessage).value;
-      return finalizeResponse(err(safeMessage, error instanceof PersonaConflict || error instanceof RelayConflict ? 409 : 400));
+      return finalizeResponse(err(safeMessage, error instanceof PersonaConflict || error instanceof LocalModelConflict || error instanceof RelayConflict ? 409 : 400));
     }
   });
 }

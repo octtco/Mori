@@ -854,7 +854,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const workSessions = new WorkSessionManager(
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger, traceStore,
     {
-      worktreesBaseDir, deliveryCoalesceMs: overrides.deliveryCoalesceMs,
+      worktreesBaseDir, getDynamicSecrets, deliveryCoalesceMs: overrides.deliveryCoalesceMs,
       onWorkCompleted: (outcome) => {
         acpCapabilityStore.recordWorkOutcome(outcome);
       },

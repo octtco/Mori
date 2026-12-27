@@ -28,7 +28,8 @@ import {
 export { extractAcpPermissionCommand } from "../../execution/acp_action.ts";
 import { isSensitiveLocalPath } from "../../tools/local_paths.ts";
 export { classifyAcpShellRisk, isHighConfidenceSecretFilePath } from "../../execution/execution_boundary.ts";
-import { deriveAcpExecutionOutcome } from "../../execution/outcome.ts";
+import { buildWorkNotice, classifyWorkAction } from "../../execution/work_notice.ts";
+import { deriveAcpExecutionOutcome, type AcpActionInfo } from "../../execution/outcome.ts";
 import { AcpFrameRecorder, type AcpRawFrameEvent } from "../../observability/acp_frame_recorder.ts";
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
 import type { TraceStore } from "../../observability/trace_store.ts";
@@ -147,12 +148,13 @@ interface PooledAcpSession {
 }
 
 interface AcpTurnPermissionTracker {
+  lastAction?: AcpActionInfo;
   expiredCount: number;
   deniedCount: number;
   recoveredAfterFailure: boolean;
   deniedToolCallIds: Set<string>;
-  lastFailure: { kind: "expired" | "denied"; toolTitle: string; approvalId?: string | null } | null;
-  backgroundBlocked: { approvalId: string; toolTitle: string } | null;
+  lastFailure: (AcpActionInfo & { kind: "expired" | "denied"; approvalId?: string | null }) | null;
+  backgroundBlocked: (AcpActionInfo & { approvalId: string }) | null;
   backgroundReleaseTimer: ReturnType<typeof setTimeout> | null;
   decisionSourceByToolCallId: Map<string, AcpPermissionDecisionSource>;
 }
@@ -161,7 +163,7 @@ interface PendingPermissionEntry {
   approvalId: string;
   workSessionId: string;
   agentId: AcpAgentPresetId;
-  toolTitle: string;
+  action: AcpActionInfo;
   toolCallId?: string | null;
   options: AcpPermissionOption[];
   permissionFamilyKey: string | null;
@@ -883,7 +885,7 @@ export class AcpExecutor implements TaskExecutor {
       else tracker.deniedCount++;
       tracker.recoveredAfterFailure = false;
       if (entry.toolCallId) tracker.deniedToolCallIds.add(entry.toolCallId);
-      tracker.lastFailure = { kind: expired ? "expired" : "denied", toolTitle: entry.toolTitle, approvalId };
+      tracker.lastFailure = { kind: expired ? "expired" : "denied", ...entry.action, approvalId };
     }
     if (this.traceStore && entry.traceId && entry.spanId) {
       this.traceStore.finishSpan({
@@ -1112,11 +1114,13 @@ export class AcpExecutor implements TaskExecutor {
     const toolTitle = redactAcpPreviewText(req.toolCall?.title || req.toolCall?.name || req.title || "外部代理操作", 160);
     const { isShell, toolKind, toolName } = isShellPermissionRequest(req);
     const command = isShell ? extractAcpPermissionCommand(req) : null;
+    const action: AcpActionInfo = { toolTitle, command, toolKind: isEditAcpRequest(toolKind, toolName) ? "edit" : toolKind };
     const effectiveMode = runtimeContext?.effectiveMode ?? "accept-edits";
     const execCwd = runtimeContext?.cwd ?? this.config.defaultCwd ?? process.cwd();
     const boundary = runtimeContext?.boundary;
     const backgroundApprovalPolicy = runtimeContext?.backgroundApprovalPolicy ?? "wait";
     const tracker = runtimeContext?.tracker ?? this.activeTurnTrackers.get(workSessionId);
+    if (tracker) tracker.lastAction = action;
     const trustProfile = this.getTrustProfile();
     const recordDecisionSource = (source: AcpPermissionDecisionSource) => {
       if (tracker && req.toolCall?.toolCallId) {
@@ -1206,7 +1210,7 @@ export class AcpExecutor implements TaskExecutor {
         tracker.deniedCount++;
         tracker.recoveredAfterFailure = false;
         if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", toolTitle };
+        tracker.lastFailure = { kind: "denied", ...action };
       }
       recordImmediatePerm(verdict.reasonCode, "cancelled");
       return choosePermissionResponse(req.options, "rejected");
@@ -1226,7 +1230,7 @@ export class AcpExecutor implements TaskExecutor {
         tracker.deniedCount += 1;
         tracker.recoveredAfterFailure = false;
         if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", toolTitle };
+        tracker.lastFailure = { kind: "denied", ...action };
       }
       recordImmediatePerm(`${permLabel}_no_allow_once`, "cancelled");
       return resp;
@@ -1247,18 +1251,13 @@ export class AcpExecutor implements TaskExecutor {
         tracker.deniedCount += 1;
         tracker.recoveredAfterFailure = false;
         if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", toolTitle };
+        tracker.lastFailure = { kind: "denied", ...action };
       }
       recordImmediatePerm("no_bridge", "cancelled");
       return { outcome: { outcome: "cancelled" } };
     }
 
-    const summaryParts = [
-      req.description || `外部编码代理（${agentId}）请求执行「${toolTitle}」（${toolKind}）。`,
-      req.toolCall?.locations?.length
-        ? `涉及路径：${req.toolCall.locations.map((l) => l.path).filter(Boolean).slice(0, 4).join(", ")}`
-        : "",
-    ].filter(Boolean);
+    const notice = buildWorkNotice("approval_required", classifyWorkAction(command, action.toolKind));
 
     const ttlMs = this.permissionBridge.approvalTtlMs ?? 30 * 60_000;
     const requestedAtMs = Date.now();
@@ -1274,8 +1273,8 @@ export class AcpExecutor implements TaskExecutor {
     const input: Parameters<SideEffectLedger["createApproval"]>[0] = {
       kind: "confirmation",
       sessionId: workSessionId,
-      title: `ACP 权限审批 · ${toolTitle}`.slice(0, 120),
-      summary: summaryParts.join(" ").slice(0, 400),
+      title: "ACP 权限审批",
+      summary: notice.summary,
       bindingHash,
       taskId: workSessionId,
       taskRevision,
@@ -1357,7 +1356,7 @@ export class AcpExecutor implements TaskExecutor {
         });
       }
       if (tracker) {
-        tracker.backgroundBlocked = { approvalId: approval.id, toolTitle };
+        tracker.backgroundBlocked = { approvalId: approval.id, ...action };
       }
       if (!this.approvals) this.permissionBridge.onInboxUpdated?.(approval.id);
       const pooled = this.pool.get(workSessionId);
@@ -1389,7 +1388,7 @@ export class AcpExecutor implements TaskExecutor {
         approvalId: approval.id,
         workSessionId,
         agentId,
-        toolTitle,
+        action,
         toolCallId: req.toolCall?.toolCallId ?? null,
         options: req.options,
         permissionFamilyKey,
@@ -1914,6 +1913,7 @@ export class AcpExecutor implements TaskExecutor {
           stopReason: errCode,
           cancelled: false,
           promptError: errMsg,
+          stack: err instanceof Error ? err.stack : undefined,
           promptErrorCode: errCode,
           permissionExpiredCount: 0,
           permissionDeniedCount: 0,
@@ -2134,6 +2134,7 @@ export class AcpExecutor implements TaskExecutor {
 
         const { args, extractedCommand, toolKind } = buildStructuredAcpToolArgs(u, prev?.args, hint);
         const status = normalizeAcpToolStatus(u.status, prev?.status);
+        if (!prev || u.rawInput) turnTracker.lastAction = { toolTitle: rawLabel, toolKind, command: extractedCommand };
 
         const freshPreview = extractAcpResultPreview(u);
         const resultPreview = freshPreview ?? (typeof prev?.result === "string" ? prev.result : prev?.result ?? null);
@@ -2288,6 +2289,7 @@ export class AcpExecutor implements TaskExecutor {
           ? this.config.softStallSec * 1000
           : (hardStallMs > 0 ? Math.min(90_000, Math.floor(hardStallMs / 2)) : 0));
     let promptError: string | undefined;
+    let stack: string | undefined;
     let promptErrorCode: string | null = null;
     let stallPauseDetail: string | undefined;
     let stopReason = "unknown";
@@ -2332,6 +2334,7 @@ export class AcpExecutor implements TaskExecutor {
       usage = normalizeUsage(promptRes?.usage);
     } catch (err) {
       if (!pooled.cancelled) {
+        stack = err instanceof Error ? err.stack : undefined;
         if (err instanceof AcpPromptStallError) {
           stopReason = "acp_idle_stall";
           promptErrorCode = "acp_idle_stall";
@@ -2463,6 +2466,7 @@ export class AcpExecutor implements TaskExecutor {
         : request.isAuthorized && !request.isAuthorized() ? "superseded"
         : turnTracker.backgroundBlocked ? "approval_release" : undefined,
       promptError: effectivePromptError,
+      stack, lastAction: turnTracker.lastAction,
       promptErrorCode,
       pauseDetail: stallPauseDetail,
       backgroundApprovalBlocked: turnTracker.backgroundBlocked,
@@ -2583,11 +2587,7 @@ export class AcpExecutor implements TaskExecutor {
     }
 
     if (outcome.kind === "blocked") {
-      const pauseDetail = stopReason === "max_tokens"
-        ? "外部编码代理因输出 token 上限（max_tokens）截断，任务未完整交付，已保留部分产物，可恢复继续。"
-        : stopReason === "max_turn_requests"
-          ? "外部编码代理达到单轮请求上限（max_turn_requests），任务未完成，已保留进度，可恢复继续。"
-          : outcome.detail;
+      const pauseDetail = outcome.detail;
       const traceStatus = outcome.reason === "approval_expired" || outcome.reason === "permission_denied" ? "error" : "paused";
       const traceErrorCode = outcome.reason === "approval_expired"
         ? "acp_permission_expired"

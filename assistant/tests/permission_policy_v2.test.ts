@@ -314,7 +314,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id && !seenIds.has(a.id)),
       );
       seenIds.add(card.id);
-      expect(card.title).toContain(expectedSubstring);
+      expect(card.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining(expectedSubstring) });
       const r = await fetch(`${base}/api/inbox/${encodeURIComponent(card.id)}/reject`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: "denied" }),
       });
@@ -334,7 +334,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
       app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id && !seen.has(a.id)),
     );
     seen.add(wfCard.id);
-    expect(wfCard.title).toContain("run_workflow");
+    expect(wfCard.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("run_workflow") });
     expect((wfCard.details.acpPermission as { rememberablePattern?: string }).rememberablePattern).toMatch(/^acp:other:run_workflow:[a-f0-9]{32}$/);
     const approveWf = await fetch(`${base}/api/inbox/${encodeURIComponent(wfCard.id)}/approve`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ remember: true }),

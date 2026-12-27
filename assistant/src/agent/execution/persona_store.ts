@@ -10,6 +10,9 @@ export class PersonaConflict extends Error {}
 
 const limits = { name: 80, avatar: 32, color: 32, tagline: 160 };
 type Field = keyof typeof limits;
+type PersonaInput = Partial<Pick<PersonaCard, "id" | "name" | "content">> & {
+  [K in Exclude<Field, "name">]?: string | null;
+};
 const fields = Object.keys(limits) as Field[];
 
 function validateRaw(raw: string) {
@@ -19,12 +22,12 @@ function validateRaw(raw: string) {
   }
 }
 
-function normalizeCard(id: string, input: Partial<PersonaCard>): PersonaCard {
+function normalizeCard(id: string, input: PersonaInput): PersonaCard {
   if (typeof input.content !== "string" || !input.content.trim()) throw new Error("Persona content required.");
   const card: PersonaCard = { id, name: "", content: input.content };
   for (const key of fields) {
     const value = input[key];
-    if (value === undefined && key !== "name") continue;
+    if (key !== "name" && (value == null || (typeof value === "string" && !value.trim()))) continue;
     if (typeof value !== "string" || /[\r\n\0\u2028\u2029]/.test(value) || !value.trim() || value.length > limits[key]) {
       throw new Error(`Invalid persona ${key}.`);
     }
@@ -84,7 +87,7 @@ export class PersonaStore {
   list() {
     return fs.readdirSync(this.directory()).filter(f => f.endsWith(".md")).sort().map(f => this.get(f.slice(0, -3)));
   }
-  save(input: Partial<PersonaCard>, id?: string) {
+  save(input: PersonaInput, id?: string) {
     const previous = id ? this.get(id) : undefined;
     if (Object.keys(input).some(key => key !== "content" && key !== "id" && !Object.hasOwn(limits, key))) {
       throw new Error("Unknown persona field.");

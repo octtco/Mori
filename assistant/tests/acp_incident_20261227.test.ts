@@ -265,7 +265,8 @@ test("failed Bark delivery cannot suppress or duplicate the chat card, watchdog 
   let pushes = 0;
   const { app, messages, spawn } = fixture(Object.assign(async () => { pushes++; throw new Error("offline"); }, { preconnect: fetch.preconnect }));
   app.notifications.updateSettings({ enabled: true, deviceKey: "incident_fixture_key" });
-  const run = spawn("git push origin release");
+  const command = 'git commit -m "更新\n- Playground: ' + "修复".repeat(400) + '\n" && git push origin release';
+  const run = spawn(command);
   await run.completion;
   const id = app.workSessions.getWorkSessionDetail(run.workSession.id).spec.pendingApprovalId!;
   expect(pushes).toBe(1);
@@ -273,7 +274,10 @@ test("failed Bark delivery cannot suppress or duplicate the chat card, watchdog 
   await app.recoveryWatchdog.runSweep(new Date(Date.now() + 3_600_000));
   expect(app.toolGateway.ledger.getApproval(id)?.status).toBe("expired");
   expect(app.workSessions.getWorkSessionDetail(run.workSession.id).spec.lastOutcome).toMatchObject({ reason: "approval_expired" });
-  expect(messages().at(-1)?.content).toContain("审批");
+  expect(messages().at(-1)?.content).toBe("提交并推送的审批已过期，任务已暂停。");
+  const { notice } = messages().at(-1)!.metadata.workerDigest as { notice: { diagnosticId: string } };
+  expect(app.workSessions.diagnostics.readForWork(run.workSession.id, notice.diagnosticId))
+    .toMatchObject({ command, actionKind: "git_commit_push", code: "approval_expired" });
   expect(pushes).toBe(1);
 });
 
@@ -324,7 +328,10 @@ test("permission bridge exceptions and refusal to resume are reported in the par
   expect(app.workSessions.getWorkSessionDetail(broken.workSession.id).spec.lastOutcome).toMatchObject({
     kind: "failed", errorCode: "acp_permission_bridge_error",
   });
-  expect(messages().at(-1)?.content).toContain("bridge failed");
+  expect(messages().at(-1)?.content).toContain("权限请求处理失败");
+  const failure = app.workSessions.getWorkSessionDetail(broken.workSession.id).spec.lastOutcome!.notice!;
+  expect(app.workSessions.diagnostics.readForWork(broken.workSession.id, failure.diagnosticId!))
+    .toMatchObject({ command: "git push origin fail", errorMessage: expect.stringContaining("bridge failed") });
   const run = spawn("git push origin resume");
   await run.completion;
   const approval = app.toolGateway.ledger.listApprovals("pending")[0]!;
@@ -335,5 +342,8 @@ test("permission bridge exceptions and refusal to resume are reported in the par
   } finally {
     app.workSessions.controlWorkSession = control;
   }
-  expect(messages().at(-1)?.content).toContain("executor disabled");
+  expect(messages().at(-1)?.content).toContain("任务恢复失败");
+  const { notice } = messages().at(-1)!.metadata.workerDigest as { notice: { diagnosticId: string } };
+  expect(app.workSessions.diagnostics.readForWork(run.workSession.id, notice.diagnosticId))
+    .toMatchObject({ command: "git push origin resume", errorMessage: "executor disabled" });
 });

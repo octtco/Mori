@@ -806,7 +806,8 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       expect(finalViol.status).toBe("paused");
       const violDetail = app.workSessions.getWorkSessionDetail(violSpawn.workSession.id);
       expect(violDetail.spec.scopeViolation?.violatedFiles).toContain("README.md");
-      expect(violDetail.spec.pauseReason).toContain("scope_violation");
+      expect(violDetail.spec.pauseReason).toContain("越界");
+      expect(violDetail.spec.lastOutcome).toMatchObject({ kind: "blocked", reason: "scope_violation", notice: { code: "scope_violation" } });
       const violMsg = app.db.listMessages(mainSession.id).findLast(
         (m) => (m.metadata.workerDigest as { workSessionId?: string } | undefined)?.workSessionId === violSpawn.workSession.id,
       );

@@ -2,7 +2,9 @@ import http from "node:http";
 import { Readable } from "node:stream";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { LocalModelPreset } from "../../types.ts";
-import { validLocalPreset } from "../cognition/side_chat_policy.ts";
+import { parseSideChatSpec, validLocalPreset } from "../cognition/side_chat_policy.ts";
+
+export class LocalModelConflict extends Error {}
 
 const key = "local_model_presets_v1";
 const agent = new http.Agent({ keepAlive: false });
@@ -77,8 +79,15 @@ export class LocalModelStore {
     this.db.setState(key, JSON.stringify([...this.list().filter(p => p.presetId !== id), preset]));
     return preset;
   }
-  delete(id: string) {
+  delete(id: string, force = false) {
     this.get(id);
+    if (!force) {
+      for (const session of this.db.listSessions("bot", { includeSideChats: true })) {
+        if (session.channel !== "web_sidechat") continue;
+        const binding = parseSideChatSpec(session).spec?.modelBinding;
+        if (binding?.kind === "local_preset" && binding.presetId === id) throw new LocalModelConflict("Local preset is in use.");
+      }
+    }
     this.db.setState(key, JSON.stringify(this.list().filter(p => p.presetId !== id)));
   }
 }

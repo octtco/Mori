@@ -6,6 +6,7 @@ import { isHardRedLineAllowPattern, type PermissionPolicyManager } from "../core
 import type { AssistantRuntime } from "../core/turn_loop.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import type { AcpExecutor } from "../orchestration/executors/acp_executor.ts";
+import type { WorkNotice } from "./work_notice.ts";
 import type { WorkSessionManager, WorkTaskSpec } from "./work_sessions.ts";
 
 type Decision = "approve" | "reject" | "expire" | "revoke";
@@ -59,27 +60,28 @@ export class ApprovalCoordinator {
     return source === "evolution" || source === "evolution_review" ? this.db.getOrCreatePrimaryBotSession().id : null;
   }
 
-  private post(a: ApprovalRequestRecord, reason?: string) {
+  private post(a: ApprovalRequestRecord, resolution?: WorkNotice) {
     const owner = this.db.getSession(a.sessionId);
     if (!owner) return;
     const parent = this.chatSessionId(owner);
     if (!parent) return;
-    const key = reason ? "resolutionMessageId" : "chatMessageId";
+    const key = resolution ? "resolutionMessageId" : "chatMessageId";
     if (a.details[key]) return;
     const card = inlineAcpApproval(a);
+    const notice = resolution ?? this.work.approvalNotice(a);
     const title = redactSecretString(owner.title).value.slice(0, 100);
     const workSessionId = a.sessionId;
     const message = this.db.insertMessage({
       sessionId: parent, role: "assistant", status: "committed", dataClass: owner.dataClass,
-      content: "「" + title + "」" + (reason ?? "需要确认操作。请核对审批详情，回复「批准」或「拒绝」。"),
+      content: notice.summary,
       metadata: {
-        ...(!reason ? { inlineApprovals: [card] } : {}),
+        ...(!resolution ? { inlineApprovals: [card] } : {}),
         workerDigest: { workSessionId, title, finalStatus: "paused", approvalId: a.id, attentionLevel: "L2",
-          kind: "paused", pauseReason: reason ?? "等待审批" },
+          kind: "paused", pauseReason: notice.summary, notice },
         workSessionCard: { workSessionId, title, status: "paused" },
       },
     });
-    this.ledger.updateApprovalDetails(a.id, { ...a.details, [key]: message.id });
+    this.ledger.updateApprovalDetails(a.id, { ...a.details, [key]: message.id, workNotice: notice });
     return message;
   }
 
@@ -166,8 +168,9 @@ export class ApprovalCoordinator {
       let message: MessageRecord | undefined;
       if (status !== "approved" && meta.resumableBackground) {
         const reason = error ?? (status === "rejected" ? "操作已拒绝，任务已暂停。" : "审批已失效，任务已暂停。");
-        this.work.finishApprovalPause(approval, reason);
-        if (decision !== "revoke" && !options.viaChat) message = this.post(approval, reason);
+        const notice = this.work.approvalNotice(approval, reason);
+        this.work.finishApprovalPause(approval, notice);
+        if (decision !== "revoke" && !options.viaChat) message = this.post(approval, notice);
       }
       return { approval, message, error };
     }).immediate();
@@ -198,7 +201,8 @@ export class ApprovalCoordinator {
       return { resumedWorkSessionId: ws.id };
     } catch (err) {
       const resumeBlockedReason = redactSecretString(err instanceof Error ? err.message : String(err)).value;
-      const message = this.db.raw.transaction(() => this.post(this.ledger.getApproval(a.id)!, "恢复失败：" + resumeBlockedReason)).immediate();
+      const notice = this.work.approvalNotice(a, resumeBlockedReason);
+      const message = this.db.raw.transaction(() => this.post(this.ledger.getApproval(a.id)!, notice)).immediate();
       if (message) this.emit(a, message);
       return { resumeBlockedReason };
     }

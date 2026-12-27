@@ -4,6 +4,7 @@ import type { SessionRecord, StructuredFactCard, TraceRootKind } from "../../typ
 import type { AssistantRuntime } from "../core/turn_loop.ts";
 import { buildTraceCarrier } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
+import { buildWorkNotice, sanitizePauseSummary } from "./work_notice.ts";
 import type { WorkTaskSpec } from "./work_sessions.ts";
 
 type DeliveryTrace = { traceId: string; spanId: string; rootKind: TraceRootKind };
@@ -86,12 +87,13 @@ function pauseText({ work, spec, intent }: DeliveryItem): string {
     const hint = question.suggestedAnswer ? "（待核实参考：「" + question.suggestedAnswer + "」）" : "";
     return `「${work.title}」这边暂停等你确认一下：${question.question}${hint}（可直接点下方「回复此任务」，或在聊天里带上「${work.title}：」告诉我你的决定）`;
   }
-  if (intent.kind === "waiting_for_device") {
-    return `后台事务「${work.title}」已暂存排队，等待设备「${spec.waitingForNodeId}」上线后将自动恢复执行。`;
-  }
-  if (spec.lastOutcome?.kind === "unknown") return `「${work.title}」已暂停：${spec.lastOutcome.detail}`;
-  if (spec.scopeViolation) return `「${work.title}」因文件修改越界已暂停（未标记完成）：${spec.scopeViolation.reason}`;
-  return `「${work.title}」已暂停：${spec.pauseReason || "任务未完成"}`;
+  const outcome = spec.lastOutcome;
+  if (intent.kind === "waiting_for_device") return buildWorkNotice("device_offline", undefined, spec.waitingForNodeId ?? undefined).summary;
+  if (outcome?.notice) return outcome.notice.summary;
+  if (outcome?.kind === "unknown" || outcome?.kind === "no_change") return buildWorkNotice(outcome.kind).summary;
+  if (spec.scopeViolation) return buildWorkNotice("scope_violation").summary;
+  if (outcome?.kind === "blocked") return buildWorkNotice(outcome.reason).summary;
+  return sanitizePauseSummary(spec.pauseReason);
 }
 
 export class WorkDeliveryCoordinator {
@@ -299,7 +301,9 @@ export class WorkDeliveryCoordinator {
       : intent.summaryPayload?.trace;
     const entries = items.map(({ work, spec, intent }) => ({
       workSessionId: work.id, title: work.title, finalStatus: spec.lastOutcome?.kind === "unknown" ? "unknown" : work.status,
-      artifactId: intent.summaryPayload?.artifactId ?? null, pauseReason: spec.pauseReason ?? null,
+      artifactId: intent.summaryPayload?.artifactId ?? null,
+      pauseReason: intent.kind === "completed" || intent.kind === "clarification" ? spec.pauseReason ?? null : digest.text,
+      ...(spec.lastOutcome?.notice ? { notice: spec.lastOutcome.notice } : {}),
       digestedByCompanion: digest.digestedByCompanion, handoffTraceId: digest.handoffTraceId ?? null,
       ...(spec.scopeViolation ? { scopeViolation: spec.scopeViolation } : {}),
       deliveryKey: intent.deliveryKey, kind: intent.kind, attentionLevel: intent.attentionLevel,
