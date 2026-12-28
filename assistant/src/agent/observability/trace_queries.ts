@@ -1006,10 +1006,14 @@ export class TraceQueryService {
       FROM trace_runs r
       WHERE ${clauses.join(" AND ")}
       ORDER BY r.root_at DESC
-      LIMIT ?
     `;
-    args.push(lim);
-    const runRows = db.query<RawRow, Array<string | number>>(sql).all(...args).map(mapRun);
+    const runRows: TraceRunRow[] = [];
+    for (const raw of db.query<RawRow, Array<string | number>>(sql).iterate(...args)) {
+      const run = mapRun(raw);
+      if (!this.getStore().allowDiagnostics(run.sessionId)) continue;
+      runRows.push(run);
+      if (runRows.length >= lim) break;
+    }
     if (runRows.length === 0) return [];
 
     // Batched IN(...) aggregation — eliminates 3N correlated subqueries per findTraces() call.

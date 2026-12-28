@@ -1,9 +1,17 @@
 import { inlineAcpApproval } from "../execution/approval_coordinator.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { PersonaConflict } from "../execution/persona_store.ts";
+import {
+  isPersonaMemoryDomain,
+  PersonaMemoryCorruptError,
+  PersonaMemoryPreconditionError,
+  PersonaMemoryUnavailableError,
+} from "../execution/persona_memory_store.ts";
 import { discoverLocalModels, LocalModelConflict } from "../execution/local_models.ts";
 import { RelayConflict, type RelayHandle } from "../execution/group_chat_orchestrator.ts";
-import { checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
+import { BindingError, checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
+import type { PersonaMemoryService } from "../orchestration/persona_memory_service.ts";
+import { PullGroupConflict, type SideChatManager } from "../execution/side_chats.ts";
 import { causeMetadata } from "../orchestration/evolution_candidates.ts";
 import { cancelReminder, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -58,7 +66,6 @@ import {
 import { WorkDistillationAccessError, type WorkDistillationService } from "../orchestration/work_distillation.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
-import type { SideChatManager } from "../execution/side_chats.ts";
 import {
   VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, type WorkExecutorChoice, type WorkSessionManager,
 } from "../execution/work_sessions.ts";
@@ -88,6 +95,7 @@ export interface ApiRouterDeps {
   toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
   orchestrator?: CompanionOrchestrator;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
+  personaMemory?: PersonaMemoryService;
   inlineCards?: InlineCardsService;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
@@ -121,12 +129,29 @@ async function withRestorePause(deps: ApiRouterDeps, restore: () => Response): P
   const wasRestorePaused = deps.db.getState("restore_paused") === "true";
   deps.db.setState("restore_paused", "true");
   let started = false;
+  let restoreSucceeded = false;
   try {
-    const [rtIdle, wkIdle] = await Promise.all([deps.runtime.quiesce(5000), deps.workSessions.quiesce(5000)]);
-    if (!rtIdle || !wkIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
+    const [rtIdle, wkIdle, pmIdle] = await Promise.all([
+      deps.runtime.quiesce(5000),
+      deps.workSessions.quiesce(5000),
+      deps.personaMemory ? deps.personaMemory.quiesce(5000) : Promise.resolve(true),
+    ]);
+    if (!rtIdle || !wkIdle || !pmIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
+    deps.personaMemory?.beginRestore();
     started = true;
-    return restore();
+    const response = restore();
+    restoreSucceeded = response.status >= 200 && response.status < 300;
+    return response;
   } finally {
+    // If restore succeeded, onArtifactsRestored already called finishRestore(true); if no forgetAndBackup was wired, ensure cleanup here.
+    // If restore failed AFTER database swap, finishRestore(false) keeps .restoring fail-closed!
+    if (started) {
+      if (restoreSucceeded) {
+        if (deps.personaMemory?.store.isRestoring()) deps.personaMemory.finishRestore(true);
+      } else {
+        deps.personaMemory?.finishRestore(false);
+      }
+    }
     deps.runtime.resumeAccepting();
     if (!started && !wasRestorePaused) {
       deps.db.setState("restore_paused", "false");
@@ -385,8 +410,33 @@ function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string,
   return { workspacePath: file.path, basename: safeName, sizeBytes: file.sizeBytes, preview: content.slice(0, 4_000), fullIncluded, content: fullIncluded ? content : undefined };
 }
 
+function parseCapabilities(req: Request): Set<string> {
+  const raw = req.headers.get("X-Mori-Capabilities") ?? "";
+  return new Set(raw.split(/[\s,]+/).filter(Boolean));
+}
+
 function hasV2(req: Request) {
-  return req.headers.get("X-Mori-Capabilities")?.split(/[\s,]+/).includes("side_chat_v2") === true;
+  return parseCapabilities(req).has("side_chat_v2");
+}
+
+function hasPersonaMemoryCapability(req: Request) {
+  const caps = parseCapabilities(req);
+  return caps.has("side_chat_v2") && caps.has("persona_memory");
+}
+
+function sanitizeConnectedDevices(req: Request, deps: ApiRouterDeps): ConnectedDeviceSnapshot[] {
+  const devices = deps.getConnectedDevices?.() ?? [];
+  if (hasV2(req)) return devices;
+  return devices.map((d) => {
+    if (!d.activeSessionId) return d;
+    const activeSess = deps.db.getSession(d.activeSessionId);
+    // Hide activeSessionId when local_only OR when session no longer exists (deleted/unknown fail-closed).
+    if (!activeSess || resolveSideChatCapabilities(activeSess).isLocalOnly) {
+      const { activeSessionId: _hidden, ...rest } = d;
+      return rest;
+    }
+    return d;
+  });
 }
 
 function hasAttachments(body: object) {
@@ -521,6 +571,29 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     const session = deps.db.getOrCreatePrimaryBotSession();
     return chatResponse(deps, session, url.searchParams);
   }
+  const personaMemoryRoute = /^\/api\/personas\/([^/]+)\/memory$/.exec(p);
+  if (personaMemoryRoute) {
+    if (!hasPersonaMemoryCapability(req)) return err("Upgrade required.", 426);
+    if (!deps.personaMemory) return err("Persona memory unavailable.", 503);
+    const personaId = decodeURIComponent(personaMemoryRoute[1]!);
+    const privacyMode = url.searchParams.get("privacyMode");
+    if (!isPersonaMemoryDomain(privacyMode)) return err("Valid privacyMode ('standard' or 'local_only') is required.");
+    try { deps.sideChats.personas.get(personaId); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return err("Persona not found.", 404);
+      throw error;
+    }
+    if (m === "GET") {
+      const memory = deps.personaMemory.getView(privacyMode, personaId);
+      return json({ memory }, 200, { "Cache-Control": "no-store", ETag: `"${memory.versionToken}"` });
+    }
+    if (m === "DELETE") {
+      const rawIfMatch = req.headers.get("If-Match");
+      const expectedVersion = rawIfMatch === null ? undefined : (parseIfMatch(req) ?? "");
+      const cleared = await deps.personaMemory.clearPersonaMemory(privacyMode, personaId, expectedVersion);
+      return json(cleared, 200, { "Cache-Control": "no-store" });
+    }
+  }
   const persona = /^\/api\/personas(?:\/([^/]+))?$/.exec(p);
   if (persona) {
     const store = deps.sideChats.personas, id = persona[1];
@@ -548,7 +621,31 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     if (id && m === "DELETE") { store.delete(id, url.searchParams.get("force") === "true"); return json({ deleted: true }); }
   }
   if (p === "/api/side-chats/capabilities" && m === "GET") {
-    return json(deps.sideChats.capabilities(url.searchParams.get("parentSessionId") ?? undefined));
+    return json(
+      deps.sideChats.capabilities(url.searchParams.get("parentSessionId") ?? undefined, hasPersonaMemoryCapability(req)),
+      200,
+      { Vary: "X-Mori-Capabilities" },
+    );
+  }
+  if (p === "/api/side-chats/persona-recents" && m === "GET") {
+    if (!hasPersonaMemoryCapability(req)) return err("Upgrade required.", 426);
+    const privacyMode = url.searchParams.get("privacyMode");
+    if (!isPersonaMemoryDomain(privacyMode)) return err("Valid privacyMode ('standard' or 'local_only') is required.");
+    const personaIds = deps.sideChats.listRecentPersonaIds({
+      privacyMode,
+      parentSessionId: url.searchParams.get("parentSessionId") ?? undefined,
+    });
+    return json({ personaIds }, 200, { "Cache-Control": "no-store" });
+  }
+  const pullGroup = /^\/api\/side-chats\/([^/]+)\/pull-group$/.exec(p);
+  if (pullGroup && m === "POST") {
+    if (!hasPersonaMemoryCapability(req)) return err("Upgrade required.", 426);
+    const sourceSessionId = decodeURIComponent(pullGroup[1]!);
+    if (!deps.sideChats.getSideChat(sourceSessionId)) return err("Source side chat not found.", 404);
+    const input = await readJsonObject(req);
+    const idempotencyKey = req.headers.get("Idempotency-Key") ?? undefined;
+    const { sideChat, replayed } = deps.sideChats.pullGroupFromDirect(sourceSessionId, input, idempotencyKey);
+    return json({ sideChat }, replayed ? 200 : 201, { "Cache-Control": "no-store" });
   }
   if (p === "/api/side-chats" && m === "GET") {
     const v2 = hasV2(req);
@@ -776,6 +873,7 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
   const supersededIds = start ? db.supersedeMessagesFrom(sessionId, start.id, b.action) : [];
   if (supersededIds.length) {
     expireSupersededApprovals(deps, sessionId, supersededIds);
+    deps.personaMemory?.onMessagesSupersededSync(sessionId, supersededIds);
   }
   // A09: On retry/regenerate, `messages[trigger]` becomes the latest user turn again and must not remain folded inside a compression block.
   const invalidationIds = edit
@@ -825,7 +923,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       device: deps.db.getLocalDeviceIdentity(),
       latestEventSeq: deps.runtime.getLatestEventSeq(),
       eventEpoch: deps.runtime.getEventEpoch(),
-      connectedDevices: deps.getConnectedDevices?.() ?? [],
+      connectedDevices: sanitizeConnectedDevices(req, deps),
       ...(traceHealth ? { traceDegraded: traceHealth.degraded, traceHealth } : {}),
     });
   }
@@ -1457,6 +1555,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!fs.lstatSync(backupPath, { throwIfNoEntry: false })?.isFile()) return err("Backup file not found.");
     } catch (e) { return err(e instanceof Error ? e.message : String(e), 400); }
     return withRestorePause(deps, () => {
+      deps.personaMemory?.markRestoreSwapped();
       const result = deps.backupService.restoreFromBackup(backupPath);
       // R02: Enforce T5 revocations, rebuild derived cognitive_index, and reload in-memory caches after SQLite restore!
       const reconciled = deps.forgetAndBackup
@@ -2814,7 +2913,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       latestSyncClock: deps.db.getLatestSyncClock(),
       latestEventSeq: deps.runtime.getLatestEventSeq(),
       eventEpoch: deps.runtime.getEventEpoch(),
-      connectedDevices: deps.getConnectedDevices?.() ?? [],
+      connectedDevices: sanitizeConnectedDevices(req, deps),
       peerCursors: deps.multiDeviceSync?.listPeerCursors() ?? deps.db.listSyncCursors(),
       transport: deps.multiDeviceSync?.getTransportName() ?? null,
       syncDomainPolicy: SYNC_DOMAIN_POLICY,
@@ -2858,7 +2957,16 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
     catch (error) { if (error instanceof URIError) return err("Malformed session id."); throw error; }
   }
   const policy = resolveSideChatCapabilities(boundSession);
+  const isPrivatePersonaMemoryPath = /^\/api\/personas\/[^/]+\/memory$/.test(url.pathname)
+    || url.pathname === "/api/side-chats/persona-recents"
+    || /^\/api\/side-chats\/[^/]+\/pull-group$/.test(url.pathname);
   const finalizeResponse = (res: Response): Response => {
+    if (isPrivatePersonaMemoryPath) {
+      if (res.headers.get("Cache-Control") === "no-store") return res;
+      const headers = new Headers(res.headers);
+      headers.set("Cache-Control", "no-store");
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+    }
     if (url.pathname === "/api/settings/local-models/discover") return res;
     const existingTraceId = res.headers.get("X-Trace-Id");
     if (existingTraceId) {
@@ -2921,8 +3029,22 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
       return finalizeResponse(res);
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : String(error);
-      const safeMessage = redactSecretString(rawMessage).value;
-      return finalizeResponse(err(safeMessage, error instanceof PersonaConflict || error instanceof LocalModelConflict || error instanceof RelayConflict ? 409 : 400));
+      const safeMessage = isPrivatePersonaMemoryPath
+        ? (error instanceof PersonaMemoryPreconditionError
+          ? error.message
+          : error instanceof PersonaMemoryCorruptError || error instanceof PersonaMemoryUnavailableError
+            ? "Persona memory is unavailable."
+            : "Persona memory request failed.")
+        : redactSecretString(rawMessage).value;
+      const status = error instanceof PersonaMemoryPreconditionError
+        ? 412
+        : error instanceof PersonaMemoryCorruptError || error instanceof PersonaMemoryUnavailableError
+          ? 503
+          : error instanceof PersonaConflict || error instanceof LocalModelConflict || error instanceof RelayConflict || error instanceof PullGroupConflict || error instanceof BindingError
+            ? 409
+            : 400;
+      const headers = isPrivatePersonaMemoryPath ? { "Cache-Control": "no-store" } : undefined;
+      return finalizeResponse(json({ error: safeMessage }, status, headers));
     }
   });
 }

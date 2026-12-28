@@ -60,7 +60,13 @@ export function formatCard(card: PersonaCard): string {
 }
 
 export class PersonaStore {
-  constructor(private readonly db: KernelDatabase) {}
+  private onBeforeDelete?: (personaId: string) => void;
+  constructor(private readonly db: KernelDatabase, onBeforeDelete?: (personaId: string) => void) {
+    this.onBeforeDelete = onBeforeDelete;
+  }
+  setOnBeforeDelete(hook: ((personaId: string) => void) | undefined) {
+    this.onBeforeDelete = hook;
+  }
   private directory() {
     const dir = path.join(fs.realpathSync(this.db.dataDir), "personas");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -117,6 +123,7 @@ export class PersonaStore {
         if (spec?.personaId === id || spec?.participantPersonaIds?.includes(id)) throw new PersonaConflict("Persona is in use.");
       }
     }
+    this.onBeforeDelete?.(id);
     const file = this.filename(id);
     fs.unlinkSync(file);
     this.sync(path.dirname(file));

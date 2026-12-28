@@ -1,5 +1,8 @@
-import type { EventVisibility, GroupRelayMetadata } from "../../types.ts";
-import { buildBatonRequest, GroupChatOrchestrator, type Scene, type BatonResult } from "../execution/group_chat_orchestrator.ts";
+import type { EventVisibility, GroupRelayMetadata, SideChatSpec } from "../../types.ts";
+import {
+  buildBatonRequest, GroupChatOrchestrator,
+  type BatonContext, type BatonResult, type PersonaMemoryBudgetRequest, type Scene,
+} from "../execution/group_chat_orchestrator.ts";
 import { checkBinding, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { chatOptions, type ChatOptions } from "./chat_controls.ts";
@@ -122,8 +125,23 @@ export class SessionConcurrencyController {
 
 // --- Core Assistant Runtime Turn Loop ---
 
+export interface PersonaMemoryRuntimeHooks {
+  readPersonaMemory?: (params: {
+    personaId: string;
+    session: SessionRecord;
+    spec: SideChatSpec;
+    windowTokens: number;
+    baseInstructionTokens: number;
+    maxOutputTokens: number;
+    reservedHistoryTokens: number;
+  }) => string;
+  onMessagesSupersededSync?: (sessionId: string, supersededIds: readonly string[]) => void;
+}
+
 export interface RuntimeOptions {
   readGlobalMemory?: (session: SessionRecord, query: string, allowRestricted: boolean) => string;
+  readPersonaMemory?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
+  onMessagesSupersededSync?: PersonaMemoryRuntimeHooks["onMessagesSupersededSync"];
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
   traceStore?: TraceStore;
   segmentedContext?: SegmentedContextStore;
@@ -782,21 +800,55 @@ export class AssistantRuntime {
 
   get modelTraceStore() { return this.opts.traceStore; }
 
+  public setPersonaMemoryHooks(hooks: PersonaMemoryRuntimeHooks): void {
+    this.opts.readPersonaMemory = hooks.readPersonaMemory;
+    this.opts.onMessagesSupersededSync = hooks.onMessagesSupersededSync;
+  }
+
+  public notifyMessagesSupersededSync(sessionId: string, supersededIds: readonly string[]): void {
+    if (supersededIds.length > 0) this.opts.onMessagesSupersededSync?.(sessionId, supersededIds);
+  }
+
   public batonRequest(scene: Scene, signal: AbortSignal, traceId: string, baton?: GroupRelayMetadata | "director") {
     const { spec, session } = scene;
-    const alcor = spec.mode !== "group_chat" && !spec.personaId;
+    const director = baton === "director";
+    const alcor = !director && spec.mode !== "group_chat" && !spec.personaId;
     const policy = resolveSideChatCapabilities(session);
     const query = scene.history.findLast(m => m.role === "user")?.content ?? "";
-    const identity = alcor && this.opts.identityStore
-      ? [this.opts.identityStore.read("SOUL.md"), this.opts.identityStore.read("STYLE.md")].filter(doc => doc.trim()).join("\n\n")
-      : "";
-    const profile = alcor || spec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
-    const memory = alcor ? this.opts.readGlobalMemory?.(session, query, false) ?? "" : "";
+    let batonContext: BatonContext;
+    if (director) {
+      batonContext = { kind: "director" };
+    } else if (alcor) {
+      const identity = this.opts.identityStore
+        ? [this.opts.identityStore.read("SOUL.md"), this.opts.identityStore.read("STYLE.md")].filter(doc => doc.trim()).join("\n\n")
+        : "";
+      const profile = this.opts.identityStore?.read("USER.md") ?? "";
+      const globalMemory = this.opts.readGlobalMemory?.(session, query, false) ?? "";
+      batonContext = { kind: "alcor", identity, profile, globalMemory };
+    } else {
+      const relayMeta = baton;
+      const speakerId = relayMeta?.speakerPersonaId ?? spec.personaId ?? "";
+      const profile = spec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
+      const readPersonaMemory = this.opts.readPersonaMemory;
+      batonContext = {
+        kind: "persona",
+        speakerId,
+        profile,
+        baton: relayMeta,
+        readMemory: speakerId && readPersonaMemory
+          ? (budget: PersonaMemoryBudgetRequest) => readPersonaMemory({ personaId: speakerId, session, spec, ...budget })
+          : undefined,
+      };
+    }
     if (!policy.includeOwnLocalHistory && !scene.allowRestricted) {
       scene = { ...scene, history: scene.history.filter(m => m.dataClass !== "restricted" || m.id === scene.triggerId) };
     }
-    return buildBatonRequest(scene, { identity, profile, memory, output: this.opts.maxOutputTokens ?? 4096,
-      window: this.opts.contextWindowTokens, workspaceDir: this.workspaceDir }, signal, traceId, baton);
+    return buildBatonRequest(scene, {
+      batonContext,
+      output: this.opts.maxOutputTokens ?? 4096,
+      window: this.opts.contextWindowTokens,
+      workspaceDir: this.workspaceDir,
+    }, signal, traceId);
   }
 
   public async executeSingleBaton(scene: Scene, signal: AbortSignal, traceId: string, groupRelay?: GroupRelayMetadata): Promise<BatonResult> {

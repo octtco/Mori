@@ -80,6 +80,7 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   ".azure",
   ".password-store",
   ".alcor-undo",
+  "persona_memory",
 ]);
 
 const SENSITIVE_SUBPATH_RES: readonly RegExp[] = [

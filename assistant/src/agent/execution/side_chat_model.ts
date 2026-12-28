@@ -9,6 +9,7 @@ import type { TraceStore } from "../observability/trace_store.ts";
 import { newSpanId } from "../observability/trace_context.ts";
 
 type Cloud = Extract<SideChatModelBinding, { kind: "cloud_slot" }>;
+type Local = Extract<SideChatModelBinding, { kind: "local_preset" }>;
 type Descriptor = Pick<Cloud, "slot" | "provider" | "model" | "protocol" | "normalizedBaseUrl">;
 export class BindingError extends Error {}
 
@@ -66,7 +67,17 @@ export function referencedPersonas(db: KernelDatabase, spec: SideChatSpec) {
 export function checkBinding(db: KernelDatabase, gateway: KernelGateway, sessionId: string, spec: SideChatSpec) {
   const b = spec.modelBinding;
   if (b.kind === "local_preset") {
-    new LocalModelStore(db).get(b.presetId);
+    const live = new LocalModelStore(db).get(b.presetId);
+    if (
+      live.runtime !== b.runtime
+      || live.baseUrl !== b.baseUrl
+      || live.resolvedHost !== b.resolvedHost
+      || live.port !== b.port
+      || live.model !== b.model
+      || live.contextWindowTokens !== b.contextWindowTokens
+    ) {
+      throw new BindingError("Local model binding changed.");
+    }
     return;
   }
   if (b.kind !== "cloud_slot") throw new BindingError("Missing side chat binding.");
@@ -74,6 +85,33 @@ export function checkBinding(db: KernelDatabase, gateway: KernelGateway, session
   if (live.provider !== b.provider || live.model !== b.model || live.protocol !== b.protocol
     || live.normalizedBaseUrl !== b.normalizedBaseUrl || live.companionProvider !== b.companionProvider) {
     throw new BindingError("Side chat model binding changed.");
+  }
+}
+
+/** Pure loopback local inference without turn_traces / TraceStore writes (reused by foreground turns and private background distillation). */
+export async function* streamLocalPresetInference(
+  binding: Local,
+  req: {
+    sessionId: string;
+    instructions: string;
+    messages: ModelStreamRequest["messages"];
+    maxOutputTokens: number;
+    signal?: AbortSignal;
+    cacheLane?: string;
+  },
+): AsyncGenerator<ModelStreamChunk> {
+  if (detectInlineSecretPattern([req.instructions, ...req.messages.map(m => m.content)])) {
+    throw new EgressBlockedError("Credentials blocked before local model inference.", "secret");
+  }
+  const provider = new OpenAIChatCompletionsProvider({
+    model: binding.model, vendor: "custom_relay", baseUrl: binding.baseUrl, fetchImpl: loopbackFetch as typeof fetch,
+    pricing: { inputPerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0 },
+  });
+  for await (const chunk of provider.stream({
+    instructions: req.instructions, messages: req.messages, signal: req.signal, maxOutputTokens: req.maxOutputTokens,
+    promptCacheKey: `${req.sessionId}:${req.cacheLane ?? "local"}`, omitReasoningParameters: true,
+  })) {
+    yield chunk;
   }
 }
 
@@ -96,22 +134,19 @@ export async function* streamBoundModel(db: KernelDatabase, gateway: KernelGatew
     return;
   }
   if (binding.kind !== "local_preset") throw new BindingError("Missing local binding.");
-  if (detectInlineSecretPattern([req.instructions, ...req.messages.map(m => m.content)])) {
-    throw new EgressBlockedError("Credentials blocked before local model inference.", "secret");
-  }
-  const provider = new OpenAIChatCompletionsProvider({
-    model: binding.model, vendor: "custom_relay", baseUrl: binding.baseUrl, fetchImpl: loopbackFetch as typeof fetch,
-    pricing: { inputPerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0 },
-  });
   const started = performance.now(), spanId = newSpanId();
   let usage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
   let completed = false;
   if (req.traceId) trace?.startSpan({ traceId: req.traceId, spanId, kind: "model", name: "model.local", status: "running",
     sessionId: req.sessionId, summary: { provider: binding.runtime, model: binding.model, taskKind: "side_chat" } });
   try {
-    for await (const chunk of provider.stream({
-      instructions: req.instructions, messages: req.messages, signal: req.signal, maxOutputTokens: req.maxOutputTokens,
-      promptCacheKey: `${req.sessionId}:${req.metadata?.cacheLane}`, omitReasoningParameters: true,
+    for await (const chunk of streamLocalPresetInference(binding, {
+      sessionId: req.sessionId,
+      instructions: req.instructions,
+      messages: req.messages,
+      maxOutputTokens: req.maxOutputTokens,
+      signal: req.signal,
+      cacheLane: typeof req.metadata?.cacheLane === "string" ? req.metadata.cacheLane : undefined,
     })) {
       if (chunk.type === "completed") {
         usage = { ...chunk.usage, estimatedCostUsd: 0 };

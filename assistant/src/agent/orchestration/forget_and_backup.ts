@@ -107,6 +107,13 @@ export interface ArtifactsRestoredContext {
  * T5 Full Forget & T6 Manifest Consistent Backup/Restore Service (V1.3 §6.2 / A10 / R11 / V05).
  */
 export class ForgetAndBackupService {
+  private onForgetScrub?: (params: {
+    sessionIds: ReadonlySet<string>;
+    messageIds: ReadonlySet<string>;
+    matchTokens: readonly string[];
+  }) => void;
+  private onBeforeDatabaseSwap?: () => void;
+
   constructor(
     private readonly db: KernelDatabase,
     private readonly cognitiveIndex: CognitiveIndex,
@@ -115,6 +122,14 @@ export class ForgetAndBackupService {
     private readonly decisionPointStore?: DecisionPointStore,
     private readonly workSessions?: WorkSessionManager,
   ) {}
+
+  public setOnForgetScrub(hook: typeof this.onForgetScrub): void {
+    this.onForgetScrub = hook;
+  }
+
+  public setOnBeforeDatabaseSwap(hook: (() => void) | undefined): void {
+    this.onBeforeDatabaseSwap = hook;
+  }
 
   private scrubWorkState(tokens: string[] = [], restoring = false): void {
     this.db.raw.transaction(() => {
@@ -290,6 +305,32 @@ export class ForgetAndBackupService {
           matchTokens: tokensArr,
         })
       : { removedCount: 0, removedIds: [] };
+
+    // T5 Purge matching persona memory entries without exposing local memory counts in public report/audit.
+    if (this.onForgetScrub) {
+      const forgetSessionIds = new Set<string>();
+      const forgetMessageIds = new Set<string>();
+      for (const token of matchTokens) {
+        if (token.startsWith("session:")) {
+          const sid = token.slice("session:".length).trim();
+          if (sid) forgetSessionIds.add(sid);
+        } else if (token.startsWith("source:session:")) {
+          const sid = token.slice("source:session:".length).trim();
+          if (sid) forgetSessionIds.add(sid);
+        } else if (token.startsWith("message:")) {
+          const mid = token.slice("message:".length).trim();
+          if (mid) forgetMessageIds.add(mid);
+        } else if (token.startsWith("source:message:")) {
+          const mid = token.slice("source:message:".length).trim();
+          if (mid) forgetMessageIds.add(mid);
+        }
+      }
+      this.onForgetScrub({
+        sessionIds: forgetSessionIds,
+        messageIds: forgetMessageIds,
+        matchTokens: params.matchText?.trim() ? [params.matchText.trim(), ...(params.extraMatchTokens ?? [])] : (params.extraMatchTokens ?? []),
+      });
+    }
 
     // T5 Controlled audit.jsonl compaction rewrite (strip matching sensitive entries before appending public count-only audit)
     let scrubbedAuditEvents = 0;
@@ -502,6 +543,7 @@ export class ForgetAndBackupService {
     const preRestoreTraceTombstones = this.traceStore?.readTombstonesFromDisk() ?? [];
 
     // Restore SQLite + state.json + audit.jsonl + routines.json + identity/ + memory/ + work_artifacts/
+    this.onBeforeDatabaseSwap?.();
     this.db.replaceDatabaseFile(sqliteBackup);
     if (fs.existsSync(path.join(resolved, "state.json"))) {
       fs.copyFileSync(path.join(resolved, "state.json"), this.db.statePath);
@@ -686,6 +728,7 @@ export class ForgetAndBackupService {
     scrubbedFiles: number; scrubbedSnapshots: number; rebuiltIndexCount: number;
     scrubbedAuditEvents: number; tombstonedTraceBlobs: number; orphanedTracesAfterRestore: number;
   } {
+    this.onBeforeDatabaseSwap?.();
     this.workSessions?.bumpOwnerGeneration();
     this.db.reloadStateFromDisk({ preserveLocalDeviceIdentity: true });
     this.db.setState("restore_paused", "true");

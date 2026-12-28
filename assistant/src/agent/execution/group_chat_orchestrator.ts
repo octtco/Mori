@@ -115,30 +115,98 @@ export interface Scene {
   triggerId?: string; allowRestricted?: boolean;
 }
 
-export function buildBatonRequest(scene: Scene, context: { workspaceDir: string; identity?: string; profile: string; memory: string; output: number; window?: number },
-  signal: AbortSignal, traceId: string, baton?: GroupRelayMetadata | "director"): ModelStreamRequest {
+export interface PersonaMemoryBudgetRequest {
+  windowTokens: number;
+  baseInstructionTokens: number;
+  maxOutputTokens: number;
+  reservedHistoryTokens: number;
+}
+
+export type BatonContext =
+  | { kind: "director" }
+  | { kind: "alcor"; identity: string; profile: string; globalMemory: string }
+  | {
+      kind: "persona";
+      speakerId: string;
+      profile: string;
+      baton?: GroupRelayMetadata;
+      readMemory?: (budget: PersonaMemoryBudgetRequest) => string;
+    };
+
+export function buildBatonRequest(
+  scene: Scene,
+  context: { workspaceDir: string; output: number; window?: number; batonContext: BatonContext },
+  signal: AbortSignal,
+  traceId: string,
+): ModelStreamRequest {
   const { spec, session, members, history, triggerId } = scene;
   const binding = spec.modelBinding;
   if (binding.kind === "default_slot") throw new Error("Missing model.");
-  const director = baton === "director";
+  const { batonContext } = context;
+  const director = batonContext.kind === "director";
   const group = spec.mode === "group_chat";
-  const speaker = director ? "director" : baton?.speakerPersonaId ?? spec.personaId ?? undefined;
+  const baton = batonContext.kind === "persona" ? batonContext.baton : undefined;
+  const speaker = director ? "director" : batonContext.kind === "persona" ? batonContext.speakerId : undefined;
+  if (batonContext.kind === "persona" && baton && baton.speakerPersonaId !== batonContext.speakerId) {
+    throw new Error("Speaker identity mismatch.");
+  }
   const card = members.find(m => m.id === speaker);
   const roster = members.map(({ id, name }) => ({ id, name }));
-  const instructions = [
-    spec.scenePrompt,
-    director ? `你是群聊导演。成员 ${JSON.stringify(roster)}。仅返回 {"action":"speak","personaId":"成员ID"} 或 {"action":"stop"}。不要连续选择同一成员。`
-      : card ? `你是${card.name}。仅以自己的身份回答。\n${card.content}` : context.identity || "你是 Alcor，只进行对话。",
-    group && !director && "群聊成员：" + members.map(m => m.name).join("、"),
-    context.profile, context.memory,
-    !director && baton?.isBudgetLastBaton && "这是本轮最后一棒，请自然收尾，不再邀请他人接话。",
-    "仅输出文本，不调用工具。",
-  ].filter(Boolean).join("\n\n");
   const local = binding.kind === "local_preset";
   const window = local ? binding.contextWindowTokens : context.window ?? resolveContextWindow(binding.model);
   const maxOutputTokens = Math.min(director ? 128 : context.output, Math.floor(window / 3));
   const rows = projectSources(history, members, speaker);
   const counts = new Map(history.map(m => [m.id, local ? 0 : m.metadata.images?.length ?? 0]));
+
+  const roleHeader = director
+    ? `你是群聊导演。成员 ${JSON.stringify(roster)}。仅返回 {"action":"speak","personaId":"成员ID"} 或 {"action":"stop"}。不要连续选择同一成员。`
+    : batonContext.kind === "persona" && card
+      ? `你是${card.name}。仅以自己的身份回答。\n${card.content}`
+      : batonContext.kind === "alcor"
+        ? batonContext.identity || "你是 Alcor，只进行对话。"
+        : card ? `你是${card.name}。仅以自己的身份回答。\n${card.content}` : "你是 Alcor，只进行对话。";
+
+  const profileText = batonContext.kind === "director" ? "" : batonContext.profile;
+  const baseParts = [
+    spec.scenePrompt,
+    roleHeader,
+    group && !director && "群聊成员：" + members.map(m => m.name).join("、"),
+    profileText,
+  ].filter(Boolean);
+  const tailParts = [
+    !director && baton?.isBudgetLastBaton && "这是本轮最后一棒，请自然收尾，不再邀请他人接话。",
+    "仅输出文本，不调用工具。",
+  ].filter(Boolean);
+
+  let memoryText = "";
+  if (batonContext.kind === "alcor") {
+    memoryText = batonContext.globalMemory;
+  } else if (batonContext.kind === "persona" && batonContext.readMemory) {
+    const baseText = [...baseParts, ...tailParts].join("\n\n");
+    const rowCost = (r: Projection) => {
+      const images = r.sourceMessageIds.reduce((n, id) => n + (counts.get(id) ?? 0), 0);
+      return estimateTokens(r.content) + 8 + images * 1200;
+    };
+    // Reserve full cost of trigger row PLUS every in-turn baton generated after trigger so memory NEVER causes windowHistory overflow!
+    const triggerIdx = triggerId ? rows.findIndex((r) => r.sourceMessageIds.includes(triggerId)) : rows.length - 1;
+    const requiredTailRows = triggerIdx >= 0 ? rows.slice(triggerIdx) : rows.slice(-1);
+    const tailCost = requiredTailRows.reduce((sum, r) => sum + rowCost(r), 0);
+    const hintCost = (rows.at(-1)?.role !== "user" ? 20 : 0) + (requiredTailRows[0]?.role === "assistant" ? 20 : 0);
+    const reservedHistoryTokens = Math.max(tailCost + hintCost + 48, Math.min(512, Math.floor(window * 0.25)));
+    const candidate = batonContext.readMemory({
+      windowTokens: window,
+      baseInstructionTokens: estimateTokens(baseText) + 32,
+      maxOutputTokens,
+      reservedHistoryTokens,
+    });
+    if (candidate) {
+      const testInstructions = [...baseParts, candidate, ...tailParts].filter(Boolean).join("\n\n");
+      const totalWithCandidate = estimateTokens(testInstructions) + maxOutputTokens + 32 + tailCost + hintCost;
+      if (totalWithCandidate <= window) memoryText = candidate;
+    }
+  }
+
+  const instructions = [...baseParts, memoryText, ...tailParts].filter(Boolean).join("\n\n");
   const retained = windowHistory(rows, instructions, window, maxOutputTokens, triggerId, counts);
   const messages = attachImages(retained, history, context.workspaceDir, local);
   return {
@@ -259,6 +327,7 @@ export class GroupChatOrchestrator {
       relayId: "", speakerPersonaId: speaker, batonIndex: 0, maxBatons: 1, isBudgetLastBaton: true,
     });
     const supersededIds = this.db.supersedeMessagesFrom(id, target.id, "regenerate");
+    this.runtime.notifyMessagesSupersededSync(id, supersededIds);
     this.runtime.emit({ type: "messages.superseded", sessionId: id, messageIds: supersededIds });
     return { ...this.start(scene, traceId, undefined, [speaker], 1), supersededIds };
   }

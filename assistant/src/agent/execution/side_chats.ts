@@ -1,6 +1,7 @@
-import type { SideChatSpec, ModelRoleSlot, SideChatRecord, StoredDataClass } from "../../types.ts";
-import { resolveSideChatCapabilities, validateSideChatSpec } from "../cognition/side_chat_policy.ts";
-import { BindingError, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
+import { createHash } from "node:crypto";
+import type { SideChatSpec, ModelRoleSlot, SideChatRecord, StoredDataClass, SideChatPrivacyMode } from "../../types.ts";
+import { resolveSideChatCapabilities, validateSideChatSpec, validSideId } from "../cognition/side_chat_policy.ts";
+import { BindingError, checkBinding, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
 import { LocalModelStore } from "./local_models.ts";
 import { PersonaStore } from "./persona_store.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -67,6 +68,20 @@ type CreateSideChat = Partial<Omit<SideChatSpec, "version" | "modelBinding">> & 
 const editable = ["topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode"];
 const legacy = ["topic", "parentSessionId", "anchorMessageId"];
 const allowed = new Set([...legacy, ...editable, "modelSlot", "presetId", "mode", "privacyMode", "personaId", "participantPersonaIds"]);
+const pullGroupAllowed = new Set(["additionalPersonaIds", "topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode"]);
+
+export class PullGroupConflict extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PullGroupConflict";
+  }
+}
+
+export interface SideChatPersonaMemoryHooks {
+  onSessionDeleting?: (sessionId: string) => Promise<void> | undefined;
+  onSessionDeleted?: (sessionId: string) => void;
+  onPersonaDeletingSync?: (personaId: string) => void;
+}
 
 function validateForStorage(spec: SideChatSpec) {
   const validated = validateSideChatSpec(spec);
@@ -83,6 +98,8 @@ export class SideChatManager {
   private readonly inFlightDistills = new Map<string, Promise<SideChatRecord>>();
   private readonly pendingLlmTitles = new Map<string, PendingAutoTitle>();
   private readonly inFlightTitleTasks = new Map<string, Promise<SideChatRecord | null>>();
+  private readonly recentPulls = new Map<string, { expires: number; digest: string; sessionId: string }>();
+  private personaMemoryHooks?: SideChatPersonaMemoryHooks;
 
   constructor(
     private readonly db: KernelDatabase,
@@ -107,6 +124,15 @@ export class SideChatManager {
 
   public setTraceStore(traceStore: TraceStore): void {
     this.traceStore = traceStore;
+  }
+
+  public setPersonaMemoryHooks(hooks: SideChatPersonaMemoryHooks | undefined): void {
+    this.personaMemoryHooks = hooks;
+    this.personas.setOnBeforeDelete(hooks?.onPersonaDeletingSync);
+  }
+
+  public clearRecentPulls(): void {
+    this.recentPulls.clear();
   }
 
   private describe(id: string): Partial<SideChatRecord> {
@@ -152,14 +178,250 @@ export class SideChatManager {
     return parent;
   }
 
-  public capabilities(parentSessionId?: string) {
+  public capabilities(parentSessionId?: string, includeBatch2Features = false) {
     const parentId = this.resolveParent(parentSessionId).id;
     const models = this.gateway ? LiveSlotDescriptorRegistry.availableModels(this.gateway, parentId) : [];
-    return {
+    const base = {
       version: 2,
       cloud: { defaultSlot: "companion", models },
       local: { presetCount: this.presets.list().length, hostLabel: this.db.getLocalDeviceIdentity().label },
     };
+    return includeBatch2Features
+      ? { ...base, features: { pullGroup: true, personaMemory: true, personaRecents: true } }
+      : base;
+  }
+
+  public pullGroupFromDirect(
+    sourceSessionId: string,
+    input: Record<string, unknown>,
+    idempotencyKey?: string,
+  ): { sideChat: SideChatRecord; replayed: boolean } {
+    this.runtime.assertAcceptingTurns();
+    const trimmedSourceId = sourceSessionId.trim();
+    this.runtime.assertSessionAdmission(trimmedSourceId);
+    if (Object.keys(input).some((k) => !pullGroupAllowed.has(k))) {
+      throw new Error("Invalid pull-group field.");
+    }
+    const additionalRaw = input.additionalPersonaIds;
+    if (!Array.isArray(additionalRaw) || additionalRaw.length < 1 || additionalRaw.length > 3 || !additionalRaw.every(validSideId)) {
+      throw new Error("additionalPersonaIds must contain 1 to 3 valid persona IDs.");
+    }
+    const additionalPersonaIds = additionalRaw as string[];
+    if (new Set(additionalPersonaIds).size !== additionalPersonaIds.length) {
+      throw new Error("Duplicate additionalPersonaIds.");
+    }
+
+    const sourceSide = this.getSideChat(trimmedSourceId);
+    const sourceSession = this.db.getSession(trimmedSourceId);
+    if (!sourceSide || !sourceSession || sourceSession.status !== "active") {
+      throw new Error("Source side chat not found.");
+    }
+    const policy = resolveSideChatCapabilities(sourceSession);
+    if (policy.corrupt || !policy.spec || policy.spec.mode !== "chat_only" || !policy.spec.personaId) {
+      throw new Error("Source side chat must be an active 1v1 persona chat.");
+    }
+    if (additionalPersonaIds.includes(policy.spec.personaId)) {
+      throw new Error("additionalPersonaIds must not duplicate the source persona.");
+    }
+
+    const participantPersonaIds = [policy.spec.personaId, ...additionalPersonaIds];
+    if (input.topic !== undefined && typeof input.topic !== "string") throw new Error("Invalid topic.");
+    if (input.scenePrompt !== undefined && input.scenePrompt !== null && typeof input.scenePrompt !== "string") {
+      throw new Error("Invalid scenePrompt.");
+    }
+    if (input.includeUserProfile !== undefined && typeof input.includeUserProfile !== "boolean") {
+      throw new Error("Invalid includeUserProfile.");
+    }
+    if (input.maxAutoReplies !== undefined && (typeof input.maxAutoReplies !== "number" || !Number.isInteger(input.maxAutoReplies) || input.maxAutoReplies < 2 || input.maxAutoReplies > 6)) {
+      throw new Error("Invalid maxAutoReplies.");
+    }
+    if (input.directorMode !== undefined && input.directorMode !== "auto" && input.directorMode !== "deterministic") {
+      throw new Error("Invalid directorMode.");
+    }
+    if (idempotencyKey !== undefined && idempotencyKey.trim().length > 120) {
+      throw new Error("Idempotency-Key exceeds maximum length of 120 characters.");
+    }
+
+    const topicInput = typeof input.topic === "string" ? input.topic.trim() : "";
+    if (topicInput.length > 200) throw new Error("Invalid topic.");
+    const scenePrompt = typeof input.scenePrompt === "string" ? input.scenePrompt : undefined;
+    const includeUserProfile = input.includeUserProfile === true;
+    const maxAutoReplies = input.maxAutoReplies ?? 4;
+    const directorMode = (input.directorMode ?? "auto") as SideChatSpec["directorMode"];
+
+    if (!this.gateway) throw new BindingError("Model gateway unavailable.");
+    try {
+      checkBinding(this.db, this.gateway, trimmedSourceId, policy.spec);
+    } catch (err) {
+      if (err instanceof BindingError) throw new PullGroupConflict(err.message);
+      throw err;
+    }
+
+    const normalizedKey = idempotencyKey?.trim() || undefined;
+    const digest = normalizedKey
+      ? createHash("sha256").update(JSON.stringify({
+          sourceSessionId: trimmedSourceId,
+          participantPersonaIds,
+          topic: topicInput,
+          scenePrompt: scenePrompt ?? "",
+          includeUserProfile,
+          maxAutoReplies,
+          directorMode,
+        })).digest("hex")
+      : "";
+
+    const nowMs = Date.now();
+    for (const [k, v] of this.recentPulls) {
+      if (v.expires <= nowMs) this.recentPulls.delete(k);
+    }
+    const cacheKey = normalizedKey ? `${trimmedSourceId}:${normalizedKey}` : undefined;
+    if (cacheKey) {
+      const cached = this.recentPulls.get(cacheKey);
+      if (cached) {
+        if (cached.digest !== digest) throw new PullGroupConflict("Idempotency-Key reused with different pull-group parameters.");
+        const liveTarget = this.getSideChat(cached.sessionId);
+        if (liveTarget && !liveTarget.corrupt) return { sideChat: liveTarget, replayed: true };
+        this.recentPulls.delete(cacheKey);
+      }
+    }
+
+    const parent = this.resolveParent(sourceSide.parentSessionId);
+    const parentId = parent.id;
+    const topic = topicInput || DEFAULT_SIDE_CHAT_TOPIC;
+
+    const sideChat = this.db.raw.transaction(() => {
+      let modelBinding: SideChatSpec["modelBinding"];
+      const srcBinding = policy.spec!.modelBinding;
+      if (srcBinding.kind === "local_preset") {
+        const live = this.presets.get(srcBinding.presetId);
+        if (
+          live.runtime !== srcBinding.runtime
+          || live.baseUrl !== srcBinding.baseUrl
+          || live.resolvedHost !== srcBinding.resolvedHost
+          || live.port !== srcBinding.port
+          || live.model !== srcBinding.model
+          || live.contextWindowTokens !== srcBinding.contextWindowTokens
+        ) {
+          throw new PullGroupConflict("Local model binding changed.");
+        }
+        modelBinding = { ...live, kind: "local_preset" };
+      } else if (srcBinding.kind === "cloud_slot") {
+        const live = LiveSlotDescriptorRegistry.snapshot(this.gateway!, parentId, srcBinding.slot);
+        if (
+          live.provider !== srcBinding.provider
+          || live.model !== srcBinding.model
+          || live.protocol !== srcBinding.protocol
+          || live.normalizedBaseUrl !== srcBinding.normalizedBaseUrl
+          || live.companionProvider !== srcBinding.companionProvider
+        ) {
+          throw new PullGroupConflict("Cloud model binding changed.");
+        }
+        modelBinding = live;
+      } else {
+        throw new PullGroupConflict("Missing source model binding.");
+      }
+
+      const spec = validateForStorage({
+        version: 2,
+        mode: "group_chat",
+        privacyMode: policy.spec!.privacyMode,
+        modelBinding,
+        participantPersonaIds,
+        includeUserProfile,
+        ...(scenePrompt !== undefined ? { scenePrompt } : {}),
+        maxAutoReplies,
+        directorMode,
+      });
+      referencedPersonas(this.db, spec);
+
+      const session = this.db.createSession({
+        kind: "bot",
+        channel: "web_sidechat",
+        title: topic.slice(0, 80),
+        dataClass: spec.privacyMode === "local_only" ? "restricted" : parent.dataClass,
+        taskSpecJson: JSON.stringify({ sideChat: spec }),
+      });
+      if (modelBinding.kind === "cloud_slot") {
+        LiveSlotDescriptorRegistry.snapshot(this.gateway!, session.id, modelBinding.slot);
+        this.db.lockSessionModel(session.id, modelBinding.slot, modelBinding.provider, modelBinding.model);
+      } else {
+        this.db.lockSessionModel(session.id, "companion", "local_preset", modelBinding.model);
+      }
+      const now = new Date().toISOString();
+      this.db.raw.query("INSERT INTO side_chats (session_id, parent_session_id, anchor_message_id, topic, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(session.id, parentId, null, topic, now, now);
+      return this.getSideChat(session.id)!;
+    }).immediate();
+
+    this.runtime.emit({ type: "side_chat.updated", sideChat });
+    if (cacheKey) {
+      if (this.recentPulls.size >= 128) this.recentPulls.delete(this.recentPulls.keys().next().value!);
+      this.recentPulls.set(cacheKey, { expires: nowMs + 60_000, digest, sessionId: sideChat.sessionId });
+    }
+    return { sideChat, replayed: false };
+  }
+
+  public listRecentPersonaIds(params: { privacyMode: SideChatPrivacyMode; parentSessionId?: string }): string[] {
+    const parentId = params.parentSessionId !== undefined ? this.resolveParent(params.parentSessionId).id : undefined;
+    const validIds = new Set(this.personas.list().map((p) => p.id));
+    if (validIds.size === 0) return [];
+
+    const sideRows = parentId
+      ? this.db.raw.query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE parent_session_id = ?").all(parentId)
+      : this.db.raw.query<{ session_id: string }, []>("SELECT session_id FROM side_chats").all();
+
+    const sessionMembers = new Map<string, { allowed: Set<string>; defaultSpeaker: string | null }>();
+    for (const { session_id: sid } of sideRows) {
+      const session = this.db.getSession(sid);
+      if (!session || session.status !== "active") continue;
+      const policy = resolveSideChatCapabilities(session);
+      if (policy.corrupt || !policy.spec) continue;
+      if (policy.spec.privacyMode !== params.privacyMode) continue;
+      const spec = policy.spec;
+      if (spec.mode === "chat_only" && spec.personaId && validIds.has(spec.personaId)) {
+        sessionMembers.set(sid, { allowed: new Set([spec.personaId]), defaultSpeaker: spec.personaId });
+      } else if (spec.mode === "group_chat" && spec.participantPersonaIds?.length) {
+        const allowed = new Set(spec.participantPersonaIds.filter((id) => validIds.has(id)));
+        if (allowed.size > 0) sessionMembers.set(sid, { allowed, defaultSpeaker: null });
+      }
+    }
+    if (sessionMembers.size === 0) return [];
+
+    // Filter superseded/truncated/empty rows directly in SQL and aggregate MAX(created_at, rowid) per (session_id, speaker)!
+    const sids = Array.from(sessionMembers.keys());
+    const ph = sids.map(() => "?").join(", ");
+    const rows = this.db.raw.query<{ session_id: string; speaker_id: string | null; max_created_at: string; max_rowid: number }, string[]>(
+      `SELECT
+         session_id,
+         COALESCE(json_extract(metadata_json, '$.speakerPersonaId'), json_extract(metadata_json, '$.groupRelay.speakerPersonaId')) AS speaker_id,
+         MAX(created_at) AS max_created_at,
+         MAX(rowid) AS max_rowid
+       FROM messages
+       WHERE session_id IN (${ph})
+         AND role = 'assistant'
+         AND status = 'committed'
+         AND trim(content) != ''
+         AND json_valid(metadata_json)
+         AND COALESCE(json_extract(metadata_json, '$.superseded'), 0) != 1
+         AND COALESCE(json_extract(metadata_json, '$.truncated'), 0) != 1
+       GROUP BY session_id, speaker_id`,
+    ).all(...sids);
+
+    const latestByPersona = new Map<string, { createdAt: string; rowid: number }>();
+    for (const row of rows) {
+      const info = sessionMembers.get(row.session_id);
+      if (!info) continue;
+      const speakerId = row.speaker_id ?? info.defaultSpeaker;
+      if (!speakerId || !info.allowed.has(speakerId)) continue;
+      const prev = latestByPersona.get(speakerId);
+      if (!prev || row.max_created_at > prev.createdAt || (row.max_created_at === prev.createdAt && row.max_rowid > prev.rowid)) {
+        latestByPersona.set(speakerId, { createdAt: row.max_created_at, rowid: row.max_rowid });
+      }
+    }
+
+    return Array.from(latestByPersona.entries())
+      .sort((a, b) => b[1].createdAt.localeCompare(a[1].createdAt) || (b[1].rowid - a[1].rowid) || a[0].localeCompare(b[0]))
+      .map(([id]) => id);
   }
 
   private createSpec(input: CreateSideChat, parentId: string): SideChatSpec | undefined {
@@ -248,8 +510,25 @@ export class SideChatManager {
     }
 
     const idle = this.runtime.closeSession(trimmed);
-    const tasks = [idle, this.inFlightTitleTasks.get(trimmed), this.inFlightDistills.get(trimmed)].filter(Boolean);
-    return tasks.length ? Promise.allSettled(tasks).then(() => this.remove(side)) : this.remove(side);
+    let memoryCleanup: Promise<void> | undefined;
+    try {
+      memoryCleanup = this.personaMemoryHooks?.onSessionDeleting?.(trimmed);
+    } catch (err) {
+      this.runtime.forgetSession(trimmed);
+      throw err;
+    }
+    const backgroundTasks = [idle, this.inFlightTitleTasks.get(trimmed), this.inFlightDistills.get(trimmed)].filter(Boolean);
+    if (!memoryCleanup && backgroundTasks.length === 0) return this.remove(side);
+    return (async () => {
+      try {
+        if (backgroundTasks.length > 0) await Promise.allSettled(backgroundTasks);
+        if (memoryCleanup) await memoryCleanup;
+      } catch (err) {
+        this.runtime.forgetSession(trimmed);
+        throw err;
+      }
+      return this.remove(side);
+    })();
   }
 
   private remove(side: SideChatRecord) {
@@ -257,16 +536,24 @@ export class SideChatManager {
     this.pendingLlmTitles.delete(side.sessionId);
     this.inFlightTitleTasks.delete(side.sessionId);
     this.inFlightDistills.delete(side.sessionId);
+    for (const [key, entry] of this.recentPulls) {
+      if (entry.sessionId === side.sessionId || key.startsWith(`${side.sessionId}:`)) {
+        this.recentPulls.delete(key);
+      }
+    }
 
     const objectId = `side:${side.sessionId}`;
-    this.db.raw.transaction(() => {
-      this.db.raw.query("DELETE FROM learning_outbox WHERE session_id = ?").run(side.sessionId);
-      this.db.raw.query("DELETE FROM object_registry WHERE object_id = ? OR (kind = 'side_chat' AND stable_key IN (?, ?))").run(objectId, side.sessionId, objectId);
-      this.db.raw.query("DELETE FROM side_chats WHERE session_id = ?").run(side.sessionId);
-      this.db.raw.query("DELETE FROM sessions WHERE id = ?").run(side.sessionId);
-    })();
-
-    this.runtime.forgetSession(side.sessionId);
+    try {
+      this.db.raw.transaction(() => {
+        this.db.raw.query("DELETE FROM learning_outbox WHERE session_id = ?").run(side.sessionId);
+        this.db.raw.query("DELETE FROM object_registry WHERE object_id = ? OR (kind = 'side_chat' AND stable_key IN (?, ?))").run(objectId, side.sessionId, objectId);
+        this.db.raw.query("DELETE FROM side_chats WHERE session_id = ?").run(side.sessionId);
+        this.db.raw.query("DELETE FROM sessions WHERE id = ?").run(side.sessionId);
+      })();
+    } finally {
+      this.personaMemoryHooks?.onSessionDeleted?.(side.sessionId);
+      this.runtime.forgetSession(side.sessionId);
+    }
     this.runtime.emit({
       type: "side_chat.deleted",
       sessionId: side.sessionId,
