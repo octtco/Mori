@@ -16,7 +16,7 @@ import { DreamingAuditAgent } from "./agent/orchestration/dreaming_auditor.ts";
 import { DreamingService, type DreamGitDiffSummary, type DreamRunResult } from "./agent/orchestration/dreaming_service.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
-import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
+import { AssistantBackupService, ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
 import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
@@ -84,7 +84,7 @@ import { recoverOrphanedAcpRuns } from "./agent/observability/acp_frame_recorder
 import { redactSecretString } from "./agent/observability/redaction.ts";
 import { getCurrentTraceContext } from "./agent/observability/trace_context.ts";
 import { TraceQueryService } from "./agent/observability/trace_queries.ts";
-import { cleanupExpiredToolSpills, TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
+import { cleanupExpiredToolReplays, cleanupExpiredToolSpills, TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
 import { createSpillReadTool } from "./agent/tools/spill_read.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
 import { createLocalExecTool } from "./agent/tools/local_exec.ts";
@@ -154,6 +154,7 @@ export interface MaintenanceTickReport {
   traceGcDeletedRuns: number;
   traceGcDeletedBlobs: number;
   traceGcDeletedRunFiles: number;
+  expiredReplaysDeleted?: number;
   expiredSpillsDeleted?: number;
   expiredSpillsReclaimedBytes?: number;
   dreamTriggered?: boolean;
@@ -279,7 +280,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     label: overrides.deviceIdentity?.label ?? env.ASSISTANT_DEVICE_NAME?.trim(),
     platform: overrides.deviceIdentity?.platform,
   });
-  const backupService = new BackupService(db, config.maxBackups);
+  const backupService = new AssistantBackupService(db, config.maxBackups);
   const interrupted = db.raw.query<{ id: string }, []>("SELECT id FROM sessions WHERE kind='work' AND status='active'").all();
   const recoveryReport = runStartupRecovery(db);
   const credBroker = new CredentialBroker(env, { store: overrides.secretStore, dataDir: config.dataDir });
@@ -1606,8 +1607,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       const spillCleanup = cleanupExpiredToolSpills(config.dataDir, 7 * 86_400_000, { nowMs });
       report.expiredSpillsDeleted = spillCleanup.deletedFiles;
       report.expiredSpillsReclaimedBytes = spillCleanup.reclaimedBytes;
+      report.expiredReplaysDeleted = cleanupExpiredToolReplays(config.dataDir, 7 * 86_400_000, { nowMs }).deletedFiles;
     } catch (err) {
-      console.error(`[personal-agent] Expired tool spill cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[personal-agent] Expired tool file cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // A2: Proactively enforce 7-day / max-10 retention pruning for parked `needs_attention` evolution worktrees.

@@ -393,6 +393,8 @@ export interface ToolSpillCleanupReport {
   reclaimedBytes: number;
 }
 
+export { cleanupExpiredToolReplays } from "../core/tool_replay_store.ts";
+
 const MANAGED_SPILL_FILE_RE = /^spl_[a-zA-Z0-9_-]+\.(?:txt|meta\.json)$/;
 
 /**

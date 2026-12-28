@@ -873,7 +873,7 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
   const supersededIds = start ? db.supersedeMessagesFrom(sessionId, start.id, b.action) : [];
   if (supersededIds.length) {
     expireSupersededApprovals(deps, sessionId, supersededIds);
-    deps.personaMemory?.onMessagesSupersededSync(sessionId, supersededIds);
+    runtime.notifyMessagesSupersededSync(sessionId, supersededIds);
   }
   // A09: On retry/regenerate, `messages[trigger]` becomes the latest user turn again and must not remain folded inside a compression block.
   const invalidationIds = edit

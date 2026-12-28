@@ -141,7 +141,11 @@ test("replays native tool pairs and clears older outputs after Prompt Cache cool
   expect(trace[0]!.argsPreview).toHaveLength(240);
   expect(trace[0]!.errorText).toHaveLength(400);
   const outputPreview = trace[1]!.outputPreview!;
-  expect(outputPreview).toHaveLength(1_500);
+  expect(outputPreview.length).toBeLessThanOrEqual(1_500);
+  expect(outputPreview).toContain("仅历史预览截断");
+  const wire = requests.at(-1)!.items!.filter(item => item.type === "function_call_output");
+  const replayPath = path.join(app.db.dataDir, "tool_replay", trace[1]!.replayId + ".txt");
+  expect(fs.readFileSync(replayPath, "utf8")).toBe(wire[1]!.output);
   expect(outputPreview).toContain(firstOutput);
 
   setResponse(() => []);
@@ -152,7 +156,8 @@ test("replays native tool pairs and clears older outputs after Prompt Cache cool
   expect(calls.map(({ name }) => name)).toEqual(["web_fetch", "web_fetch"]);
   expect(calls[0]!.callId).toBe("fc_bad_id");
   expect(calls[1]!.callId).toBe("first");
-  expect(outputs[1]!.output).toBe(outputPreview);
+  expect(outputs.map(item => item.output)).toEqual(wire.map(item => item.output));
+  expect(app.runtime.getLastPrefixCacheCheck(session.id)).toMatchObject({ driftReason: "none", commonPrefixRatio: 1 });
 
   setResponse((request) => hasToolOutput(request) ? [] : [call("web_fetch", { url: nextUrl }, calls[0]!.callId)]);
   for (let i = 0; i < 6; i += 1) {
@@ -174,7 +179,9 @@ test("replays native tool pairs and clears older outputs after Prompt Cache cool
   await send("public").completion;
   const replay = requests.at(-1)!.items!;
   const replayOutputs = replay.filter((item) => item.type === "function_call_output");
-  expect(replayOutputs[1]!.output).toBe("[tool output cleared; status=completed]");
+  expect(replayOutputs[1]!.output).toContain("tool output cleared from history");
+  expect(replayOutputs[1]!.output).toContain(`status=completed; originalOutputChars=${wire[1]!.output.length}`);
+  expect(fs.existsSync(replayPath)).toBeFalse();
   for (const { output } of replayOutputs.slice(-4)) expect(output).toContain(nextOutput);
 });
 

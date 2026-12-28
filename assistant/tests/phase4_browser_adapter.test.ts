@@ -706,7 +706,12 @@ describe("Gateway → executor → approval continuation", () => {
     const parsed = JSON.parse(output.output);
     expect(parsed._meter).toContain("[meter]");
     expect(parsed.data.text).toStartWith("actual post");
-    expect(JSON.parse(traces[0]!.outputPreview!)).toMatchObject({ previewOmitted: true, _untrusted_data: true });
+    expect(traces[0]!.outputPreview!.length).toBeLessThanOrEqual(1_500);
+    expect(JSON.parse(traces[0]!.outputPreview!)).toMatchObject({
+      previewOmitted: true, omittedFromHistoryReplayOnly: true, _untrusted_data: true,
+      action: "navigate", status: "completed", pageLabel: "p1", returnedChars: parsed.data.text.length,
+    });
+    expect(fs.readFileSync(path.join(db.dataDir, "tool_replay", traces[0]!.replayId + ".txt"), "utf8")).toBe(output.output);
     expect(summarizeToolStart("browser_read", { action: "navigate", url: page.url + "?token=private" })).not.toContain("private");
   });
 

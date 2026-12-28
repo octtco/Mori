@@ -14,6 +14,7 @@ import { buildTraceCarrier, getCurrentTraceContext, newSpanId, runWithTraceConte
 import type { TraceStore } from "../observability/trace_store.ts";
 import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
 import { toolTaskContext, type ToolTurnSource } from "./permission_policy.ts";
+import { writeToolReplay } from "./tool_replay_store.ts";
 import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
 export const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
@@ -195,9 +196,49 @@ function formatSafeDisplayUrl(rawUrl: unknown): string | null {
   const parsed = URL.parse(trimmed);
   if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) return null;
   const host = parsed.hostname.replace(/^\[|\]$|\.$/g, "").toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || (isIP(host) !== 0 && isPrivateOrLocalIp(host))) return null;
+  const local = isIP(host)
+    ? isPrivateOrLocalIp(host)
+    : !host.includes(".") || /\.(localhost|local|internal)$/.test(host) || host === "localhost.localdomain";
+  if (local) return null;
   // Strip query string and fragment so share/session/OAuth tokens are never echoed into user chat history.
   return `${parsed.origin}${parsed.pathname}`;
+}
+
+const PREVIEW_LIMIT = 1_500;
+
+function browserReceipt(ex: ToolExecutionRecord, action: unknown, outputChars: number): string {
+  const result = (ex.result ?? {}) as Record<string, unknown>;
+  const safeField = (value: unknown, limit: number) => {
+    if (typeof value !== "string" || detectInlineSecretPattern([value])) return;
+    return value.replace(/\p{Cc}/gu, " ").trim().slice(0, limit).toWellFormed() || undefined;
+  };
+  const url = formatSafeDisplayUrl(result.url);
+  const body = action === "snapshot" || !result.text ? result.snapshot : result.text;
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const returnedChars = count(result.returnedChars) ?? (typeof body === "string" ? body.length : outputChars);
+  const success = ex.status === "completed";
+  const note = success
+    ? `原轮已成功向模型返回内容（${returnedChars} 字符）。仅历史预览省略正文，不代表原轮读取失败或未读。可重新 extract 或 snapshot 核对。`
+    : `原轮工具状态为 ${ex.status}，仅历史预览省略了返回详情。`;
+  return JSON.stringify({
+    _untrusted_data: true, status: ex.status, action: safeField(action, 32),
+    previewOmitted: true, omittedFromHistoryReplayOnly: true,
+    pageLabel: safeField(result.pageLabel, 40),
+    url: url && url.length <= 500 && !detectInlineSecretPattern([url]) ? url : undefined,
+    title: safeField(result.title, 120), returnedChars,
+    totalChars: count(result.totalChars),
+    hasMore: typeof result.hasMore === "boolean" ? result.hasMore : undefined, note,
+  });
+}
+
+function outputReceipt(text: string, spillId: string | null): string {
+  const safe = text.toWellFormed();
+  if (detectInlineSecretPattern([safe])) return "[redacted secret]";
+  if (safe.length <= PREVIEW_LIMIT) return safe;
+  const suffix = spillId
+    ? `\n[原输出共 ${safe.length} 字符，原轮已返回头尾和句柄。可用 spill_read 分段核对，spillId="${spillId}"]`
+    : `\n[原轮已向模型完整返回 ${safe.length} 字符，仅历史预览截断，不代表原轮返回缺失。]`;
+  return safe.slice(0, PREVIEW_LIMIT - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
 }
 
 export function formatBrowserHandOffNotice(
@@ -277,7 +318,7 @@ export async function executeToolBatch(params: {
   emit: (event: RuntimeEvent) => void; items: ModelConversationItem[];
   executedTools: ToolExecutionRecord[]; turnApprovals: ApprovalRequestRecord[]; turnToolTrace: PersistedToolTraceEntry[];
   traceStore?: TraceStore; traceId?: string; parentSpanId?: string;
-  assistantStepText?: string; toolCallRepeatCounts?: Map<string, ToolRepeatTrackerEntry>;
+  assistantStepText?: string; stepTextEnd?: number; toolCallRepeatCounts?: Map<string, ToolRepeatTrackerEntry>;
 }): Promise<void> {
   const { db, toolGateway, rwLock, session, assistantMessageId, scope, responseDataClass, signal, emit, traceStore } = params;
   const activeTrace = getCurrentTraceContext();
@@ -450,16 +491,11 @@ export async function executeToolBatch(params: {
               ? "前置外部操作结果未核实（unknown），本批后续工具已截停。"
               : "前置工具等待用户审批，本批后续工具未执行。";
         }
-        // Historical replay uses a 1500-character preview. Do not store half a JSON document.
-        const preview = browser && outcome.outputText.length > 1500
-          ? JSON.stringify({ _untrusted_data: true, status: ex.status, action: parsedArgs.action, previewOmitted: true,
-            pageLabel: (ex.result as { pageLabel?: string } | null)?.pageLabel, hint: "按需重新 extract 或 snapshot。" })
-          : outcome.outputText;
         const traceClass = resolveEffectiveDataClass([responseDataClass, ex.dataClass]) as StoredDataClass;
         res.trace = {
           ...traceCall, status: ex.status, dataClass: traceClass,
           ...(resolvedName === "workspace_write" && ex.status === "completed" && parsedArgs.action !== "delete" && typeof parsedArgs.path === "string"
-            ? { workspacePath: toolTracePreview(parsedArgs.path, 1024) } : {}), outputPreview: toolTracePreview(preview, 1_500),
+            ? { workspacePath: toolTracePreview(parsedArgs.path, 1024) } : {}),
           errorText: ex.errorText ? toolTracePreview(ex.errorText, 400) : undefined, approvalId: outcome.approval?.id,
         };
         emit({ type: "tool.completed", ...activity, status: ex.status, detail: ex.errorText ?? outcome.approval?.title, approval: outcome.approval });
@@ -476,7 +512,10 @@ export async function executeToolBatch(params: {
         if (spilled.spillId && traceStore && traceId && toolSpanId) {
           traceStore.addRef(traceId, toolSpanId, "tool_spill", spilled.spillId);
         }
-        setOutput(spilled.text);
+        res.trace.outputPreview = browser && !hide && outcome.outputText.length > PREVIEW_LIMIT
+          ? browserReceipt(ex, parsedArgs.action, outcome.outputText.length)
+          : outputReceipt(hide ? spilled.text : outcome.outputText, spilled.spillId);
+        setOutput(spilled.text.toWellFormed());
         const spanStatus = ex.status === "failed" || ex.status === "rejected" || ex.status === "unknown" ? "error" : "ok";
         finishToolSpan(
           spanStatus,
@@ -574,5 +613,23 @@ export async function executeToolBatch(params: {
       try { last.output = JSON.stringify({ ...JSON.parse(last.output), _meter: meter }); }
       catch { last.output += `\n${meter}`; }
     } else last.output += `\n${meter}`;
+  }
+
+  // Finalize only admitted outputs, after the last wire mutation (including the step meter).
+  const first = results.find((r) => r?.trace)?.trace;
+  if (first && params.assistantStepText?.trim() && params.stepTextEnd !== undefined) {
+    first.stepTextRange = [params.stepTextEnd - params.assistantStepText.length, params.stepTextEnd];
+  }
+  for (const result of results) {
+    if (!result?.trace || !result.output) continue;
+    const { trace, output } = result;
+    if (stepCalls.length > 1) trace.batchStep = params.stepIndex;
+    const wire = output.output;
+    trace.outputChars = wire.length;
+    if (wire === trace.outputPreview || (scope === "public_only" && trace.dataClass !== "public")) continue;
+    trace.replayId = writeToolReplay(db.dataDir, {
+      sessionId: session.id, messageId: assistantMessageId, callId: trace.callId,
+      toolName: trace.toolName, dataClass: trace.dataClass ?? responseDataClass,
+    }, wire);
   }
 }

@@ -81,6 +81,8 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   ".password-store",
   ".alcor-undo",
   "persona_memory",
+  "tool_replay",
+  "tool_spills",
 ]);
 
 const SENSITIVE_SUBPATH_RES: readonly RegExp[] = [

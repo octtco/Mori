@@ -8,12 +8,13 @@ import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/t
 import type {
   ChannelDataScope, ContextManifest, ContextManifestDynamicBlock, ContextManifestMemoryCandidate,
   ContextManifestRuleCandidate, MessageImageAttachment, MessageRecord, ModelConversationItem, ModelInputMessage,
-  SessionRecord, StoredDataClass, SupportedImageMime, ToolDescriptor, TraceBlobSourceRef, WireImagePart,
+  PersistedToolTraceEntry, SessionRecord, StoredDataClass, SupportedImageMime, ToolDescriptor, TraceBlobSourceRef, WireImagePart,
 } from "../../types.ts";
 import type { ContextContributor } from "../extensions/types.ts";
 import { INLINE_CARDS_PROMPT_SECTION, projectAssistantContentForHistory } from "../cards/inline_cards_service.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
 import { applyTurnContextEnvelope, estimateTokens, formatLocalTimestamp, formatUserMessageEnvelope, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+import { readToolReplay, removeToolReplay } from "./tool_replay_store.ts";
 import type { ContextWorkingState } from "./segmented_context.ts";
 
 // --- Image Attachment Storage & Validation ---
@@ -1104,6 +1105,15 @@ function formatHistoryMessageContent(msg: ContextMessage, options: { annotateUse
   return `[系统记录 · ${ts} · id=${msg.id} · 来源=${source}${suffix}]\n${content}`;
 }
 
+export function clearedToolOutput(entry: PersistedToolTraceEntry): string {
+  const error = entry.errorText ? `; error=${entry.errorText.slice(0, 200)}` : "";
+  if (entry.outputChars === undefined) return `[tool output cleared; status=${entry.status}${error}]`;
+  const note = entry.status === "completed" && entry.outputChars > 0
+    ? "original turn received tool output; this is not an empty or failed read"
+    : "only the historical output was removed";
+  return `[tool output cleared from history for context budget; tool=${entry.toolName}; status=${entry.status}; originalOutputChars=${entry.outputChars}; ${note}${error}]`;
+}
+
 export function buildConversationItems(params: {
   db: KernelDatabase; toolGateway?: KernelToolGateway; session: SessionRecord; history: ContextMessage[];
   scope: ChannelDataScope; availableTools: ReadonlySet<string>; itemMessageIds: Map<ModelConversationItem, string>;
@@ -1120,6 +1130,8 @@ export function buildConversationItems(params: {
       })
     : []);
 
+  const clearable = (name: string) => !EXCLUDE_CLEAR_TOOLS.has(name) && !EXCLUDE_CLEAR_TOOLS.has(toolGateway?.resolveToolName(name) ?? name);
+
   // Monotonic Prompt-Cache-safe tool output clearing watermark: only advance when cache is cold (>15m) with >=4k clearable chars, or hot savings >= ~10k tokens.
   const traceMsgIndices = traces.flatMap((t, i) => (t.length ? [i] : []));
   let cutoffIdx = session.toolClearCutoffMessageId ? history.findIndex((m) => m.id === session.toolClearCutoffMessageId) : -1;
@@ -1130,36 +1142,56 @@ export function buildConversationItems(params: {
     let clearableChars = 0;
     for (let i = cutoffIdx + 1; i <= eligibleIdx; i += 1) {
       for (const e of traces[i]!) {
-        const res = toolGateway?.resolveToolName(e.toolName) ?? e.toolName;
-        if (!EXCLUDE_CLEAR_TOOLS.has(e.toolName) && !EXCLUDE_CLEAR_TOOLS.has(res)) clearableChars += (e.outputPreview || e.errorText || "").length;
+        if (clearable(e.toolName)) clearableChars += e.outputChars ?? (e.outputPreview || e.errorText || "").length;
       }
     }
     if ((cold && clearableChars >= TOOL_CLEAR_COLD_THRESHOLD_CHARS) || clearableChars >= TOOL_CLEAR_HOT_THRESHOLD_CHARS) {
+      db.updateSessionToolClearState(session.id, { cutoffMessageId: history[eligibleIdx]!.id });
+      for (let i = cutoffIdx + 1; i <= eligibleIdx; i++) {
+        for (const e of history[i]!.metadata.toolTrace ?? []) {
+          if (e.replayId && clearable(e.toolName)) removeToolReplay(db.dataDir, e.replayId);
+        }
+      }
       cutoffIdx = eligibleIdx;
-      db.updateSessionToolClearState(session.id, { cutoffMessageId: history[cutoffIdx]!.id });
     }
   }
 
   const usedCallIds = new Set<string>(), items: ModelConversationItem[] = [];
   for (const [msgIdx, msg] of history.entries()) {
     const start = items.length, pastWatermark = msgIdx <= cutoffIdx;
-    for (const e of traces[msgIdx]!) {
-      // Preserve canonical original callId on replay; only disambiguate on actual collision (Prompt-Cache stability!).
+    const entries = traces[msgIdx]!;
+    const outputs: ModelConversationItem[] = [];
+    let contentStart = 0;
+    for (const [index, e] of entries.entries()) {
       const callId = reserveToolCallId(e.callId, usedCallIds);
       const dataClass = e.dataClass ?? msg.dataClass;
-      const res = toolGateway?.resolveToolName(e.toolName) ?? e.toolName;
-      const clear = pastWatermark && !EXCLUDE_CLEAR_TOOLS.has(e.toolName) && !EXCLUDE_CLEAR_TOOLS.has(res);
-      const output = clear
-        ? `[tool output cleared; status=${e.status}${e.errorText ? `; error=${e.errorText.slice(0, 200)}` : ""}]`
-        : (e.outputPreview && e.outputPreview.length > 0 ? e.outputPreview : (e.errorText || `[tool status=${e.status}]`));
-      items.push(
-        { type: "function_call", callId, name: e.toolName, argumentsJson: traceArguments(e.argumentsJson ?? e.argsPreview), vendorExtra: e.vendorExtra, dataClass },
-        { type: "function_call_output", callId, output, dataClass },
-      );
+      const clear = pastWatermark && clearable(e.toolName);
+      const output = clear ? clearedToolOutput(e)
+        : readToolReplay(db.dataDir, session.id, msg.id, e, dataClass, scope)
+          ?? (e.outputPreview || e.errorText || `[tool status=${e.status}]`);
+      if (e.stepTextRange && msg.role === "assistant") {
+        const [from, to] = e.stepTextRange;
+        if (from >= contentStart && to > contentStart && to <= msg.content.length) {
+          const rawSlice = contentStart > 0
+            ? msg.content.slice(contentStart, to).replace(/^\n{1,2}/, "")
+            : msg.content.slice(0, to);
+          const content = projectAssistantContentForHistory(rawSlice);
+          if (content) items.push({ type: "message", role: "assistant", content, dataClass: msg.dataClass, messageId: msg.id });
+          contentStart = to;
+        }
+      }
+      items.push({ type: "function_call", callId, name: e.toolName, argumentsJson: traceArguments(e.argumentsJson ?? e.argsPreview), vendorExtra: e.vendorExtra, dataClass });
+      outputs.push({ type: "function_call_output", callId, output, dataClass });
+      // Match executeToolBatch's calls-first order. Old ungrouped traces remain pairs.
+      if (e.batchStep === undefined || e.batchStep !== entries[index + 1]?.batchStep) {
+        items.push(...outputs);
+        outputs.length = 0;
+      }
     }
-    if (msg.content !== "") {
+    const remaining = contentStart ? msg.content.slice(contentStart).replace(/^\n{1,2}/, "") : msg.content;
+    if (remaining !== "") {
       const annotateUserMessages = session.kind === "bot" && scope !== "public_only";
-      let content = formatHistoryMessageContent(msg, { annotateUserMessages });
+      let content = formatHistoryMessageContent(contentStart ? { ...msg, content: remaining } : msg, { annotateUserMessages });
       let itemDataClass: StoredDataClass = msg.dataClass;
       // Append-only cross-turn prefix preservation: replay prior turns' clean dynamic turnContextSnapshot verbatim
       // at its original chronological position until anchor rollover/compaction (skipping revoked/restricted snapshots).

@@ -37,6 +37,7 @@ import {
   resolveContextWindow, withTurnContext, type CompactionEvent,
 } from "./rolling_context.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
+import { removeToolReplay } from "./tool_replay_store.ts";
 import { buildToolFactCard, executeToolBatch, formatBrowserHandOffNotice, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";
@@ -806,6 +807,13 @@ export class AssistantRuntime {
   }
 
   public notifyMessagesSupersededSync(sessionId: string, supersededIds: readonly string[]): void {
+    for (const id of supersededIds) {
+      const msg = this.db.getMessage(id);
+      if (msg?.sessionId !== sessionId || msg.role !== "assistant") continue;
+      for (const trace of msg.metadata.toolTrace ?? []) {
+        if (trace.replayId) removeToolReplay(this.db.dataDir, trace.replayId);
+      }
+    }
     if (supersededIds.length > 0) this.opts.onMessagesSupersededSync?.(sessionId, supersededIds);
   }
 
@@ -1655,7 +1663,7 @@ export class AssistantRuntime {
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
           interactive: session.kind === "bot", signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
           traceStore: opts.traceStore, traceId, parentSpanId: turnSpanId,
-          assistantStepText: stepText, toolCallRepeatCounts,
+          assistantStepText: stepText, stepTextEnd: accumulated.length, toolCallRepeatCounts,
         });
         if (accumulated.length > 0) needsStepTextSeparator = true;
         const nextDc = resolveEffectiveDataClass([responseDataClass, ...executedTools.slice(beforeTools).map((e) => e.dataClass)]) as StoredDataClass;
@@ -1959,6 +1967,12 @@ export class AssistantRuntime {
       opts.traceStore?.flush();
       return { assistantMessage, toolExecutions: executedTools, factCard, aborted: false, error: errorText, traceId };
     } finally {
+      // A failed message update must not leave detached local outputs.
+      if (assistantMessage.status === "streaming") {
+        for (const trace of turnToolTrace) {
+          if (trace.replayId) removeToolReplay(this.db.dataDir, trace.replayId);
+        }
+      }
       opts.toolGateway?.clearTurn(session.id, assistantMessage.id);
       if (assistantMessage.status !== "committed") opts.toolGateway?.clearTurn(session.id);
       if (this.activeControllers.get(session.id) === controller) {

@@ -167,6 +167,7 @@ export const SYNC_DOMAIN_POLICY: Readonly<Record<string, SyncEntityClass>> = {
   "budget_ledger": "device_local_only",
   "learning_outbox": "device_local_only",
   "tool_spills": "device_local_only",
+  "tool_replay": "device_local_only",
   "keychain_secrets": "device_local_only",
   "local_device_identity": "device_local_only",
 } as const;
@@ -735,6 +736,8 @@ export interface ActiveTurnSnapshot {
 export interface PersistedToolTraceEntry {
   callId: string; toolName: string; argsPreview: string; argumentsJson?: string; status: string;
   outputPreview?: string; errorText?: string; approvalId?: string; dataClass?: StoredDataClass;
+  replayId?: string; outputChars?: number;
+  batchStep?: number; stepTextRange?: [number, number];
   vendorExtra?: Record<string, unknown>; admission?: "parallel" | "exclusive";
 }
 

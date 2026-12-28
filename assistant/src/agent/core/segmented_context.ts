@@ -4,6 +4,7 @@ import { detectInlineSecretPattern, resolveEffectiveDataClass, toStoredDataClass
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { DataClass, MessageRecord, MessageRole, StoredDataClass } from "../../types.ts";
 import { redactSecretString } from "../observability/redaction.ts";
+import { clearedToolOutput, EXCLUDE_CLEAR_TOOLS } from "./context_builder.ts";
 import { estimateTokens } from "./rolling_context.ts";
 
 // --- Constants & Limits ---
@@ -274,12 +275,22 @@ function redactPreview(text: string, maxChars = PREVIEW_MAX_CHARS): string {
   return `${singleLine.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
-function estimateMessageTokens(msg: MessageRecord): number {
-  const contentTokens = estimateTokens(msg.content);
-  const traceTokens = Array.isArray(msg.metadata.toolTrace) && msg.metadata.toolTrace.length > 0
-    ? estimateTokens(msg.metadata.toolTrace)
-    : 0;
-  return contentTokens + traceTokens;
+function messageTokenEstimator(messages: readonly MessageRecord[], cutoffId?: string | null) {
+  const cutoff = cutoffId ? messages.findIndex(m => m.id === cutoffId) : -1;
+  const cleared = new Set(messages.slice(0, cutoff + 1).map(m => m.id));
+  return (msg: MessageRecord) => {
+    const trace = msg.metadata.toolTrace;
+    if (!trace?.length) return estimateTokens(msg.content);
+    let chars = 0;
+    for (const e of trace) {
+      const previewChars = e.outputPreview?.length ?? 0;
+      const outputChars = cleared.has(msg.id) && !EXCLUDE_CLEAR_TOOLS.has(e.toolName)
+        ? clearedToolOutput(e).length
+        : (e.replayId && e.outputChars !== undefined ? e.outputChars : previewChars);
+      chars += outputChars - previewChars;
+    }
+    return estimateTokens(msg.content) + Math.max(0, estimateTokens(trace) + Math.ceil(chars / 4));
+  };
 }
 
 function escapeXmlAttr(value: string): string {
@@ -616,6 +627,7 @@ export class SegmentedContextStore {
 
     const timeline = this.resolveRefs(sessionId);
     const { messages } = timeline;
+    const estimateMessageTokens = messageTokenEstimator(messages, session.toolClearCutoffMessageId);
     const envelope = this.loadSegmentsEnvelope(sessionId);
     const activeBlockSpans = this.computeValidActiveBlockSpans(envelope.blocks, timeline);
     const atomicToolGroups = computeAtomicTurnToolGroups(messages);
@@ -966,6 +978,7 @@ export class SegmentedContextStore {
   ): ContextProjectionResult {
     const session = this.db.getSession(sessionId);
     const sessionRestricted = session?.dataClass === "restricted";
+    const estimateMessageTokens = messageTokenEstimator(messages, session?.toolClearCutoffMessageId);
     const estimatedRawTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
     const envelope = this.loadSegmentsEnvelope(sessionId);
     const allowRestricted = options?.allowRestricted === true;
@@ -1451,6 +1464,7 @@ export class SegmentedContextStore {
       }
     }
 
+    const estimateMessageTokens = messageTokenEstimator(timeline.messages, session.toolClearCutoffMessageId);
     const allEntries: ContextOutlineEntry[] = [];
     const emittedBlocks = new Set<string>();
     let totalMessages = 0;

@@ -1,8 +1,9 @@
+import { clearToolReplays, purgeToolReplays } from "../core/tool_replay_store.ts";
 import { PersonaStore, formatCard, parseCard } from "../execution/persona_store.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { type KernelDatabase, runVacuumBackup, verifyBackupFile } from "../../kernel/db.ts";
+import { BackupService, type KernelDatabase, runVacuumBackup, verifyBackupFile } from "../../kernel/db.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { DecisionPointStore } from "../eval/decision_point_store.ts";
 import type { WorkSessionManager, WorkTaskSpec } from "../execution/work_sessions.ts";
@@ -97,6 +98,19 @@ function walkFiles(dir: string, root = dir): string[] {
     else if (entry.isFile()) out.push(path.relative(root, full));
   }
   return out.sort();
+}
+
+/** Also cover direct SQLite restores outside the HTTP reconciliation path. */
+export class AssistantBackupService extends BackupService {
+  constructor(private readonly database: KernelDatabase, maxBackups: number) {
+    super(database, maxBackups);
+  }
+
+  override restoreFromBackup(backupPath: string) {
+    const result = super.restoreFromBackup(backupPath);
+    clearToolReplays(this.database.dataDir);
+    return result;
+  }
 }
 
 export interface ArtifactsRestoredContext {
@@ -306,31 +320,17 @@ export class ForgetAndBackupService {
         })
       : { removedCount: 0, removedIds: [] };
 
-    // T5 Purge matching persona memory entries without exposing local memory counts in public report/audit.
-    if (this.onForgetScrub) {
-      const forgetSessionIds = new Set<string>();
-      const forgetMessageIds = new Set<string>();
-      for (const token of matchTokens) {
-        if (token.startsWith("session:")) {
-          const sid = token.slice("session:".length).trim();
-          if (sid) forgetSessionIds.add(sid);
-        } else if (token.startsWith("source:session:")) {
-          const sid = token.slice("source:session:".length).trim();
-          if (sid) forgetSessionIds.add(sid);
-        } else if (token.startsWith("message:")) {
-          const mid = token.slice("message:".length).trim();
-          if (mid) forgetMessageIds.add(mid);
-        } else if (token.startsWith("source:message:")) {
-          const mid = token.slice("source:message:".length).trim();
-          if (mid) forgetMessageIds.add(mid);
-        }
-      }
-      this.onForgetScrub({
-        sessionIds: forgetSessionIds,
-        messageIds: forgetMessageIds,
-        matchTokens: params.matchText?.trim() ? [params.matchText.trim(), ...(params.extraMatchTokens ?? [])] : (params.extraMatchTokens ?? []),
-      });
+    // Preserve short explicit matches (e.g. two-character CJK names) for local erasure.
+    const sessionIds = new Set<string>(), messageIds = new Set<string>();
+    for (const token of matchTokens) {
+      const ref = /^(?:source:)?(session|message):(.+)$/.exec(token);
+      if (ref) (ref[1] === "session" ? sessionIds : messageIds).add(ref[2]!.trim());
     }
+    if (matchTokens.size) purgeToolReplays(this.db.dataDir, { sessionIds, messageIds, matchTokens: [...matchTokens] });
+    this.onForgetScrub?.({
+      sessionIds, messageIds,
+      matchTokens: params.matchText?.trim() ? [params.matchText.trim(), ...(params.extraMatchTokens ?? [])] : (params.extraMatchTokens ?? []),
+    });
 
     // T5 Controlled audit.jsonl compaction rewrite (strip matching sensitive entries before appending public count-only audit)
     let scrubbedAuditEvents = 0;
@@ -370,7 +370,7 @@ export class ForgetAndBackupService {
   /**
    * T6 Consistent Manifest Snapshot Backup:
    * Bundles `assistant.sqlite` (VACUUM INTO) + `state.json` + `audit.jsonl` + `routines.json` + `identity/` + `memory/` + `work_artifacts/`
-   * with SHA-256 `manifest.json`. Strictly EXCLUDES `memory_meta/revocations.jsonl`!
+   * with SHA-256 `manifest.json`. Excludes local tool_replay/, tool_spills/ and memory_meta/revocations.jsonl.
    */
   public createManifestBackup(reason = "manual"): ManifestBackupResult {
     const cleanReason = reason.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "manual";
@@ -543,6 +543,7 @@ export class ForgetAndBackupService {
     const preRestoreTraceTombstones = this.traceStore?.readTombstonesFromDisk() ?? [];
 
     // Restore SQLite + state.json + audit.jsonl + routines.json + identity/ + memory/ + work_artifacts/
+    clearToolReplays(this.db.dataDir);
     this.onBeforeDatabaseSwap?.();
     this.db.replaceDatabaseFile(sqliteBackup);
     if (fs.existsSync(path.join(resolved, "state.json"))) {
@@ -728,6 +729,7 @@ export class ForgetAndBackupService {
     scrubbedFiles: number; scrubbedSnapshots: number; rebuiltIndexCount: number;
     scrubbedAuditEvents: number; tombstonedTraceBlobs: number; orphanedTracesAfterRestore: number;
   } {
+    clearToolReplays(this.db.dataDir);
     this.onBeforeDatabaseSwap?.();
     this.workSessions?.bumpOwnerGeneration();
     this.db.reloadStateFromDisk({ preserveLocalDeviceIdentity: true });

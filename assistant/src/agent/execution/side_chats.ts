@@ -9,6 +9,7 @@ import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gate
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { MemoryModule } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
+import { purgeToolReplays } from "../core/tool_replay_store.ts";
 import { deriveSafeTitle } from "../core/context_builder.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
@@ -544,6 +545,7 @@ export class SideChatManager {
 
     const objectId = `side:${side.sessionId}`;
     try {
+      purgeToolReplays(this.db.dataDir, { sessionIds: new Set([side.sessionId]) });
       this.db.raw.transaction(() => {
         this.db.raw.query("DELETE FROM learning_outbox WHERE session_id = ?").run(side.sessionId);
         this.db.raw.query("DELETE FROM object_registry WHERE object_id = ? OR (kind = 'side_chat' AND stable_key IN (?, ?))").run(objectId, side.sessionId, objectId);

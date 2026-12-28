@@ -21,6 +21,8 @@ assistant/persona_memory/
 assistant/assistant.sqlite
 assistant/assistant.sqlite-*
 assistant/trace/
+assistant/tool_replay/
+assistant/tool_spills/
 assistant/backups/
 assistant/state.json
 assistant/audit.jsonl
@@ -32,6 +34,8 @@ PRIVATE_DATA_EXCLUDES = (
     "assistant/assistant.sqlite",
     "assistant/assistant.sqlite-*",
     "assistant/trace/",
+    "assistant/tool_replay/",
+    "assistant/tool_spills/",
     "assistant/backups/",
     "assistant/state.json",
     "assistant/audit.jsonl",
@@ -42,6 +46,8 @@ PRIVATE_PATH_PREFIXES = (
     "assistant/persona_memory/",
     "assistant/assistant.sqlite",
     "assistant/trace/",
+    "assistant/tool_replay/",
+    "assistant/tool_spills/",
     "assistant/backups/",
     "assistant/state.json",
     "assistant/audit.jsonl",
