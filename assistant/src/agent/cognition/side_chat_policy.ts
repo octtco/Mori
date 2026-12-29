@@ -5,7 +5,7 @@ type Session = Pick<SessionRecord, "channel" | "taskSpecJson" | "lockedProvider"
 export const validSideId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id);
 const specFields = new Set([
   "version", "mode", "privacyMode", "modelBinding", "personaId", "participantPersonaIds",
-  "includeUserProfile", "scenePrompt", "maxAutoReplies", "directorMode",
+  "includeUserProfile", "scenePrompt", "maxAutoReplies", "directorMode", "illustrationMode",
 ]);
 const cloudFields = new Set([
   "kind", "slot", "provider", "model", "protocol", "normalizedBaseUrl", "channelDataScope", "companionProvider",
@@ -81,6 +81,13 @@ export function validateSideChatSpec(spec: SideChatSpec): SideChatSpec {
   }
   if (spec.scenePrompt != null && (typeof spec.scenePrompt !== "string" || spec.scenePrompt.length > 4000)) {
     throw new Error("Invalid scene prompt.");
+  }
+  const { illustrationMode } = spec;
+  if (illustrationMode !== undefined && illustrationMode !== "off" && illustrationMode !== "model") {
+    throw new Error("Invalid illustration mode.");
+  }
+  if (illustrationMode === "model" && spec.mode === "standard") {
+    throw new Error("Invalid illustration mode.");
   }
   validateBinding(spec);
   validateParticipants(spec);

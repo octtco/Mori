@@ -81,6 +81,7 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   ".password-store",
   ".alcor-undo",
   "persona_memory",
+  "side_chat_images",
   "tool_replay",
   "tool_spills",
 ]);
