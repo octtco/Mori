@@ -1,8 +1,10 @@
 import type { EventVisibility, GroupRelayMetadata, SideChatSpec } from "../../types.ts";
 import {
-  buildBatonRequest, GroupChatOrchestrator,
+  buildBatonRequest, GroupChatOrchestrator, illustrationBudget,
   type BatonContext, type BatonResult, type PersonaMemoryBudgetRequest, type Scene,
 } from "../execution/group_chat_orchestrator.ts";
+import { createInlineImageTagFilter } from "../execution/inline_image_tag.ts";
+import type { LocalImageService } from "../execution/local_image_service.ts";
 import { checkBinding, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { chatOptions, type ChatOptions } from "./chat_controls.ts";
@@ -140,6 +142,7 @@ export interface PersonaMemoryRuntimeHooks {
 }
 
 export interface RuntimeOptions {
+  localImageService?: LocalImageService;
   readGlobalMemory?: (session: SessionRecord, query: string, allowRestricted: boolean) => string;
   readPersonaMemory?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
   onMessagesSupersededSync?: PersonaMemoryRuntimeHooks["onMessagesSupersededSync"];
@@ -561,6 +564,9 @@ export class AssistantRuntime {
   public forgetSession(id: string) {
     this.deletingSessions.delete(id);
     this.groups.forget(id);
+    this.clearSessionEvents(id);
+  }
+  public clearSessionEvents(id: string) {
     for (let i = this.eventBuffer.length - 1; i >= 0; i--) {
       const e = this.eventBuffer[i]!.event;
       if (e.type === "side_chat.updated" ? e.sideChat.sessionId === id : "sessionId" in e && e.sessionId === id) this.eventBuffer.splice(i, 1);
@@ -585,6 +591,7 @@ export class AssistantRuntime {
   }
 
   public abortAll(): void {
+    this.opts.localImageService?.cancelAll();
     this.groups.abortAll();
     for (const c of this.activeControllers.values()) c.abort();
     this.activeControllers.clear(); this.activeSnapshots.clear(); this.pendingSteers.clear();
@@ -592,6 +599,7 @@ export class AssistantRuntime {
 
   public async quiesce(timeoutMs = 5000): Promise<boolean> {
     this.acceptingTurns = false;
+    this.opts.localImageService?.cancelAll();
     this.groups.abortAll();
     for (const c of this.activeControllers.values()) c.abort();
     this.pendingSteers.clear();
@@ -814,10 +822,13 @@ export class AssistantRuntime {
         if (trace.replayId) removeToolReplay(this.db.dataDir, trace.replayId);
       }
     }
-    if (supersededIds.length > 0) this.opts.onMessagesSupersededSync?.(sessionId, supersededIds);
+    if (supersededIds.length > 0) {
+      this.opts.localImageService?.purgeMessageImages(sessionId, supersededIds);
+      this.opts.onMessagesSupersededSync?.(sessionId, supersededIds);
+    }
   }
 
-  public batonRequest(scene: Scene, signal: AbortSignal, traceId: string, baton?: GroupRelayMetadata | "director") {
+  public batonRequest(scene: Scene, signal: AbortSignal, traceId: string, baton?: GroupRelayMetadata | "director", imageBudget = 0) {
     const { spec, session } = scene;
     const director = baton === "director";
     const alcor = !director && spec.mode !== "group_chat" && !spec.personaId;
@@ -853,6 +864,7 @@ export class AssistantRuntime {
     }
     return buildBatonRequest(scene, {
       batonContext,
+      illustrationBudget: imageBudget,
       output: this.opts.maxOutputTokens ?? 4096,
       window: this.opts.contextWindowTokens,
       workspaceDir: this.workspaceDir,
@@ -864,12 +876,20 @@ export class AssistantRuntime {
     const speakerId = groupRelay?.speakerPersonaId ?? scene.spec.personaId;
     const card = scene.members.find(member => member.id === speakerId);
     const filterSpeaker = card && speakerTextFilter(card.name);
+    const images = this.opts.localImageService;
+    const filter = createInlineImageTagFilter();
+    let budget = 0;
+    let finalText = "";
     let firstDelta = true;
     let message: MessageRecord | undefined;
     let content = "";
     try {
       signal.throwIfAborted();
-      const req = this.batonRequest(scene, signal, traceId, groupRelay);
+      if (scene.spec.illustrationMode === "model" && images) {
+        const settings = images.getSettings();
+        if (settings.enabled) budget = illustrationBudget(scene, groupRelay, settings.maxPerTurn);
+      }
+      const req = this.batonRequest(scene, signal, traceId, groupRelay, budget);
       const dataClass = resolveSideChatCapabilities(scene.session).forcedDataClass
         ?? resolveEffectiveDataClass([...req.contextDataClasses!, ...req.messages.map(m => m.dataClass)]) as StoredDataClass;
       const speaker = card && {
@@ -890,29 +910,50 @@ export class AssistantRuntime {
         signal.throwIfAborted();
         if (chunk.type === "tool_call" || (chunk.type === "completed" && chunk.toolCalls?.length)) throw new Error("Tools disabled.");
         if (chunk.type === "delta") {
-          content += chunk.text;
-          const delta = firstDelta && filterSpeaker ? filterSpeaker(content, false) : chunk.text;
+          const clean = filter.push(chunk.text);
+          content += clean;
+          const delta = firstDelta && filterSpeaker ? filterSpeaker(content, false) : clean;
           if (!delta) continue;
           firstDelta = false;
           this.emit({ type: "message.delta", sessionId, messageId: message.id, delta });
         }
         if (chunk.type === "completed") {
           completed = true;
-          content = chunk.text || content;
+          finalText = chunk.text;
           usage = chunk.usage;
           finishReason = chunk.finishReason;
         }
       }
       signal.throwIfAborted();
+      // Some providers only return the authoritative text in the completed frame.
+      const result = filter.finish(finalText);
+      const tail = filter.finish().cleanContent.slice(content.length);
+      if (tail) {
+        const tailDelta = firstDelta && filterSpeaker ? filterSpeaker(content + tail, true) : (firstDelta ? content + tail : tail);
+        if (tailDelta) this.emit({ type: "message.delta", sessionId, messageId: message.id, delta: tailDelta });
+      }
+      content = result.cleanContent;
+      if (result.directives.length) content = content.replace(/\n{3,}/g, "\n\n").trimEnd();
       if (!completed || !content.trim()) throw new Error("Incomplete model response.");
       if (filterSpeaker) content = filterSpeaker(content, true);
       message = this.db.updateMessage(message.id, { content, status: "committed",
         metadata: { finishReason, truncated: isTruncatedFinishReason(finishReason) } });
       this.emit({ type: "message.completed", sessionId, message, usage });
+      if (images && budget && !signal.aborted) {
+        for (const directive of result.directives.slice(0, budget)) {
+          try {
+            message = images.scheduleIllustration({ sessionId, messageId: message.id, ...directive, personas: scene.members, automatic: true });
+          } catch {
+            // Reject unsafe directives without publishing their contents or failing committed dialogue.
+            console.warn("Side chat illustration request rejected.");
+          }
+        }
+      }
       return { kind: "committed", message };
     } catch {
       const error = "side_chat_generation_failed";
       if (message) {
+        content = filter.finish().cleanContent;
         if (filterSpeaker) content = filterSpeaker(content, true);
         message = this.db.updateMessage(message.id, { content, status: signal.aborted ? "interrupted" : "error" });
         this.emit(signal.aborted ? { type: "message.interrupted", sessionId, message, reason: "aborted" }

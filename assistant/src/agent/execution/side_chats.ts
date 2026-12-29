@@ -3,6 +3,7 @@ import type { SideChatSpec, ModelRoleSlot, SideChatRecord, StoredDataClass, Side
 import { resolveSideChatCapabilities, validateSideChatSpec, validSideId } from "../cognition/side_chat_policy.ts";
 import { BindingError, checkBinding, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
 import { LocalModelStore } from "./local_models.ts";
+import type { LocalImageService } from "./local_image_service.ts";
 import { PersonaStore } from "./persona_store.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gateway.ts";
@@ -66,10 +67,10 @@ type CreateSideChat = Partial<Omit<SideChatSpec, "version" | "modelBinding">> & 
   modelSlot?: ModelRoleSlot;
   presetId?: string;
 };
-const editable = ["topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode"];
+const editable = ["topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode", "illustrationMode"];
 const legacy = ["topic", "parentSessionId", "anchorMessageId"];
 const allowed = new Set([...legacy, ...editable, "modelSlot", "presetId", "mode", "privacyMode", "personaId", "participantPersonaIds"]);
-const pullGroupAllowed = new Set(["additionalPersonaIds", "topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode"]);
+const pullGroupAllowed = new Set(["additionalPersonaIds", ...editable]);
 
 export class PullGroupConflict extends Error {
   constructor(message: string) {
@@ -109,6 +110,7 @@ export class SideChatManager {
     private readonly gateway?: KernelGateway,
     private readonly identity?: IdentityStore,
     private traceStore?: TraceStore,
+    private readonly localImageService?: LocalImageService,
   ) {
     this.personas = new PersonaStore(db);
     this.presets = new LocalModelStore(db);
@@ -258,6 +260,7 @@ export class SideChatManager {
       throw err;
     }
 
+    const illustrationMode = input.illustrationMode as SideChatSpec["illustrationMode"];
     const normalizedKey = idempotencyKey?.trim() || undefined;
     const digest = normalizedKey
       ? createHash("sha256").update(JSON.stringify({
@@ -268,6 +271,7 @@ export class SideChatManager {
           includeUserProfile,
           maxAutoReplies,
           directorMode,
+          illustrationMode,
         })).digest("hex")
       : "";
 
@@ -332,6 +336,7 @@ export class SideChatManager {
         ...(scenePrompt !== undefined ? { scenePrompt } : {}),
         maxAutoReplies,
         directorMode,
+        illustrationMode,
       });
       referencedPersonas(this.db, spec);
 
@@ -511,6 +516,7 @@ export class SideChatManager {
     }
 
     const idle = this.runtime.closeSession(trimmed);
+    this.localImageService?.cancelSession(trimmed);
     let memoryCleanup: Promise<void> | undefined;
     try {
       memoryCleanup = this.personaMemoryHooks?.onSessionDeleting?.(trimmed);
@@ -545,6 +551,7 @@ export class SideChatManager {
 
     const objectId = `side:${side.sessionId}`;
     try {
+      this.localImageService?.purgeSessionImages(side.sessionId);
       purgeToolReplays(this.db.dataDir, { sessionIds: new Set([side.sessionId]) });
       this.db.raw.transaction(() => {
         this.db.raw.query("DELETE FROM learning_outbox WHERE session_id = ?").run(side.sessionId);

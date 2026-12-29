@@ -8,7 +8,7 @@ import { parseSideChatSpec, validSideId } from "../cognition/side_chat_policy.ts
 
 export class PersonaConflict extends Error {}
 
-const limits = { name: 80, avatar: 32, color: 32, tagline: 160 };
+const limits = { name: 80, avatar: 32, color: 32, tagline: 160, appearance: 400 };
 type Field = keyof typeof limits;
 type PersonaInput = Partial<Pick<PersonaCard, "id" | "name" | "content">> & {
   [K in Exclude<Field, "name">]?: string | null;
@@ -27,11 +27,12 @@ function normalizeCard(id: string, input: PersonaInput): PersonaCard {
   const card: PersonaCard = { id, name: "", content: input.content };
   for (const key of fields) {
     const value = input[key];
-    if (key !== "name" && (value == null || (typeof value === "string" && !value.trim()))) continue;
-    if (typeof value !== "string" || /[\r\n\0\u2028\u2029]/.test(value) || !value.trim() || value.length > limits[key]) {
+    if (key !== "name" && value == null) continue;
+    const forbidden = key === "appearance" ? /[\p{Cc}\u2028\u2029]/u : /[\r\n\0\u2028\u2029]/;
+    if (typeof value !== "string" || forbidden.test(value) || value.length > limits[key] || (key === "name" && !value.trim())) {
       throw new Error(`Invalid persona ${key}.`);
     }
-    card[key] = value.trim();
+    if (value.trim()) card[key] = value.trim();
   }
   return card;
 }

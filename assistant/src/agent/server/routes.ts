@@ -11,6 +11,7 @@ import { discoverLocalModels, LocalModelConflict } from "../execution/local_mode
 import { RelayConflict, type RelayHandle } from "../execution/group_chat_orchestrator.ts";
 import { BindingError, checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
 import type { PersonaMemoryService } from "../orchestration/persona_memory_service.ts";
+import type { LocalImageService } from "../execution/local_image_service.ts";
 import { PullGroupConflict, type SideChatManager } from "../execution/side_chats.ts";
 import { causeMetadata } from "../orchestration/evolution_candidates.ts";
 import { cancelReminder, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
@@ -94,6 +95,7 @@ export interface ApiRouterDeps {
   db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker; gateway: KernelGateway;
   toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
   orchestrator?: CompanionOrchestrator;
+  localImageService?: LocalImageService;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   personaMemory?: PersonaMemoryService;
   inlineCards?: InlineCardsService;
@@ -566,6 +568,43 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   }
   const sec = /^\/api\/settings\/secrets\/([^/]+)$/.exec(p);
   if (sec && m === "DELETE") return json({ secret: deps.modelSettings.deleteSecret(sec[1]! as ProviderSecretName) });
+
+  const images = deps.localImageService;
+  if (images && p === "/api/settings/local-image") {
+    if (m === "GET") return json(images.getSettings());
+    if (m === "PUT") return json(images.updateSettings(await readJsonObject(req)));
+  }
+  if (images && p === "/api/settings/local-image/status" && m === "GET") return json(await images.checkHealth());
+
+  const image = /^\/api\/side-chats\/([\w-]+)\/images\/([\w-]+)$/.exec(p);
+  if (images && image && m === "GET") {
+    const side = deps.sideChats.getSideChat(image[1]!);
+    if (!side || side.corrupt || !side.mode || side.mode === "standard") return err("Image not found.", 404);
+    const bytes = images.readSessionImage(side.sessionId, image[2]!);
+    if (!bytes) return err("Image not found.", 404);
+    return new Response(bytes, { headers: {
+      "Content-Type": "image/png", "Cache-Control": "private, max-age=3600", "Vary": "Authorization", "X-Content-Type-Options": "nosniff",
+    } });
+  }
+  const illustrate = /^\/api\/side-chats\/([\w-]+)\/messages\/([\w-]+)\/illustrate$/.exec(p);
+  if (images && illustrate && m === "POST") {
+    const body = await readOptionalJsonObject(req);
+    if (Object.keys(body).some(k => !["sceneZh", "style", "seed"].includes(k))
+      || (body.sceneZh !== undefined && typeof body.sceneZh !== "string")
+      || (body.style !== undefined && typeof body.style !== "string")
+      || (body.seed !== undefined && typeof body.seed !== "number")) return err("Invalid illustration request.");
+    const sessionId = illustrate[1]!;
+    deps.runtime.assertSessionAdmission(sessionId);
+    const { spec } = resolveSideChatCapabilities(deps.db.getSession(sessionId));
+    const message = deps.db.getMessage(illustrate[2]!);
+    if (!spec || spec.mode === "standard" || message?.sessionId !== sessionId) return err("Message not found.", 404);
+    const previous = message.metadata.generatedImages?.at(-1);
+    const updated = images.scheduleIllustration({
+      sessionId, messageId: message.id, sceneZh: body.sceneZh ?? previous?.sceneZh ?? message.content,
+      styleHint: body.style ?? previous?.style, seed: body.seed, personas: referencedPersonas(deps.db, spec),
+    });
+    return json({ message: updated }, 202, { "Cache-Control": "no-store" });
+  }
 
   if (p === "/api/chat/main" && m === "GET") {
     const session = deps.db.getOrCreatePrimaryBotSession();
@@ -2968,6 +3007,7 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
     if (url.pathname === "/api/settings/local-models/discover") return res;
+    if (policy.isLocalOnly && /^\/api\/side-chats\/[^/]+\/(?:images\/[^/]+|messages\/[^/]+\/illustrate)$/.test(url.pathname)) return res;
     const existingTraceId = res.headers.get("X-Trace-Id");
     if (existingTraceId) {
       return withTraceHeaders(res, existingTraceId);

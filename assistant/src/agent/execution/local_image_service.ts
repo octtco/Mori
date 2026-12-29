@@ -1,0 +1,353 @@
+import fs from "node:fs";
+import path from "node:path";
+import http from "node:http";
+import { lookup } from "node:dns/promises";
+import { isIPv4 } from "node:net";
+import { randomInt } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type { KernelDatabase } from "../../kernel/db.ts";
+import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
+import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
+import type { LocalImageSettings, MessageGeneratedImage, MessageRecord, PersonaCard, RuntimeEvent } from "../../types.ts";
+import { resolveSideChatCapabilities, validSideId } from "../cognition/side_chat_policy.ts";
+import { buildImageWorkflow, isImageStyle, planImage, translationPrompt } from "./local_image_workflow.ts";
+
+const settingsKey = "local_image_settings_v1";
+const defaults: LocalImageSettings = {
+  enabled: false, comfyUrl: "http://DESKTOP-0NL6UE8.local:8188",
+  promptLlmUrl: "http://DESKTOP-0NL6UE8.local:8081/v1/chat/completions",
+  promptModel: "Huihui-Qwen3.5-4B-abliterated.Q4_K_M.gguf", defaultStyle: "auto", maxPerTurn: 1,
+};
+const maxBytes = 24 * 1024 * 1024;
+const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
+const privateIp = (host: string) => isIPv4(host) && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|127\.0\.0\.1$)/.test(host);
+
+function checkSecrets(text: string) {
+  if (detectInlineSecretPattern([text]) || classifyLocalSensitivity(text).level === "secret") {
+    throw new Error("Credentials blocked for local image generation.");
+  }
+}
+
+export function validateLanEndpointUrl(raw: string) {
+  const match = typeof raw === "string" && /^http:\/\/(\[::1\]|[a-z\d.-]+)(?::([1-9]\d{0,4}))?(?:\/[a-z\d._~/-]*)?$/i.exec(raw);
+  if (!match || Number(match[2] ?? 80) > 65535 || raw.length > 2048 || /\/\.{1,2}(?:\/|$)/.test(raw)) {
+    throw new Error("Invalid LAN HTTP endpoint.");
+  }
+  const host = match[1]!.toLowerCase();
+  const mdns = host.length <= 253 && /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+local$/.test(host);
+  if (!mdns && host !== "localhost" && host !== "[::1]" && !privateIp(host)) throw new Error("LAN host required.");
+  checkSecrets(raw);
+  return new URL(raw);
+}
+
+function validateSettings(settings: LocalImageSettings) {
+  if (Object.keys(settings).some(k => !Object.hasOwn(defaults, k)) || typeof settings.enabled !== "boolean"
+    || !isImageStyle(settings.defaultStyle) || ![1, 2].includes(settings.maxPerTurn)
+    || typeof settings.promptModel !== "string" || !settings.promptModel.trim() || settings.promptModel.length > 256
+    || /\p{Cc}/u.test(settings.promptModel)) throw new Error("Invalid local image settings.");
+  validateLanEndpointUrl(settings.comfyUrl);
+  validateLanEndpointUrl(settings.promptLlmUrl);
+  checkSecrets(settings.promptModel);
+  return settings;
+}
+
+export type ImageFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+// Pin the checked address for the actual socket. No proxy environment, DNS re-resolution or redirect following.
+async function directFetch(raw: string, init: RequestInit): Promise<Response> {
+  const url = new URL(raw);
+  let host = url.hostname;
+  if (host === "localhost") host = "127.0.0.1";
+  if (host === "[::1]") host = "::1";
+  if (host.endsWith(".local")) host = (await lookup(host, { family: 4 })).address;
+  if (host !== "::1" && !privateIp(host)) throw new Error("Non-LAN address.");
+  const signal = init.signal!;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host, port: Number(url.port || 80), path: url.pathname + url.search, method: init.method, agent: false, signal,
+      headers: { Host: url.host, "Content-Type": "application/json", "Accept-Encoding": "identity" },
+    }, res => {
+      if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+        res.destroy();
+        reject(new Error("Image endpoint rejected."));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on("error", reject);
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > maxBytes) res.destroy(new Error("Response too large."));
+        else chunks.push(chunk);
+      });
+      res.on("end", () => resolve(new Response(size ? Buffer.concat(chunks) : null)));
+    });
+    req.on("error", reject);
+    req.end(init.body);
+  });
+}
+
+interface IllustrationInput {
+  sessionId: string;
+  messageId: string;
+  sceneZh: string;
+  styleHint?: string;
+  seed?: number;
+  personas: PersonaCard[];
+  automatic?: boolean;
+}
+interface OutputImage { filename: string; subfolder?: string; type?: string }
+interface HistoryItem { status?: { status_str?: string; completed?: boolean }; outputs?: Record<string, { images?: OutputImage[] }> }
+
+export class LocalImageService {
+  private queue = Promise.resolve();
+  private readonly jobs = new Map<string, { sessionId: string; messageId: string; controller: AbortController }>();
+
+  constructor(private readonly db: KernelDatabase, private readonly emit: (event: RuntimeEvent) => void,
+    private readonly fetchImpl: ImageFetch = directFetch) {}
+
+  getSettings(): LocalImageSettings {
+    const raw = this.db.getState(settingsKey);
+    return raw == null ? { ...defaults } : validateSettings(JSON.parse(raw));
+  }
+
+  updateSettings(patch: Partial<LocalImageSettings>) {
+    const settings = validateSettings({ ...this.getSettings(), ...patch });
+    this.db.setState(settingsKey, JSON.stringify(settings));
+    if (!settings.enabled) this.cancelAll();
+    return settings;
+  }
+
+  isEnabled() { return this.getSettings().enabled; }
+  whenIdle() { return this.queue; }
+
+  private async request(url: string, signal: AbortSignal, payload?: unknown) {
+    signal.throwIfAborted();
+    const body = payload === undefined ? undefined : JSON.stringify(payload);
+    checkSecrets(url);
+    if (body) checkSecrets(body);
+    const res = await this.fetchImpl(url, { signal, redirect: "manual", credentials: "omit",
+      method: body ? "POST" : "GET", headers: { "Content-Type": "application/json" }, body });
+    signal.throwIfAborted();
+    if (!res.ok || res.redirected) {
+      await res.body?.cancel();
+      throw new Error("Image endpoint rejected.");
+    }
+    return res;
+  }
+
+  async checkHealth() {
+    const { enabled, comfyUrl, promptLlmUrl } = this.getSettings();
+    const probe = async (url: string) => {
+      try {
+        const res = await this.request(url, AbortSignal.timeout(5000));
+        await res.body?.cancel();
+        return { ok: true };
+      } catch { return { ok: false }; }
+    };
+    const [comfy, promptLlm] = await Promise.all([
+      probe(comfyUrl.replace(/\/+$/, "") + "/api/system_stats"), probe(new URL("/health", promptLlmUrl).href),
+    ]);
+    return { enabled, comfy, promptLlm };
+  }
+
+  private directory(sessionId: string, create: boolean) {
+    if (!validSideId(sessionId)) throw new Error("Invalid image session.");
+    let dir = fs.realpathSync(this.db.dataDir);
+    for (const component of ["side_chat_images", sessionId]) {
+      dir = path.join(dir, component);
+      if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(dir) && !create) return null;
+      if (fs.realpathSync(dir) !== dir || !fs.lstatSync(dir).isDirectory()) throw new Error("Unsafe image directory.");
+      if (create) fs.chmodSync(dir, 0o700);
+    }
+    return dir;
+  }
+
+  readSessionImage(sessionId: string, imageId: string) {
+    if (!validSideId(imageId)) throw new Error("Invalid image id.");
+    const dir = this.directory(sessionId, false);
+    if (!dir) return null;
+    const file = path.join(dir, imageId + ".png");
+    if (!fs.existsSync(file)) return null;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes || fs.realpathSync(file) !== file) throw new Error("Unsafe image file.");
+      const bytes = fs.readFileSync(fd);
+      if (!bytes.subarray(0, 8).equals(pngSignature)) throw new Error("Invalid PNG.");
+      return bytes;
+    } finally { fs.closeSync(fd); }
+  }
+
+  private publish(message: MessageRecord, generatedImages: MessageGeneratedImage[] | undefined) {
+    const updated = this.db.updateMessage(message.id, { metadata: { generatedImages } });
+    this.emit({ type: "message.updated", sessionId: updated.sessionId, message: updated });
+    return updated;
+  }
+
+  private complete(messageId: string, id: string, patch: Partial<MessageGeneratedImage>) {
+    const msg = this.db.getMessage(messageId);
+    const images = msg?.metadata.generatedImages;
+    if (!msg || !images?.some(img => img.id === id)) return;
+    this.publish(msg, images.map(img => img.id !== id ? img : { ...img, ...patch, completedAt: new Date().toISOString() }));
+  }
+
+  cancelSession(sessionId: string) {
+    for (const [id, job] of this.jobs) {
+      if (job.sessionId !== sessionId) continue;
+      job.controller.abort();
+      this.jobs.delete(id);
+      this.complete(job.messageId, id, { status: "error", error: "生图已取消" });
+    }
+  }
+
+  cancelAll() {
+    for (const sid of new Set([...this.jobs.values()].map(job => job.sessionId))) this.cancelSession(sid);
+  }
+
+  purgeMessageImages(sessionId: string, messageIds: readonly string[]) {
+    if (!messageIds.length || !validSideId(sessionId)) return;
+    const ids = new Set(messageIds);
+    for (const [jobId, job] of this.jobs) {
+      if (job.sessionId !== sessionId || !ids.has(job.messageId)) continue;
+      job.controller.abort();
+      this.jobs.delete(jobId);
+    }
+    const dir = this.directory(sessionId, false);
+    for (const messageId of ids) {
+      const msg = this.db.getMessage(messageId);
+      if (msg?.sessionId !== sessionId || !msg.metadata.generatedImages?.length) continue;
+      if (dir) {
+        for (const img of msg.metadata.generatedImages) {
+          if (validSideId(img.id)) fs.rmSync(path.join(dir, img.id + ".png"), { force: true });
+        }
+      }
+      this.publish(msg, undefined);
+    }
+  }
+
+  purgeSessionImages(sessionId: string) {
+    this.cancelSession(sessionId);
+    const dir = this.directory(sessionId, false);
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    for (const msg of this.db.listMessages(sessionId, { includeSuperseded: true })) {
+      if (msg.metadata.generatedImages) this.publish(msg, undefined);
+    }
+  }
+
+  scrubForForgetSync(input: { sessionIds: ReadonlySet<string>; messageIds: ReadonlySet<string>; matchTokens: readonly string[] }) {
+    const sessions = new Set(input.sessionIds);
+    for (const id of input.messageIds) {
+      const msg = this.db.getMessage(id);
+      if (msg) sessions.add(msg.sessionId);
+    }
+    if (input.matchTokens.length) {
+      const rows = this.db.raw.query<{ session_id: string; content: string; images: string }, []>(
+        `SELECT session_id, content, json_extract(metadata_json, '$.generatedImages') AS images
+         FROM messages WHERE json_valid(metadata_json) AND json_type(metadata_json, '$.generatedImages') = 'array'`).all();
+      for (const row of rows) {
+        if (input.matchTokens.some(t => t && (row.images.includes(t) || row.content.includes(t)))) sessions.add(row.session_id);
+      }
+    }
+    const affected = new Set<string>();
+    for (const sid of sessions) {
+      if (!validSideId(sid) || this.db.getSession(sid)?.channel !== "web_sidechat") continue;
+      this.purgeSessionImages(sid);
+      affected.add(sid);
+    }
+    return affected;
+  }
+
+  scheduleIllustration(input: IllustrationInput) {
+    const settings = this.getSettings();
+    if (!settings.enabled) throw new Error("Local images disabled.");
+    const { sessionId, messageId, personas, seed = randomInt(1, 2 ** 31) } = input;
+    const session = this.db.getSession(sessionId);
+    const spec = resolveSideChatCapabilities(session).spec;
+    const message = this.db.getMessage(messageId);
+    if (!session || session.status !== "active" || !spec || spec.mode === "standard" || !validSideId(sessionId)
+      || message?.sessionId !== sessionId || message.role !== "assistant" || message.status !== "committed" || message.metadata.superseded) {
+      throw new Error("Invalid illustration target.");
+    }
+    if (input.automatic && spec.illustrationMode !== "model") throw new Error("Automatic illustration disabled.");
+    const sceneZh = input.sceneZh.trim();
+    const hint = input.styleHint ?? "auto";
+    const requested = /^(day|night|glossy|dramatic|raw)$/.test(hint) ? "wai_" + hint : hint;
+    const style = requested === "auto" ? settings.defaultStyle : requested;
+    if (!sceneZh || sceneZh.length > 4000 || !isImageStyle(style) || !Number.isSafeInteger(seed) || seed < 0 || seed > Number.MAX_SAFE_INTEGER - 7) {
+      throw new Error("Invalid illustration parameters.");
+    }
+    checkSecrets(sceneZh);
+    const traits = personas.filter(p => p.appearance).map(({ name, appearance }) => ({ name, appearance }));
+    const content = JSON.stringify({ immutableTraits: traits, sceneZh });
+    checkSecrets(content);
+    const id = crypto.randomUUID();
+    const pending: MessageGeneratedImage = { id, status: "pending", sceneZh, style, seed, createdAt: new Date().toISOString() };
+    const controller = new AbortController();
+    const updated = this.publish(message, [...(message.metadata.generatedImages ?? []), pending]);
+    this.jobs.set(id, { controller, sessionId, messageId });
+    this.queue = this.queue.then(async () => {
+      if (controller.signal.aborted) return;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
+      let stage = "提示词翻译";
+      try {
+        const response = await this.request(settings.promptLlmUrl, AbortSignal.any([signal, AbortSignal.timeout(45_000)]), {
+          model: settings.promptModel, temperature: 0.25, top_p: 0.9, max_tokens: 360, stream: false,
+          messages: [{ role: "system", content: translationPrompt }, { role: "user", content }],
+        });
+        const translation = await response.json() as { choices: { message: { content: string } }[] };
+        const raw = translation.choices[0]!.message.content;
+        checkSecrets(raw);
+        const plan = planImage(raw, sceneZh, style);
+        stage = "ComfyUI 渲染";
+        const bytes = await this.render(settings.comfyUrl, buildImageWorkflow(plan, seed), signal);
+        signal.throwIfAborted();
+        stage = "图片保存";
+        const file = path.join(this.directory(sessionId, true)!, id + ".png");
+        const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+        try { fs.writeFileSync(fd, bytes); } finally { fs.closeSync(fd); }
+        this.complete(messageId, id, {
+          status: "ready", style: plan.style, tags: plan.tags, zones: plan.zones, sizeBytes: bytes.length,
+          width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), mimeType: "image/png",
+          imageUrl: `/api/side-chats/${sessionId}/images/${id}`,
+        });
+      } catch {
+        if (!controller.signal.aborted) this.complete(messageId, id, { status: "error", error: stage + (signal.aborted ? "超时" : "失败") });
+      } finally { this.jobs.delete(id); }
+    }).catch(() => {
+      // A failed metadata write must not poison the serial queue for other sessions.
+      console.error("Unable to persist local image job status.");
+    });
+    return updated;
+  }
+
+  private async render(base: string, prompt: ReturnType<typeof buildImageWorkflow>, signal: AbortSignal) {
+    const api = base.replace(/\/+$/, "") + "/api/";
+    const submit = await this.request(api + "prompt", signal, { prompt });
+    const { prompt_id: pid } = await submit.json() as { prompt_id: string };
+    if (!validSideId(pid)) throw new Error("Invalid prompt id.");
+    const polling = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+    let output: OutputImage | undefined;
+    while (!output) {
+      const response = await this.request(api + "history/" + pid, polling);
+      const item = (await response.json() as Record<string, HistoryItem>)[pid];
+      if (item?.status?.status_str === "error") throw new Error("Workflow failed.");
+      output = item?.outputs?.["9"]?.images?.[0];
+      if (!output && item?.status?.completed) throw new Error("Missing output.");
+      if (!output) await delay(150, undefined, { signal: polling });
+    }
+    if (!/^[\w.-]+\.png$/i.test(output.filename) || (output.type && output.type !== "output") || output.subfolder) {
+      throw new Error("Invalid ComfyUI output.");
+    }
+    const query = new URLSearchParams({ filename: output.filename, subfolder: "", type: "output" });
+    const view = await this.request(api + "view?" + query, signal);
+    const bytes = Buffer.from(await view.arrayBuffer());
+    if (bytes.length < 33 || bytes.length > maxBytes || !bytes.subarray(0, 8).equals(pngSignature)
+      || bytes.toString("ascii", 12, 16) !== "IHDR" || !bytes.readUInt32BE(16) || !bytes.readUInt32BE(20)) {
+      throw new Error("Invalid PNG response.");
+    }
+    return bytes;
+  }
+}

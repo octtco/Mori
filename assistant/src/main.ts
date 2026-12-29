@@ -62,6 +62,7 @@ import { AgentPolicyStore, AgentToolGateway, PermissionPolicyManager, withToolPo
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
+import { LocalImageService, type ImageFetch } from "./agent/execution/local_image_service.ts";
 import { SideChatManager } from "./agent/execution/side_chats.ts";
 import { RuntimeTaskExecutor, WorkSessionManager, type WorkExecutorChoice } from "./agent/execution/work_sessions.ts";
 import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, SyncTransportAdapter, TaskExecutor } from "./agent/extensions/types.ts";
@@ -168,6 +169,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; permissionPolicy: PermissionPolicyManager; workspace: ReversibleWorkspace;
   browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
+  localImageService: LocalImageService;
   sideChats: SideChatManager; personaMemory: PersonaMemoryService; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
@@ -184,6 +186,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
 }
 
 export interface BootstrapOverrides {
+  localImageFetch?: ImageFetch;
   browserAdapter?: BrowserAdapter;
   provider?: ModelProvider; env?: Record<string, string | undefined>; pimBackend?: PimBackend;
   secretStore?: SecretStoreBackend; memoryModule?: MemoryModule; taskExecutor?: TaskExecutor;
@@ -779,7 +782,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         return { workSessionId: r.id, title: r.title, status: r.status, reason };
       }),
   });
-  const runtime = new AssistantRuntime({
+  const localImageService = new LocalImageService(db, event => runtime.emit(event), overrides.localImageFetch);
+  const runtime: AssistantRuntime = new AssistantRuntime({
+    localImageService,
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
     segmentedContext,
     readGlobalMemory: (session, userQuery, allowRestricted) => memoryStore.recall({
@@ -1432,7 +1437,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (a) => ({ ...a, action: "spawn" }));
   toolGateway.registerAlias("work_session_control", "work_session", (a) => ({ ...a }));
-  const sideChats = new SideChatManager(db, runtime, memoryStore, gateway, identity, traceStore);
+  const sideChats = new SideChatManager(db, runtime, memoryStore, gateway, identity, traceStore, localImageService);
   sideChatsRef = sideChats;
   const personaMemory = new PersonaMemoryService(db, gateway, runtime, {
     disableBackgroundTimers: overrides.disableBackgroundTimers,
@@ -1448,8 +1453,15 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     onSessionDeleted: (sid) => personaMemory.onSessionDeleted(sid),
     onPersonaDeletingSync: (pid) => personaMemory.onPersonaDeletingSync(pid),
   });
-  forgetAndBackup.setOnForgetScrub((p) => personaMemory.scrubForForgetSync(p));
-  forgetAndBackup.setOnBeforeDatabaseSwap(() => personaMemory.markRestoreSwapped());
+  forgetAndBackup.setOnForgetScrub((p) => {
+    personaMemory.scrubForForgetSync(p);
+    const sessions = localImageService.scrubForForgetSync(p);
+    for (const sid of sessions) runtime.clearSessionEvents(sid);
+  });
+  forgetAndBackup.setOnBeforeDatabaseSwap(() => {
+    localImageService.cancelAll();
+    personaMemory.markRestoreSwapped();
+  });
   db.getOrCreatePrimaryBotSession();
 
   const getConnectionSettings = (): ConnectionSettingsSnapshot => {
@@ -1510,7 +1522,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     dreamingService, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
-    identity, modelSettings, sideChats, personaMemory, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
+    identity, modelSettings, sideChats, localImageService, personaMemory, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
   };
   const server = overrides.disableHttpServer ? null : createAssistantServer({
@@ -1760,7 +1772,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, permissionPolicy, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, personaMemory, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, localImageService, personaMemory, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, dreamingAuditor, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
     notifications, routines, inlineCards, browserAdapter, traceStore, traceQueries,

@@ -168,6 +168,7 @@ export const SYNC_DOMAIN_POLICY: Readonly<Record<string, SyncEntityClass>> = {
   "learning_outbox": "device_local_only",
   "tool_spills": "device_local_only",
   "tool_replay": "device_local_only",
+  "side_chat_images": "device_local_only",
   "keychain_secrets": "device_local_only",
   "local_device_identity": "device_local_only",
 } as const;
@@ -567,6 +568,7 @@ export interface SideChatSpec {
   includeUserProfile?: boolean;        // 仅定制人设 chat_only / group_chat，默认 false
   scenePrompt?: string | null;         // 置顶背景/剧情设定（≤ 4000 字符）
   maxAutoReplies?: number;             // 仅 group_chat（默认 4，范围 2..6）
+  illustrationMode?: "off" | "model";
   directorMode?: GroupDirectorMode;    // 仅 group_chat（默认 "auto"）
 }
 
@@ -578,6 +580,7 @@ export interface PersonaCard {
   avatar?: string;
   color?: string;
   tagline?: string;
+  appearance?: string;
 }
 export type RelayReason = "completed" | "director_stop" | "aborted" | "preempted" | "error";
 export interface ActiveRelay { relayId: string; phase: "queued" | "directing" | "generating"; maxBatons: number }
@@ -606,6 +609,7 @@ export interface SideChatRecord {
   includeUserProfile?: boolean;
   scenePrompt?: string | null;
   maxAutoReplies?: number;
+  illustrationMode?: "off" | "model";
   directorMode?: GroupDirectorMode;
   participants?: Array<Pick<PersonaCard, "id" | "name" | "avatar" | "color" | "tagline">>;
   sessionId: string;
@@ -654,6 +658,33 @@ export interface MessageImageAttachment {
   sizeBytes: number;
 }
 
+export interface MessageGeneratedImage {
+  id: string;
+  status: "pending" | "ready" | "error";
+  sceneZh: string;
+  style: string;
+  width?: number;
+  height?: number;
+  seed?: number;
+  tags?: string;
+  zones?: string[];
+  imageUrl?: string;
+  mimeType?: "image/png";
+  sizeBytes?: number;
+  error?: string;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface LocalImageSettings {
+  enabled: boolean;
+  comfyUrl: string;
+  promptLlmUrl: string;
+  promptModel: string;
+  defaultStyle: "auto" | "wai" | "wai_day" | "wai_night" | "wai_glossy" | "wai_dramatic" | "wai_raw";
+  maxPerTurn: number;
+}
+
 export interface MessageRecord {
   id: string;
   sessionId: string;
@@ -665,6 +696,7 @@ export interface MessageRecord {
     inlineApprovals?: ApprovalRequestRecord[];
     toolTrace?: PersistedToolTraceEntry[];
     images?: MessageImageAttachment[];
+    generatedImages?: MessageGeneratedImage[];
     reasoningSummary?: string;
     groupRelay?: GroupRelayMetadata;
     speakerPersonaId?: string;
