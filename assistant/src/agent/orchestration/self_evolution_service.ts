@@ -269,6 +269,13 @@ function reviewDisplaySummary(summary: string, decisionPointSummary?: string): s
   return decisionPointSummary ? `${summary} | 决策点回归：${decisionPointSummary}` : summary;
 }
 
+function clearManualIntervention(proposal: SelfEvolutionProposal): boolean {
+  const changed = proposal.requiresManualIntervention === true || proposal.retentionExpiresAt != null;
+  proposal.requiresManualIntervention = false;
+  proposal.retentionExpiresAt = null;
+  return changed;
+}
+
 function cloneProposal(p: SelfEvolutionProposal): SelfEvolutionProposal {
   return {
     ...p,
@@ -920,6 +927,7 @@ export class SelfEvolutionService {
   private loadProposals(): void {
     const raw = this.db.getState(SELF_EVOLUTION_STATE_KEY);
     if (!raw) return;
+    let repaired = false;
     try {
       const parsed = JSON.parse(raw) as Partial<PersistedEvolutionState>;
       if (!Array.isArray(parsed.proposals)) return;
@@ -929,15 +937,23 @@ export class SelfEvolutionService {
         }
         const cloned = cloneProposal(item);
         cloned.rollbackBlockedReason = typeof cloned.rollbackBlockedReason === "string" ? cloned.rollbackBlockedReason : null;
-        cloned.requiresManualIntervention = cloned.requiresManualIntervention === true;
+        if (cloned.status === "rejected" || cloned.status === "applied" || cloned.status === "rolled_back") {
+          if (clearManualIntervention(cloned)) repaired = true;
+        } else {
+          cloned.requiresManualIntervention = cloned.requiresManualIntervention === true;
+        }
         if (cloned.verifySummary?.outputPreview) {
           cloned.verifySummary.outputPreview = redactSecretString(cloned.verifySummary.outputPreview, this.readDynamicSecrets()).value;
         }
         this.proposals.set(item.id, cloned);
       }
+      // Never overwrite a partially loaded snapshot during repair.
+      if (this.proposals.size !== parsed.proposals.length) return;
     } catch {
       // Corrupt state entry is ignored rather than crashing assistant boot.
+      return;
     }
+    if (repaired) this.saveProposals();
   }
 
   private saveProposals(): void {
@@ -2374,7 +2390,7 @@ export class SelfEvolutionService {
         proposal.mergedCommitSha = null;
         proposal.rollbackReason = params.rollbackReason;
         proposal.rollbackBlockedReason = null;
-        proposal.requiresManualIntervention = false;
+        clearManualIntervention(proposal);
         const savedPatch = this.saveRecoveryPatchIfPresent(proposal);
         if (savedPatch) {
           proposal.recoveryPatchPath = savedPatch;
@@ -2459,7 +2475,7 @@ export class SelfEvolutionService {
       proposal.mergedCommitSha = postMergeHeadSha;
       proposal.rollbackReason = null;
       proposal.rollbackBlockedReason = null;
-      proposal.requiresManualIntervention = false;
+      clearManualIntervention(proposal);
       proposal.failureReason = null;
       proposal.updatedAt = this.nowIso();
       this.saveProposals();
@@ -2501,6 +2517,10 @@ export class SelfEvolutionService {
     if (proposal.status === "merging") {
       throw new Error(`Cannot reject proposal '${proposalId}' while merge is in progress.`);
     }
+    if (proposal.status === "rejected") {
+      if (clearManualIntervention(proposal)) this.saveProposals();
+      return cloneProposal(proposal);
+    }
 
     const note = typeof reason === "string" && reason.trim() ? reason.trim() : "Rejected";
     const actor = options.actor === "system" ? "system" : "user";
@@ -2526,19 +2546,17 @@ export class SelfEvolutionService {
       proposal.recoveryPatchPath = savedPatch;
     }
 
+    proposal.status = "rejected";
+    clearManualIntervention(proposal);
+    proposal.rejectionReason = note;
+    proposal.updatedAt = this.nowIso();
     this.cleanupWorktreeAndBranch(proposal, { forceDeleteBranch: true });
-
-    if (proposal.status !== "rejected") {
-      proposal.status = "rejected";
-      proposal.rejectionReason = note;
-      proposal.updatedAt = this.nowIso();
-      this.saveProposals();
-      this.emitAudit("evolution.rejected", {
-        proposalId: proposal.id,
-        approvalId: proposal.approvalId,
-        reason: note,
-      }, proposal.sessionId, actor);
-    }
+    this.saveProposals();
+    this.emitAudit("evolution.rejected", {
+      proposalId: proposal.id,
+      approvalId: proposal.approvalId,
+      reason: note,
+    }, proposal.sessionId, actor);
 
     return cloneProposal(proposal);
   }

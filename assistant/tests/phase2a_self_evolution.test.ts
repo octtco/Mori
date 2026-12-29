@@ -216,6 +216,33 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     expect(reloaded.listProposals({ status: "draft" }).map((p) => p.id)).toEqual([created.id]);
   });
 
+  test("loading legacy proposals clears archived alerts but preserves unresolved interventions", () => {
+    const { dataDir, repoRoot, db, ledger, service } = createHarness();
+    const draft = service.createProposal({
+      title: "Legacy alert",
+      summary: "Reload archived proposals",
+      rationale: "Prevent stale intervention banners",
+      evidenceRefs: ["trace:legacy"],
+    });
+    const archived = ["rejected", "applied", "rolled_back"];
+    const proposals = [...archived, "needs_attention", "rollback_failed"].map((status) => ({
+      ...draft, id: `evo_${status}`, status, requiresManualIntervention: true,
+      retentionExpiresAt: "2099-01-01T00:00:00.000Z",
+    }));
+    db.setState(SELF_EVOLUTION_STATE_KEY, JSON.stringify({ schemaVersion: 1, proposals }));
+
+    const reloaded = new SelfEvolutionService({ dataDir, repoRoot, db, ledger });
+    for (const status of archived) {
+      expect(reloaded.getProposal(`evo_${status}`)).toMatchObject({
+        status, requiresManualIntervention: false, retentionExpiresAt: null,
+      });
+    }
+    expect(reloaded.listProposals().filter((p) => p.requiresManualIntervention).map((p) => p.status).sort())
+      .toEqual(["needs_attention", "rollback_failed"]);
+    const saved = JSON.parse(db.getState(SELF_EVOLUTION_STATE_KEY)!);
+    expect(saved.proposals).toContainEqual(reloaded.getProposal("evo_rejected"));
+  });
+
   test("full happy path: prepareWorktree -> commit -> verify -> block self-review -> cross-review -> approval -> apply -> cleanup", async () => {
     const inboxNotifications: string[] = [];
     const appliedProposals: string[] = [];
@@ -295,6 +322,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
 
     const applied = await service.applyApprovedProposal(created.id, approval.id);
     expect(applied.status).toBe("applied");
+    expect(applied.requiresManualIntervention).toBe(false);
     expect(applied.preMergeHeadSha).toBe(initialMainHead);
     expect(applied.mergedCommitSha).toBeTruthy();
     expect(applied.mergedCommitSha).not.toBe(initialMainHead);
@@ -545,6 +573,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
 
     const rolledBack = await service.applyApprovedProposal(p.id, approval.id);
     expect(rolledBack.status).toBe("rolled_back");
+    expect(rolledBack.requiresManualIntervention).toBe(false);
     expect(rolledBack.preMergeHeadSha).toBe(preMergeHead);
     expect(rolledBack.mergedCommitSha).toBeNull();
     expect(rolledBack.rollbackReason).toContain("boot regression");
@@ -586,6 +615,29 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(initialHead);
     expect(fs.readFileSync(path.join(repoRoot, "assistant/src/agent/sample.ts"), "utf8")).toBe(dirtyContent);
     expect(service.getProposal(p.id)?.status).toBe("awaiting_approval");
+  });
+
+  test("rejectProposal closes needs_attention once, preserving recovery.patch and removing the worktree and branch", () => {
+    const { service, repoRoot, db } = createHarness();
+    const p = service.prepareWorktree(service.createProposal({
+      title: "Unfinished change",
+      summary: "Discard after inspection",
+      rationale: "Preserve recovery evidence",
+      evidenceRefs: ["trace:discard"],
+    }).id);
+    writeFileRel(p.worktreePath!, "assistant/src/agent/sample.ts", "export const SAMPLE = 42;\n");
+    const pending = service.markNeedsAttention(p.id, { code: "implement_failed", reason: "Interrupted" });
+    expect(pending.requiresManualIntervention).toBe(true);
+    expect(pending.retentionExpiresAt).toBeTruthy();
+
+    const rejected = service.rejectProposal(p.id, "Reviewed");
+    expect(rejected).toMatchObject({ status: "rejected", requiresManualIntervention: false, retentionExpiresAt: null });
+    expect(fs.existsSync(p.worktreePath!)).toBe(false);
+    expect(git(repoRoot, ["branch", "--list", p.branchName!])).toBe("");
+    expect(rejected.recoveryPatchPath).toBe(pending.recoveryPatchPath);
+    expect(fs.readFileSync(rejected.recoveryPatchPath!, "utf8")).toContain("+export const SAMPLE = 42;");
+    expect(service.rejectProposal(p.id, "Repeat")).toEqual(rejected);
+    expect(db.listAuditEvents(30).filter((ev) => ev.eventType === "evolution.rejected")).toHaveLength(1);
   });
 
   test("rejectProposal cleans up worktree, branch, and pending approval; changes_requested loops back to implementing", async () => {
@@ -950,6 +1002,9 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     expect(fs.readFileSync(path.join(hEdit.repoRoot, "assistant/src/agent/sample.ts"), "utf8")).toBe(concurrentEditContent);
     expect(hEdit.service.getProposal(pEdit.id)?.status).toBe("rollback_failed");
     expect(hEdit.db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.rollback_blocked")).toBe(true);
+    const closed = hEdit.service.rejectProposal(pEdit.id, "Manually reconciled");
+    expect(closed).toMatchObject({ status: "rejected", requiresManualIntervention: false, retentionExpiresAt: null });
+    expect(fs.readFileSync(path.join(hEdit.repoRoot, "assistant/src/agent/sample.ts"), "utf8")).toBe(concurrentEditContent);
 
     // Case B: Concurrent new commit on main during async postMergeHealthCheck -> MUST NOT reset --hard!
     let concurrentCommitSha = "";

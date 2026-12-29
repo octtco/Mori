@@ -488,6 +488,8 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
     expect(selfEvolution.listProposals({ status: "needs_attention" })).toHaveLength(10);
     const oldest = selfEvolution.getProposal(createdIds[0]!)!;
     expect(oldest.status).toBe("rejected");
+    expect(oldest.requiresManualIntervention).toBe(false);
+    expect(oldest.retentionExpiresAt).toBeNull();
     expect(oldest.recoveryPatchPath && fs.existsSync(oldest.recoveryPatchPath)).toBe(true);
     expect(fs.existsSync(oldest.worktreePath!)).toBe(false);
     const newest = selfEvolution.getProposal(createdIds[11]!)!;
@@ -498,6 +500,11 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
     fakeNowMs += 8 * 24 * 60 * 60 * 1000;
     const pruned = selfEvolution.pruneNeedsAttentionRetention();
     expect(pruned).toHaveLength(10);
+    for (const id of pruned) {
+      expect(selfEvolution.getProposal(id)).toMatchObject({
+        status: "rejected", requiresManualIntervention: false, retentionExpiresAt: null,
+      });
+    }
     expect(selfEvolution.listProposals({ status: "needs_attention" })).toHaveLength(0);
   });
 
@@ -719,10 +726,21 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
     expect(c7aVerify).toBe(1);
     expect(c7aReview).toBe(1);
     expect(res7a.proposal?.worktreePath && fs.existsSync(res7a.proposal.worktreePath)).toBe(true);
-    // Also verify `retryProposal` works directly from `needs_attention`!
-    const retryFromAttention = r7a.retryProposal(res7a.proposal!.id);
+    // A refused retry must leave the original intervention available.
+    const original = res7a.proposal!;
+    const refused = r7a.retryProposal(original.id, { implementerAgentId: "unavailable" });
+    expect(refused.started).toBe(false);
+    expect(selfEvolution.getProposal(original.id)).toEqual(original);
+    expect(fs.existsSync(original.worktreePath!)).toBe(true);
+
+    const retryFromAttention = r7a.retryProposal(original.id);
     expect(retryFromAttention.started).toBe(true);
-    await retryFromAttention.completion;
+    expect(selfEvolution.getProposal(original.id)).toMatchObject({
+      status: "rejected", requiresManualIntervention: false, retentionExpiresAt: null,
+    });
+    const retried = await retryFromAttention.completion!;
+    expect(retried.proposal?.status).toBe("needs_attention");
+    expect(retried.proposal?.requiresManualIntervention).toBe(true);
 
     // --- Historical Case 7b (`evo_64c8ae05ea89` mixed-format protocol failure via Dreaming unified pipeline):
     // Retries reviewer ONCE on same patch (0 extra implementer/verify!), then parks in `needs_attention`! ---

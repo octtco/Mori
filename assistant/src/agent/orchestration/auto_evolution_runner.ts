@@ -1299,7 +1299,7 @@ export class AutoEvolutionRunner {
     }
 
     const evidenceRefs = Array.from(new Set([...source.evidenceRefs, `retry_of:${source.id}`]));
-    return this.startDirectProposal({
+    const retry = this.startDirectProposal({
       title: source.title,
       summary: source.summary,
       rationale: source.rationale,
@@ -1310,6 +1310,10 @@ export class AutoEvolutionRunner {
       reviewerAgentId,
       sessionId: options?.sessionId?.trim() || source.sessionId || undefined,
     });
+    if (retry.started && source.status === "needs_attention") {
+      this.selfEvolution.rejectProposal(source.id, "用户已启动重试，原提案已归档。", { actor: "user" });
+    }
+    return retry;
   }
 
   public async processDreamReport(report: DreamReport, options?: { budgetExempt?: boolean }): Promise<AutoEvolutionRunnerResult> {
