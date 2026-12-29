@@ -383,7 +383,8 @@ describe("Self-Evolution Reliability Fixes", () => {
         acpAgentId: "agy",
         cwd: wtPath,
         worktreePath: wtPath,
-        pauseReason: "simulated timeout",
+        pauseReason: "denied",
+        lastOutcome: { kind: "blocked", reason: "permission_denied", detail: "denied", approvalId: "approval_1" },
       }),
     });
     app.db.updateSessionStatus(boundWork.id, "paused");
@@ -404,13 +405,28 @@ describe("Self-Evolution Reliability Fixes", () => {
         goal: "legacy",
         cwd: deletedWt,
         worktreePath: deletedWt,
-        pauseReason: "ACP client is not alive for initialize.",
+        pauseReason: "expired",
+        lastOutcome: { kind: "blocked", reason: "approval_expired", detail: "expired", approvalId: "approval_2" },
       }),
     });
     app.db.updateSessionStatus(legacyZombie.id, "paused");
     const cleaned = app.workSessions.reconcileDeletedEvolutionWorktreeSessions(path.join(dataDir, "evolution", "worktrees"));
     expect(cleaned).toContain(legacyZombie.id);
     expect(app.db.getSession(legacyZombie.id)?.status).toBe("cancelled");
+
+    const failed = app.db.createSession({
+      kind: "work", channel: "work", title: "failed", dataClass: "personal",
+      taskSpecJson: JSON.stringify({ goal: "failed", cwd: deletedWt, lastOutcome: { kind: "failed", reason: "crash", retryable: false } }),
+    });
+    app.db.updateSessionStatus(failed.id, "paused");
+    expect(app.workSessions.cancelWorkSessionsForWorktree(deletedWt)).toEqual([failed.id]);
+    for (const work of [boundWork, legacyZombie, failed]) {
+      const after = app.workSessions.getWorkSessionDetail(work.id);
+      expect(after.session.status).toBe("cancelled");
+      expect(after.spec.lastOutcome).toEqual(JSON.parse(work.taskSpecJson!).lastOutcome);
+      expect(app.db.listAuditEvents(50).find(e => e.eventType === "work.control_cancel" && e.sessionId === work.id)?.actor).toBe("system");
+      expect(() => app.workSessions.controlWorkSession(work.id, "resume")).toThrow(/已取消/);
+    }
 
     // Direct ACP execution against a missing explicit worktreePath surfaces clear Chinese error (never cryptic initialize failure)
     const acpRes = await app.acpExecutor.execute({

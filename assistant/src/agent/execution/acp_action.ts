@@ -217,31 +217,95 @@ export function computeAcpExactActionFingerprint(params: {
 }
 
 export function isEditAcpRequest(toolKind: string, toolName: string): boolean {
-  return EDIT_TOOL_KINDS.has(toolKind) || (toolKind === "other" && EDIT_TOOL_NAMES.has(toolName));
+  return EDIT_TOOL_KINDS.has(toolKind) || EDIT_TOOL_NAMES.has(toolName);
 }
 
 export interface ShellAction {
+  cwd: string;
+  commands: Array<{ bin: string; argv: string[] }>;
+  hasUnquotedOperator: boolean;
+  hasInputRedirect: boolean;
+  hasOutputRedirect: boolean;
+  hasHereDoc: boolean;
+  hasExpansion: boolean;
+  hasSearch: boolean;
+  hasCommandSubstitution: boolean;
+  hasGlob: boolean;
+  inspectionOptionsSafe: boolean;
+  hasOperand: boolean;
   paths: string[];
   redirects: string[];
   inspection: string;
   ambiguous: boolean;
 }
 
+// Only promote options whose operand semantics we understand. In particular, a pattern
+// file is a read target but does not supply the directory searched by rg.
+const SEARCH_BINS = new Set(["rg", "grep", "egrep", "fgrep"]);
+const SEARCH_FLAGS = new Set([
+  "--line-number", "--ignore-case", "--fixed-strings", "--word-regexp", "--invert-match",
+  "--only-matching", "--count", "--files-with-matches", "--files-without-match", "--with-filename",
+  "--no-filename", "--quiet", "--text", "--no-messages", "--recursive", "--smart-case",
+  "--files", "--no-heading", "--heading", "--json", "--stats", "--column", "--no-config",
+]);
+const SEARCH_VALUES = new Set([
+  "--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+  "--glob", "--iglob", "--type", "--type-not", "--max-depth", "--color", "--ignore-file",
+  "--exclude", "--include", "--exclude-dir", "--exclude-from",
+]);
+const FILE_FLAGS: Record<string, RegExp> = {
+  cat: /^-[benstuvAET]+$/,
+  head: /^-(?:[qv]+|\d+|[nc]\d+)$/,
+  tail: /^-(?:[qv]+|\d+|[nc]\d+)$/,
+  wc: /^-[clmwL]+$/,
+  stat: /^-[xrs]+$/,
+  ls: /^-[aAdFhilnprStTU1]+$/,
+};
+
 // Keep shell operators distinct from quoted argv. This is a classifier, never a shell evaluator.
 export function parseShellAction(command: string, cwd = process.cwd(), rawInput?: Record<string, unknown>): ShellAction {
   const paths: string[] = [], redirects: string[] = [], segments: string[] = [];
   let dir = cwd;
-  const resolve = (file: string, base = dir) => path.resolve(base, file.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, os.homedir()));
+  let ambiguousPath = false;
+  const resolve = (file: string, base = dir) => {
+    // Resolving a/.. lexically can erase a symlink traversal before the realpath check.
+    if (file.includes("/..")) {
+      let descended = false;
+      for (const part of file.split("/")) {
+        if (!part || part === ".") continue;
+        if (part === "..") ambiguousPath ||= descended;
+        else descended = true;
+      }
+    }
+    if (file.startsWith("~") && file !== "~" && !file.startsWith("~/")) ambiguousPath = true;
+    return path.resolve(base, file.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, os.homedir()));
+  };
   const workdir = rawInput?.cwd ?? rawInput?.Cwd ?? rawInput?.workdir ?? rawInput?.workingDirectory ?? rawInput?.working_directory;
   if (typeof workdir === "string" && workdir.trim()) dir = resolve(workdir.trim());
+  const action: ShellAction = {
+    cwd: dir, paths, redirects, commands: [], ambiguous: false, inspection: "",
+    hasUnquotedOperator: false, hasInputRedirect: false, hasOutputRedirect: false,
+    hasHereDoc: false, hasExpansion: false, hasCommandSubstitution: false, hasSearch: false, hasGlob: false,
+    inspectionOptionsSafe: true, hasOperand: false,
+  };
   const inspect = (words: string[]) => {
     if (!words.length) return;
+    action.commands.push({ bin: words[0]!, argv: words.slice(1) });
     let pos = 0;
     while (/^(?:\w+=|env$|command$|time$)/.test(words[pos] ?? "")) pos++;
     const bin = path.basename(words[pos] ?? "");
-    const search = /^(?:rg|grep|egrep|fgrep)$/.test(bin);
+    const search = SEARCH_BINS.has(bin);
+    if (search) action.hasSearch = true;
     const script = /^(?:python[23]?|node|bun)$/.test(bin);
-    let pattern = false, base = dir, gitSubcommand = "";
+    let pattern = false, options = true, base = dir, gitSubcommand = "";
+    const fileFlags = Object.hasOwn(FILE_FLAGS, bin) ? FILE_FLAGS[bin] : undefined;
+    const addOperand = (value: string) => {
+      if (!value || value === "-") action.inspectionOptionsSafe = false;
+      else {
+        paths.push(resolve(value));
+        action.hasOperand = true;
+      }
+    };
     for (let i = pos + 1; i < words.length; i++) {
       const arg = words[i]!;
       if (script && ["-c", "-e", "--eval"].includes(arg)) {
@@ -254,18 +318,67 @@ export function parseShellAction(command: string, cwd = process.cwd(), rawInput?
           const nested = parseShellAction(match[1]!, dir);
           paths.push(...nested.paths);
           redirects.push(...nested.redirects);
+          action.hasExpansion ||= nested.hasExpansion;
+          action.hasCommandSubstitution ||= nested.hasCommandSubstitution;
+          action.hasSearch ||= nested.hasSearch;
           segments.push(nested.inspection);
         }
         words[i] = "<script>";
         continue;
       }
+      if ((search || fileFlags) && options && arg === "--") {
+        options = false;
+        continue;
+      }
       if (search) {
-        if (/^(?:-g|--glob|--type|-t|-A|-B|-C|--exclude|--include)$/.test(arg)) { words[++i] = "_"; continue; }
-        if (/^(?:-e|--regexp)$/.test(arg)) { words[++i] = "_"; pattern = true; continue; }
-        if (/^(?:-e.+|--regexp=)/.test(arg)) { words[i] = "_"; pattern = true; continue; }
-        if (arg === "-f" || arg === "--file") { pattern = true; continue; }
-        if (arg.startsWith("-")) continue;
-        if (!pattern) { words[i] = "_"; pattern = true; continue; }
+        if (options && arg.startsWith("-") && arg !== "-") {
+          const rg = bin === "rg";
+          let flag: string | undefined, value: string | undefined;
+          if (arg.startsWith("--")) {
+            const eq = arg.indexOf("=");
+            flag = eq < 0 ? arg : arg.slice(0, eq);
+            if (eq >= 0) value = arg.slice(eq + 1);
+            if (flag === "--files" && rg) pattern = true;
+            if (SEARCH_FLAGS.has(flag) || (!rg && flag === "--color")) continue;
+            if (!SEARCH_VALUES.has(flag)) { action.inspectionOptionsSafe = false; continue; }
+          } else {
+            const values = rg ? "efgmTtABC" : "efmABC";
+            const flags = rg ? "nNiIsSFwvoHlhcqUaPbx" : "nriIEGFwvxoHlhcqsaPTb";
+            for (let k = 1; k < arg.length; k++) {
+              const key = arg[k]!;
+              if (values.includes(key)) {
+                flag = "-" + key;
+                value = arg.slice(k + 1) || undefined;
+                break;
+              }
+              if (!flags.includes(key)) action.inspectionOptionsSafe = false;
+            }
+            if (!flag) continue;
+          }
+          if (value === undefined) value = words[++i];
+          if (flag === "-e" || flag === "--regexp" || flag === "-f" || flag === "--file") pattern = true;
+          if (value === undefined) { action.inspectionOptionsSafe = false; continue; }
+          if (["-f", "--file", "--ignore-file", "--exclude-from"].includes(flag)) {
+            if (!value || value === "-") action.inspectionOptionsSafe = false;
+            else paths.push(resolve(value));
+          } else words[i] = "_";
+          continue;
+        }
+        if (!pattern) { words[i] = "_"; pattern = true; }
+        else addOperand(arg);
+        continue;
+      }
+      if (fileFlags) {
+        if (!options || !arg.startsWith("-")) addOperand(arg);
+        else if ((bin === "head" || bin === "tail") && ["-n", "-c", "--lines", "--bytes"].includes(arg)) {
+          if (/^[+-]?\d+$/.test(words[i + 1] ?? "")) i++;
+          else action.inspectionOptionsSafe = false;
+        } else if (!fileFlags.test(arg)) action.inspectionOptionsSafe = false;
+        continue;
+      }
+      if (gitSubcommand === "commit" && (arg === "-m" || arg === "--message") && !words.slice(0, i).includes("--")) {
+        i++;
+        continue;
       }
       if (bin === "git" && arg === "-C") {
         base = resolve(words[++i] ?? "", base);
@@ -283,14 +396,15 @@ export function parseShellAction(command: string, cwd = process.cwd(), rawInput?
       if (bin === "cd") {
         dir = resolve(arg);
         paths.push(dir);
-      } else if (search || /^(?:cat|head|tail|less|more|wc|stat|cp|mv|rm|mkdir|touch|tee|chmod|unlink|ls|du|source|realpath|install|truncate|shred)$/.test(bin)
-        || (bin === "sed" && i === words.length - 1 && i > pos + 1)
+      } else if (/^(?:less|more|cp|mv|rm|mkdir|touch|tee|chmod|unlink|du|source|realpath|install|truncate|shred)$/.test(bin)
+        || (bin === "sed" && i > pos + 1)
         || (bin === "git" && (words.includes("--") && i > words.indexOf("--")
-          || ["add", "show", "diff", "restore", "checkout", "rm", "mv"].includes(gitSubcommand)))
+          || ["add", "show", "diff", "restore", "checkout", "rm", "mv", "reset", "clean", "commit", "update-index", "checkout-index"].includes(gitSubcommand)))
         || /^(?:\.{1,2}\/|~\/|\/|\$HOME\/)/.test(arg)) {
         paths.push(resolve(arg, base));
       }
     }
+    if (search && !pattern) action.inspectionOptionsSafe = false;
     segments.push(words.join(" "));
   };
 
@@ -308,16 +422,28 @@ export function parseShellAction(command: string, cwd = process.cwd(), rawInput?
   };
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
+    if (quote !== "'" && (ch === "$" || ch === "\x60")) {
+      action.hasExpansion = true;
+      if (ch === "\x60" || command[i + 1] === "(") action.hasCommandSubstitution = true;
+    }
+    if (!quote && "*?[]{}".includes(ch)) action.hasGlob = true;
     if (ch === "\\" && quote !== "'" && i + 1 < command.length) {
-      token += command[++i]; started = true;
+      const next = command[++i]!;
+      if (next === "\n") continue;
+      if (quote && !'\\$"\x60'.includes(next)) token += "\\";
+      token += next; started = true;
     } else if (quote) {
       if (ch === quote) quote = "";
       else token += ch;
     } else if (ch === "'" || ch === '"') {
       quote = ch; started = true;
     } else if (ch === "<" && command[i + 1] === "<") {
+      action.hasHereDoc = action.hasInputRedirect = true;
       flush(); i++;
     } else if (ch === ">" || ch === "<" || (ch === "&" && command[i + 1] === ">")) {
+      if (ch === "<") action.hasInputRedirect = true;
+      else action.hasOutputRedirect = true;
+      if (ch === "&") action.hasUnquotedOperator = true;
       if (/^\d+$/.test(token)) { token = ""; started = false; }
       flush();
       if (ch === "&") i++;
@@ -325,10 +451,13 @@ export function parseShellAction(command: string, cwd = process.cwd(), rawInput?
       if (command[i + 1] === "&" && /\d/.test(command[i + 2] ?? "")) { i += 2; continue; }
       redirect = ch;
     } else if (/[;&|\n()]/.test(ch)) {
+      action.hasUnquotedOperator = true;
       flush(); inspect(words); words = [];
-    } else if (/\s/.test(ch)) flush();
+    } else if (ch === " " || ch === "\t") flush();
     else { token += ch; started = true; }
   }
   flush(); inspect(words);
-  return { paths, redirects, inspection: segments.join(" ; "), ambiguous: !!quote || !!redirect };
+  action.ambiguous = ambiguousPath || !!quote || !!redirect;
+  action.inspection = segments.join(" ; ");
+  return action;
 }

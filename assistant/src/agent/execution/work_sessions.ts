@@ -1754,11 +1754,10 @@ export class WorkSessionManager {
       const specCwd = spec.cwd?.trim() ? path.resolve(spec.cwd.trim()) : null;
       if (specWt !== targetResolved && specCwd !== targetResolved) continue;
       try {
-        this.controlWorkSession(w.id, "cancel", reason);
+        this.controlWorkSession(w.id, "cancel", reason, { actor: "system", preserveDiagnosticOutcome: true });
         cancelledIds.push(w.id);
       } catch (err) {
-        // Best-effort cancellation per session so one failure does not block others.
-        void err;
+        console.error("[work.cleanup] Failed to cancel worktree session", w.id, err);
       }
     }
     return cancelledIds;
@@ -1786,11 +1785,10 @@ export class WorkSessionManager {
       if (!resolvedCandidate.startsWith(basePrefix)) continue;
       if (fs.existsSync(resolvedCandidate)) continue;
       try {
-        this.controlWorkSession(w.id, "cancel", reason);
+        this.controlWorkSession(w.id, "cancel", reason, { actor: "system", preserveDiagnosticOutcome: true });
         cancelledIds.push(w.id);
       } catch (err) {
-        // Fail-open on startup reconciliation.
-        void err;
+        console.error("[work.reconcile] Failed to cancel deleted worktree session", w.id, err);
       }
     }
     return cancelledIds;
@@ -1980,6 +1978,8 @@ export class WorkSessionManager {
     options?: {
       bumpTaskRevision?: boolean;
       approvalGrantId?: string;
+      actor?: "user" | "system";
+      preserveDiagnosticOutcome?: boolean;
       sourceMessageIds?: readonly string[];
       callerScope?: ChannelDataScope;
       temporaryOverride?: Omit<TemporaryConstraintOverride, "taskRevision">;
@@ -2000,7 +2000,11 @@ export class WorkSessionManager {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work") throw new Error(`Work session not found: ${workSessionId}`);
     if (session.status === "cancelled" && action !== "cancel") throw new Error("已取消的事务不可再变更状态。");
-    this.db.appendAuditEvent({ eventType: `work.control_${action}`, sessionId: workSessionId, actor: "user", dataClass: session.dataClass, payload: { note: note ?? null } });
+    if (action === "resume" && options?.approvalGrantId !== undefined
+      && this.sideEffects.getApproval(options.approvalGrantId)?.status !== "approved") {
+      throw new Error("指定审批尚未批准或已失效，无法恢复事务。");
+    }
+    this.db.appendAuditEvent({ eventType: `work.control_${action}`, sessionId: workSessionId, actor: options?.actor ?? "user", dataClass: session.dataClass, payload: { note: note ?? null } });
     const disclosedSideEffects = this.sideEffects.listExecutions(workSessionId, 100)
       .filter((e) => e.sideEffect && (e.status === "completed" || e.status === "unknown" || e.status === "pending"))
       .map((e) => ({ id: e.id, toolName: e.toolName, status: e.status }));
@@ -2120,8 +2124,10 @@ export class WorkSessionManager {
       if (attemptId) this.db.updateWorkAttempt(attemptId, {
         status: action === "pause" ? "paused" : "cancelled", finishedAt: new Date().toISOString(), errorText: note ?? null,
       });
-      if (action === "cancel") spec.lastOutcome = {
-        kind: "cancelled", reason: "user", taskId: workSessionId, taskRevision: nextTaskRevision, attemptId: attemptId ?? undefined,
+      const preserve = options?.preserveDiagnosticOutcome && (spec.lastOutcome?.kind === "blocked" || spec.lastOutcome?.kind === "failed");
+      if (action === "cancel" && !preserve) spec.lastOutcome = {
+        kind: "cancelled", reason: options?.actor === "system" ? "superseded" : "user",
+        taskId: workSessionId, taskRevision: nextTaskRevision, attemptId: attemptId ?? undefined,
       };
       if (!spec.deliveryIntent || spec.deliveryIntent.state !== "suppressed") {
         spec.deliveryIntent = deliveryIntent({ ...session, taskRevision: nextTaskRevision }, action === "pause" ? "paused" : "cancelled", true);
@@ -2927,6 +2933,9 @@ export class WorkSessionManager {
           detail: curState.blocker || "外部操作结果未知，须先核实外部结果。",
           operationIds: curState.executions.filter((e) => e.status === "unknown" || e.executionState === "unknown").map((e) => e.id),
         };
+      }
+      if (result.outcome?.kind === "blocked" && (result.outcome.reason === "permission_denied" || result.outcome.reason === "approval_expired")) {
+        return { ...result.outcome, ...common };
       }
       if (curState.blocker || result.pendingApprovalId) {
         return { ...common, evidence: result.outcome?.evidence, kind: "blocked", reason: "approval_required", detail: curState.blocker || "仍有操作等待审批。",

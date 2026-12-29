@@ -45,6 +45,8 @@ export type SelfEvolutionAttentionCode =
   | "review_protocol_error"
   | "review_incomplete"
   | "approval_required"
+  | "permission_denied"
+  | "approval_expired"
   | "implement_failed"
   | "verify_failed";
 

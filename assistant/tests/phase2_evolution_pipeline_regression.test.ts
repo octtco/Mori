@@ -546,7 +546,7 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
         reviewerRunner: opts.reviewerRunner,
       });
 
-    // --- Historical Case 1 (`evo_6ae7e47d157f`): Approval expired, 0 edits -> rejected cleanly (actor=system), 0 verify/review ---
+    // --- Historical Case 1 (`evo_6ae7e47d157f`): Approval expired, 0 edits -> retain worktree, 0 verify/review ---
     let c1Verify = 0;
     let c1Review = 0;
     const origVerify = selfEvolution.verifyWorktree.bind(selfEvolution);
@@ -567,7 +567,9 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
       rationale: "Replay historical failure #1",
       targetFiles: ["assistant/src/agent/core/sample.ts"],
     }).completion!;
-    expect(res1.proposal?.status).toBe("rejected");
+    expect(res1.proposal).toMatchObject({ status: "needs_attention", attentionCode: "approval_expired" });
+    expect(fs.existsSync(res1.proposal!.worktreePath!)).toBe(true);
+    expect(runGit(res1.proposal!.worktreePath!, ["branch", "--show-current"])).toBe(res1.proposal!.branchName!);
     expect(c1Verify).toBe(0);
     expect(c1Review).toBe(0);
 
@@ -583,7 +585,7 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
           workSessionStatus: "paused",
         };
       },
-      reviewerRunner: async () => ({ ok: true, verdict: "approved", summary: "ok", structuredFindings: [] }),
+      reviewerRunner: async () => { c1Review++; throw new Error("unexpected review"); },
     });
     const res2 = await r2.startDirectProposal({
       title: "Case 2 evo_62e1ca310d87",
@@ -592,7 +594,11 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
       targetFiles: ["assistant/src/agent/core/sample.ts"],
     }).completion!;
     expect(res2.proposal?.status).toBe("needs_attention");
-    expect(res2.proposal?.attentionCode).toBe("implement_failed");
+    expect(res2.proposal?.attentionCode).toBe("approval_expired");
+    expect(c1Verify).toBe(0);
+    expect(c1Review).toBe(0);
+    expect(runGit(res2.proposal!.worktreePath!, ["branch", "--show-current"])).toBe(res2.proposal!.branchName!);
+    expect(runGit(res2.proposal!.worktreePath!, ["status", "--porcelain"])).toBe("");
     expect(res2.proposal?.worktreePath && fs.existsSync(res2.proposal.worktreePath)).toBe(true);
     expect(res2.proposal?.recoveryPatchPath && fs.existsSync(res2.proposal.recoveryPatchPath)).toBe(true);
 
@@ -808,6 +814,89 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
       "SELECT name, status, error_code FROM trace_spans WHERE task_id = ?",
     ).all(prop7b.id);
     expect(spans7b.some((s) => s.name === "evolution.review_protocol_retry" && s.status === "error" && s.error_code === "evolution_review_protocol_error")).toBe(true);
+  });
+
+  test.each([
+    ["implement", "permission_denied", "clean"],
+    ["implement", "permission_denied", "dirty"],
+    ["implement", "approval_expired", "clean"],
+    ["implement", "approval_expired", "dirty"],
+    ["implement", "scope_violation", "clean"],
+    ["implement", "isolation_unavailable", "clean"],
+    ["implement", "unknown", "clean"],
+    ["implement", "permission_denied", "kernel"],
+    ["repair", "approval_expired", "dirty"],
+    ["review", "permission_denied", "clean"],
+    ["review", "permission_denied", "dirty"],
+    ["review", "approval_expired", "clean"],
+    ["review", "approval_expired", "dirty"],
+    ["review", "permission_denied", "kernel"],
+    ["revision", "permission_denied", "dirty"],
+  ] as const)("evo_4752c6eab344: %s %s with %s tree stops at the fence", async (stage, reason, tree) => {
+    const repoRoot = createTempRepo("pa-p2-interrupted-");
+    const dataDir = makeTempDir("pa-p2-interrupted-data-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    cleanups.push(() => db.close());
+    const calls: string[] = [];
+    const target = "assistant/src/agent/core/sample.ts";
+    const selfEvolution = new SelfEvolutionService({
+      db, repoRoot, dataDir, ledger: new SideEffectLedger(db),
+      verifyCommandRunner: async () => {
+        calls.push("verify");
+        return { ok: stage !== "repair", exitCode: stage === "repair" ? 1 : 0, output: "verify", durationMs: 1 };
+      },
+    });
+    const interrupt = (wt: string) => {
+      if (tree === "kernel") fs.writeFileSync(path.join(wt, "assistant/src/kernel/db.ts"), "forbidden");
+      if (tree === "dirty") fs.writeFileSync(path.join(wt, target), "export const sample = 3;\n");
+      return {
+        ok: false, workSessionStatus: "paused", error: reason,
+        ...(reason === "unknown" ? { outcomeKind: "unknown" as const } : { outcomeKind: "blocked" as const, blockReason: reason }),
+      };
+    };
+    const runner = new AutoEvolutionRunner({
+      db, selfEvolution,
+      dreamingService: { getTraceStore: () => undefined, enqueueTailNotice: () => undefined } as any,
+      acpCapabilityStore: { getRosterSnapshot: () => ({
+        entries: ["agy", "codex"].map(agentId => ({ agentId, ready: true, enabled: true, nodeId: "local" })),
+      }) } as any,
+      selectAgentPair: () => ({ implementerAgentId: "agy", reviewerAgentId: "codex" }),
+      implementerRunner: async (_proposal, wt, opts) => {
+        calls.push(opts?.feedback?.kind ?? "implement");
+        if (stage === "implement" || opts?.feedback) return interrupt(wt);
+        fs.writeFileSync(path.join(wt, target), "export const sample = 2;\n");
+        return { ok: true };
+      },
+      reviewerRunner: async (proposal, wt) => {
+        calls.push("review");
+        if (stage === "revision") return completedReview(db, proposal, "fix", [
+          { id: "B1", severity: "blocker", file: target, issue: "replace sample", evidence: "sample === 2" },
+        ]);
+        return { ...interrupt(wt), verdict: "changes_requested", summary: reason, protocolError: true };
+      },
+    });
+    const result = await runner.startDirectProposal({
+      title: stage + reason + tree, summary: reason, rationale: "preserve interrupted run", targetFiles: [target],
+    }).completion!;
+    const proposal = result.proposal!;
+    expect(calls).toEqual({
+      implement: ["implement"],
+      repair: ["implement", "verify", "verify_failed"],
+      review: ["implement", "verify", "review"],
+      revision: ["implement", "verify", "review", "review_changes_requested"],
+    }[stage]);
+    if (tree === "kernel") {
+      expect(proposal.status).toBe("rejected");
+      expect(proposal.rejectionReason).toContain("assistant/src/kernel/db.ts");
+      expect(fs.existsSync(proposal.worktreePath!)).toBe(false);
+      expect(runGit(repoRoot, ["branch", "--list", proposal.branchName!])).toBe("");
+      return;
+    }
+    expect(proposal.status).toBe("needs_attention");
+    expect(proposal.attentionCode).toBe(reason === "permission_denied" || reason === "approval_expired" ? reason : "implement_failed");
+    expect(runGit(proposal.worktreePath!, ["branch", "--show-current"])).toBe(proposal.branchName!);
+    expect(runGit(proposal.worktreePath!, ["status", "--porcelain"])).toBe("");
+    if (tree === "dirty") expect(fs.readFileSync(proposal.recoveryPatchPath!, "utf8")).toContain("sample = 3");
   });
 
   test("Empty implementation and unchanged verification repair stop without repeating checks", async () => {

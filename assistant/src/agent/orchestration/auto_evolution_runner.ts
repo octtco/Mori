@@ -204,6 +204,20 @@ function isCancelledAttempt(result: { outcomeKind?: ExecutionOutcomeKind; attemp
   return result.outcomeKind === "cancelled" || result.attemptStatus === "cancelled" || result.attemptStatus === "superseded";
 }
 
+interface InterruptedPass {
+  ok: false;
+  stage: "implement" | "verify" | "path_fence" | "no_change";
+  reason: string;
+  outcomeKind?: ExecutionOutcomeKind;
+  blockReason?: ExecutionBlockReason | null;
+  pendingApprovalId?: string | null;
+  cancelled?: boolean;
+}
+
+function permissionAttentionCode(reason?: ExecutionBlockReason | null) {
+  return reason === "permission_denied" || reason === "approval_expired" ? reason : undefined;
+}
+
 interface ClassifiedReviewGate {
   approvalBlocked: boolean;
   cancelled: boolean;
@@ -415,16 +429,7 @@ export class AutoEvolutionRunner {
     initialFeedback?: AutoEvolutionImplementerFeedback;
     phasePrefix?: string;
     previousPatchIdentity?: { headSha: string | null; patchSha256: string | null } | null;
-  }): Promise<
-    | { ok: true; verified: SelfEvolutionProposal }
-    | {
-        ok: false;
-        stage: "implement" | "verify" | "path_fence" | "no_change" | "blocked_approval";
-        reason: string;
-        pendingApprovalId?: string | null;
-        cancelled?: boolean;
-      }
-  > {
+  }): Promise<{ ok: true; verified: SelfEvolutionProposal } | InterruptedPass> {
     const { proposal, worktreePath, sessionId, evoTraceId, evoRootSpanId, ignoreBackgroundPause } = params;
     const prefix = params.phasePrefix ?? "";
 
@@ -434,19 +439,14 @@ export class AutoEvolutionRunner {
         ...(params.initialFeedback ? { feedback: params.initialFeedback } : {}),
       }),
     );
-    if (impl.outcomeKind === "no_change") {
-      return { ok: false, stage: "no_change", reason: impl.error || "实现未交付有效改动。" };
-    }
     if (!impl.ok || (impl.outcomeKind && impl.outcomeKind !== "succeeded") || isCancelledAttempt(impl)) {
-      if (impl.outcomeKind === "blocked" && impl.blockReason === "approval_required") {
-        return {
-          ok: false,
-          stage: "blocked_approval",
-          reason: impl.error || "等待人工审批，已保留隔离工作树与现场。",
-          pendingApprovalId: impl.pendingApprovalId ?? null,
-        };
-      }
-      return { ok: false, stage: "implement", reason: impl.error || "Implementer failed.", cancelled: isCancelledAttempt(impl) };
+      const noChange = impl.outcomeKind === "no_change";
+      return {
+        ok: false, stage: noChange ? "no_change" : "implement",
+        reason: impl.error || (noChange ? "实现未交付有效改动。" : "Implementer failed."),
+        outcomeKind: impl.outcomeKind, blockReason: impl.blockReason,
+        pendingApprovalId: impl.pendingApprovalId, cancelled: isCancelledAttempt(impl),
+      };
     }
 
     // Safely auto-commit clean, path-fence-verified edits if the implementer forgot `git commit`.
@@ -510,17 +510,10 @@ export class AutoEvolutionRunner {
         };
       }
       if (!repairImpl.ok || (repairImpl.outcomeKind && repairImpl.outcomeKind !== "succeeded") || isCancelledAttempt(repairImpl)) {
-        if (repairImpl.outcomeKind === "blocked" && repairImpl.blockReason === "approval_required") {
-          return {
-            ok: false,
-            stage: "blocked_approval",
-            reason: repairImpl.error || "验证修复阶段等待人工审批，已保留隔离工作树与现场。",
-            pendingApprovalId: repairImpl.pendingApprovalId ?? null,
-          };
-        }
         return {
-          ok: false,
-          stage: "verify",
+          ok: false, stage: "verify",
+          outcomeKind: repairImpl.outcomeKind, blockReason: repairImpl.blockReason,
+          pendingApprovalId: repairImpl.pendingApprovalId,
           reason: `${verified.failureReason || "Evolution verification failed."}（自动修复第 ${repairRound} 轮未完成：${repairImpl.error || "unknown"}）`,
           cancelled: isCancelledAttempt(repairImpl),
         };
@@ -592,7 +585,7 @@ export class AutoEvolutionRunner {
     let gate = classifyReviewGate(review, expectedPatch);
     // Plan §3.14: Allow exactly 1 same-patch re-submission on structured protocol failure without
     // burning a code revision round.
-    if (gate.protocolError) {
+    if (gate.protocolError && this.selfEvolution.inspectWorktreePathFence(params.proposal.id).allowed) {
       review = await runOnce(true, review.protocolErrorCode || "malformed_review_output");
       gate = classifyReviewGate(review, expectedPatch);
     }
@@ -790,8 +783,6 @@ export class AutoEvolutionRunner {
       pendingApprovalId: string | null | undefined,
       reason: string,
     ) => {
-      const fence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
-      if (!fence.allowed) return rejectFence(fence);
       traceOutcome = "aborted";
       traceErrorCode = "evolution_awaiting_permission_approval";
       const preserved = this.selfEvolution.getProposal(proposal.id) ?? preservedFallback;
@@ -819,9 +810,14 @@ export class AutoEvolutionRunner {
       reason: string,
       summaryPrefix: string,
       desiredTraceOutcome: "error" | "aborted" = "error",
+      fence = this.selfEvolution.inspectWorktreePathFence(proposal.id),
     ) => {
-      const fence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
       if (!fence.allowed) return rejectFence(fence);
+      if (fence.dirtyFiles.length) {
+        const saved = this.selfEvolution.commitIsolatedWorktreeChangesIfSafe(proposal.id);
+        if (saved.pathFenceBlocked) return rejectFence(this.selfEvolution.inspectWorktreePathFence(proposal.id));
+        if (saved.blockedReason) reason += "（未自动提交：" + saved.blockedReason + "）";
+      }
       traceOutcome = desiredTraceOutcome;
       traceErrorCode = errorCode;
       const marked = this.selfEvolution.markNeedsAttention(proposal.id, { code, reason, actor: "system", diffBudget: budget });
@@ -830,7 +826,7 @@ export class AutoEvolutionRunner {
       this.dreamingService.enqueueTailNotice({
         id: `${noticePrefix}_attention_${proposal.id}`,
         source: "evolution",
-        text: `${modeLabel} ${proposal.id} 需人工介入（${code}），已保留分支与补丁：${reason}`,
+        text: `${modeLabel} ${proposal.id} 需人工介入（${code}），已保留隔离工作树：${reason}`,
       });
       this.notifyOutcome({
         proposal: marked,
@@ -869,6 +865,30 @@ export class AutoEvolutionRunner {
       return rejectHard("evolution_path_fence_blocked", fenceReason(fence), `${modeLabel}触发红线围栏已驳回`, "rejected");
     };
 
+    const interruptPass = (pass: InterruptedPass, current: SelfEvolutionProposal, revision = false) => {
+      const fence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
+      if (!fence.allowed) return rejectFence(fence);
+      if (pass.stage === "path_fence") {
+        return rejectHard("evolution_path_fence_blocked", pass.reason, modeLabel + "触发红线围栏已驳回", "rejected");
+      }
+      if (pass.outcomeKind === "blocked" && pass.blockReason === "approval_required") {
+        return parkForApproval(current, revision ? "修订" : "", pass.pendingApprovalId, pass.reason);
+      }
+      if (pass.stage === "no_change") {
+        return revision
+          ? parkNeedsAttention("revision_no_change", "evolution_revision_no_change", pass.reason, modeLabel + "修订无有效代码变化", "error", fence)
+          : parkNeedsAttention("no_change", "evolution_no_change", pass.reason, modeLabel + "无有效改动", "error", fence);
+      }
+      const verifying = pass.stage === "verify";
+      const code = permissionAttentionCode(pass.blockReason) ?? (verifying ? "verify_failed" : "implement_failed");
+      const errorCode = pass.cancelled ? "evolution_implement_aborted" : "evolution_" + code;
+      const label = modeLabel + (revision ? "修订" : "") + (verifying ? "验证未通过" : "实现中断");
+      if (!fence.hasChanges && pass.outcomeKind !== "blocked" && pass.outcomeKind !== "unknown") {
+        return rejectHard(errorCode, pass.reason, modeLabel + (verifying ? "验证失败" : "实现失败"), "failed", pass.cancelled);
+      }
+      return parkNeedsAttention(code, errorCode, pass.reason, label, pass.cancelled ? "aborted" : "error", fence);
+    };
+
     try {
       const prepared = await this.runEvolutionPhase(evoTraceId, evoRootSpanId, "prepare_worktree", proposal.id, sessionId, () =>
         this.selfEvolution.prepareWorktree(proposal.id),
@@ -882,37 +902,7 @@ export class AutoEvolutionRunner {
         evoRootSpanId,
         ignoreBackgroundPause,
       });
-      if (!firstPass.ok) {
-        if (firstPass.stage === "blocked_approval") {
-          return parkForApproval(prepared, "", firstPass.pendingApprovalId, firstPass.reason);
-        }
-        if (firstPass.stage === "no_change") {
-          return parkNeedsAttention("no_change", "evolution_no_change", firstPass.reason, `${modeLabel}无有效改动`);
-        }
-        if (firstPass.stage === "path_fence") {
-          return rejectHard("evolution_path_fence_blocked", firstPass.reason, `${modeLabel}触发红线围栏已驳回`, "rejected");
-        }
-        const fenceCheck = this.selfEvolution.inspectWorktreePathFence(proposal.id);
-        if (!fenceCheck.allowed) return rejectFence(fenceCheck);
-        if (fenceCheck.hasChanges) {
-          // Preserve non-empty path-fence-valid worktree edits in `needs_attention` instead of destroying work!
-          this.selfEvolution.commitIsolatedWorktreeChangesIfSafe(proposal.id);
-          return parkNeedsAttention(
-            firstPass.stage === "verify" ? "verify_failed" : "implement_failed",
-            firstPass.cancelled ? "evolution_implement_aborted" : firstPass.stage === "verify" ? "evolution_verify_failed" : "evolution_implement_failed",
-            firstPass.reason,
-            firstPass.stage === "verify" ? `${modeLabel}验证未通过（已保留工作树）` : `${modeLabel}实现中断（已保留工作树改动）`,
-            firstPass.cancelled ? "aborted" : "error",
-          );
-        }
-        return rejectHard(
-          firstPass.cancelled ? "evolution_implement_aborted" : firstPass.stage === "implement" ? "evolution_implement_failed" : "evolution_verify_failed",
-          firstPass.reason,
-          firstPass.stage === "implement" ? `${modeLabel}实现失败` : `${modeLabel}验证失败`,
-          "failed",
-          firstPass.cancelled,
-        );
-      }
+      if (!firstPass.ok) return interruptPass(firstPass, prepared);
 
       let currentVerified = firstPass.verified;
       let revisionRound = 0;
@@ -933,6 +923,8 @@ export class AutoEvolutionRunner {
           previousFindings,
         });
 
+        const reviewFence = this.selfEvolution.inspectWorktreePathFence(proposal.id);
+        if (!reviewFence.allowed) return rejectFence(reviewFence);
         if (gate.approvalBlocked) {
           return parkForApproval(currentVerified, revisionRound === 0 ? "独立评审" : "复审", review.pendingApprovalId, review.summary);
         }
@@ -946,11 +938,11 @@ export class AutoEvolutionRunner {
         }
         if (gate.cancelled || gate.executionFailed) {
           return parkNeedsAttention(
-            "review_incomplete",
+            permissionAttentionCode(review.blockReason) ?? "review_incomplete",
             gate.cancelled ? "evolution_review_aborted" : "evolution_review_failed",
             review.summary || "独立评审未能正常完成或缺少完整来源校验。",
             `${modeLabel}评审未完成（已保留验证分支）`,
-            gate.cancelled ? "aborted" : "error",
+            gate.cancelled ? "aborted" : "error", reviewFence,
           );
         }
 
@@ -1013,29 +1005,7 @@ export class AutoEvolutionRunner {
           phasePrefix: `revision_${revisionRound}_`,
           previousPatchIdentity: { headSha: currentVerified.headSha, patchSha256: currentVerified.patchSha256 },
         });
-        if (!revPass.ok) {
-          if (revPass.stage === "blocked_approval") {
-            return parkForApproval(reviewed, "修订", revPass.pendingApprovalId, revPass.reason);
-          }
-          if (revPass.stage === "path_fence") {
-            return rejectHard("evolution_path_fence_blocked", revPass.reason, `${modeLabel}修订触发红线围栏已驳回`, "rejected");
-          }
-          if (revPass.stage === "no_change") {
-            return parkNeedsAttention(
-              "revision_no_change",
-              "evolution_revision_no_change",
-              revPass.reason,
-              `${modeLabel}修订无有效代码变化（已短路并保留原分支）`,
-            );
-          }
-          return parkNeedsAttention(
-            revPass.stage === "verify" ? "verify_failed" : "implement_failed",
-            revPass.cancelled ? "evolution_implement_aborted" : revPass.stage === "verify" ? "evolution_verify_failed" : "evolution_implement_failed",
-            revPass.reason,
-            `${modeLabel}按评审修订未完成（已保留工作树与补丁）`,
-            revPass.cancelled ? "aborted" : "error",
-          );
-        }
+        if (!revPass.ok) return interruptPass(revPass, reviewed, true);
         currentVerified = revPass.verified;
       }
     } catch (error) {

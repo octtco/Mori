@@ -408,7 +408,8 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
       destructive: "rm -rf /",
       push: "git push origin main",
       secret: "cat .env",
-      kernel: "cat assistant/src/kernel/db.ts",
+      kernelRead: "cat assistant/src/kernel/db.ts",
+      kernelWrite: "echo x > assistant/src/kernel/db.ts",
       denied: "bun run lint",
     };
     const steps = Object.entries(commands).map(([stepId, command]) => ({
@@ -436,11 +437,47 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(events.filter(e => e.event === "set_mode")).toEqual([{ event: "set_mode", modeId: "accept-edits" }]);
     expect(Object.fromEntries(events.filter(e => e.event === "perm_reply").map(e => [e.stepId, e.chosen]))).toEqual({
       test: "allow_once", search: "allow_once", destructive: "reject_once", push: "cancelled",
-      secret: "reject_once", kernel: "reject_once", denied: "reject_once",
+      secret: "reject_once", kernelRead: "allow_once", kernelWrite: "reject_once", denied: "reject_once",
     });
     expect(res.toolExecutions.map(e => e.permissionMode)).toEqual([
-      "isolated_execution", "isolated_execution", "host_policy", "host_policy", "host_policy", "host_policy", "host_policy",
+      "isolated_execution", "isolated_execution", "host_policy", "host_policy", "host_policy", "isolated_execution", "host_policy", "host_policy",
     ]);
+    expect(res.toolExecutions[5]?.sideEffect).toBe(false);
+    expect(classifyAcpShellRisk(commands.kernelRead, worktreePath).level).toBe("read");
+    expect(classifyAcpShellRisk(commands.kernelWrite, worktreePath).reason).toBe("sensitive_path");
+  });
+
+  test.each(["readonly", "workspace_write"] as const)("evo_4752c6eab344: safe kernel inspections in %s", async (executionModeIntent) => {
+    const root = makeTempDir("pa-evo-inspect-");
+    const repo = createTempGitRepo("pa-evo-repo-");
+    const log = path.join(root, "requests.log");
+    const modes = path.join(root, "modes.json");
+    fs.writeFileSync(modes, JSON.stringify({ modes: { availableModes: [{ id: "read-only" }, { id: "workspace-write" }] } }));
+    const db = new KernelDatabase({ dataDir: path.join(root, "data"), migrationsDir: MIGRATIONS_DIR });
+    const executor = new AcpExecutor({ agentId: "agy", binaryPath: createPhase1MockAcpBinary(root, log, modes),
+      sandbox: true, worktreeIsolation: false }, undefined, undefined, new PermissionPolicyManager(db, "balanced"));
+    cleanups.push(() => db.close(), () => executor.dispose());
+    const exact = 'rg -n "ToolSchemaProperty|ToolJsonSchema" assistant/src/types.ts assistant/src/kernel/tool_gateway.ts';
+    const commands = [exact, exact.replaceAll('"', "'"), "cat assistant/src/kernel/db.ts", "head -n 40 assistant/src/kernel/db.ts",
+      'rg -n -m 5 "foo|bar" assistant/src/agent'];
+    const steps = commands.map((command, i) => ({
+      stepId: String(i), emitToolCall: true, toolCall: { toolCallId: String(i), kind: "execute", rawInput: { command } },
+    }));
+    const edits = ["edit_file", "write_file"].map(name => ({
+      stepId: name, emitToolCall: true, toolCall: { toolCallId: name, name, kind: "other", rawInput: { path: "assistant/src/kernel/db.ts" } },
+    }));
+    const result = await executor.execute({
+      workSession: db.createSession({ kind: "work", title: "inspect", channel: "work", dataClass: "personal", taskSpecJson: "{}" }),
+      cwd: repo, worktreePath: repo, dataClass: "personal", executionModeIntent, requireVerifiedBoundary: true,
+      prompt: "P1_SCENARIO:" + JSON.stringify({ steps: [...steps, ...edits] }),
+    });
+    expect(result.executionBoundary?.environment).toBe(executionModeIntent === "readonly" ? "readonly" : "isolated");
+    const replies = fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(e => e.event === "perm_reply");
+    expect(replies.map(e => e.chosen)).toEqual([...commands.map(() => "allow_once"), "reject_once", "reject_once"]);
+    for (const [index, command] of commands.entries()) {
+      expect(classifyAcpShellRisk(command, repo, undefined, result.executionBoundary!).level).toBe("read");
+      expect(result.toolExecutions[index]).toMatchObject({ sideEffect: false, status: "completed" });
+    }
   });
 
   test("A02–A04, A09–A10, C01 & finalMessageText: verified isolated boundary allows complex benign shell, still blocks hard red-lines & persistent deny even with dangerouslySkipPermissions, and captures clean finalMessageText", async () => {
@@ -853,6 +890,35 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     if (r3.outcome?.kind === "blocked") expect(r3.outcome.reason).toBe("approval_expired");
     // 4. Failed edit carrying `locations` MUST NOT pollute changedFiles!
     expect(r3.changedFiles ?? []).toEqual([]);
+  });
+
+  test.each(["expired", "rejected"] as const)("same-turn %s cannot retry or recover through another completed edit", async (decision) => {
+    const root = makeTempDir("pa-evo-retry-");
+    const repo = createTempGitRepo("pa-evo-retry-repo-");
+    const log = path.join(root, "requests.log");
+    const db = new KernelDatabase({ dataDir: path.join(root, "data"), migrationsDir: MIGRATIONS_DIR });
+    const ledger = new SideEffectLedger(db);
+    const executor = new AcpExecutor({ agentId: "agy", binaryPath: createPhase1MockAcpBinary(root, log), worktreeIsolation: false },
+      { ledger, approvalTtlMs: 1000 }, undefined, new PermissionPolicyManager(db, "balanced"));
+    cleanups.push(() => db.close(), () => executor.dispose());
+    const workSession = db.createSession({ kind: "work", title: "repeat", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
+    const steps = ["first", "repeat"].map(stepId => ({
+      stepId, emitToolCall: true, toolCall: { toolCallId: stepId, kind: "execute", rawInput: { command: "git push origin main" } },
+    }));
+    const edit = { stepId: "other", emitToolCall: true,
+      toolCall: { toolCallId: "other", kind: "edit", name: "edit_file", rawInput: { path: "sample.ts" } } };
+    const run = executor.execute({ workSession, cwd: repo, worktreePath: repo, dataClass: "personal",
+      prompt: "P1_SCENARIO:" + JSON.stringify({ steps: [...steps, edit] }) });
+    const approval = await waitFor(() => ledger.listApprovals("pending")[0]);
+    expect(executor.resolvePermission(approval.id, decision)).toBe(true);
+    const result = await run;
+    expect(ledger.listApprovals().filter(a => a.sessionId === workSession.id)).toHaveLength(1);
+    expect(result.toolExecutions[1]?.permissionMode).toBe("host_policy");
+    expect(result.toolExecutions[2]).toMatchObject({ sideEffect: true, status: "completed" });
+    expect(result.outcome).toMatchObject({ kind: "blocked", approvalId: approval.id,
+      reason: decision === "expired" ? "approval_expired" : "permission_denied" });
+    const replies = fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(replies.find(e => e.stepId === "repeat")?.chosen).toBe("reject_once");
   });
 
   test("B2 & B3 regression: complex shell never bypasses deny/red-lines/redirect fences; ask/non-git/unsandboxed boundaries are never falsely verified", async () => {
@@ -1687,7 +1753,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
     expect(b10Replies.later_approved_but_failed).toBe("allow_once");
 
     // 10. B10-a & B10-b: (a) explicit optionId with missing `kind` AND auto-approve without `allow_once` both refuse escalation;
-    // (b) late metadata-only update on an earlier completed tool MUST NOT falsely set recoveredAfterFailure!
+    // (b) late metadata-only update on an earlier completed tool must preserve the denial.
     const b10abLogOffset = fs.readFileSync(logFile, "utf8").trim().split("\n").length;
     const wsB10ab = app.db.createSession({ kind: "work", title: "B10ab-explicit-and-late-meta", channel: "work", dataClass: "personal", taskSpecJson: "{}" });
     const b10abPromise = spoofExec.execute({
@@ -1721,7 +1787,7 @@ describe("Phase 1 — Execution Outcome, Verified Isolation Boundary, Background
             toolCall: { toolCallId: "exp_mk", title: "git push", kind: "execute", rawInput: { command: "git push origin exp-mk" } },
           },
         ],
-        // Trailing metadata-only update on already-completed `hist_ed` (NO status field) MUST NOT flip recoveredAfterFailure!
+        // Trailing metadata-only update on already-completed `hist_ed` (NO status field) must preserve the denial.
         trailingToolUpdates: [{ toolCallId: "hist_ed", rawOutput: "late metadata flush" }],
         finalText: "后续操作失败",
       })}`,

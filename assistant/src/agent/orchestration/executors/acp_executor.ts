@@ -151,7 +151,7 @@ interface AcpTurnPermissionTracker {
   lastAction?: AcpActionInfo;
   expiredCount: number;
   deniedCount: number;
-  recoveredAfterFailure: boolean;
+  blockedFingerprints: Set<string>;
   deniedToolCallIds: Set<string>;
   lastFailure: (AcpActionInfo & { kind: "expired" | "denied"; approvalId?: string | null }) | null;
   backgroundBlocked: (AcpActionInfo & { approvalId: string }) | null;
@@ -159,7 +159,20 @@ interface AcpTurnPermissionTracker {
   decisionSourceByToolCallId: Map<string, AcpPermissionDecisionSource>;
 }
 
+function recordPermissionFailure(
+  tracker: AcpTurnPermissionTracker, fingerprint: string, toolCallId: string | null | undefined,
+  failure: NonNullable<AcpTurnPermissionTracker["lastFailure"]>,
+) {
+  if (toolCallId) tracker.deniedToolCallIds.add(toolCallId);
+  if (tracker.blockedFingerprints.has(fingerprint)) return;
+  tracker.blockedFingerprints.add(fingerprint);
+  if (failure.kind === "expired") tracker.expiredCount++;
+  else tracker.deniedCount++;
+  tracker.lastFailure = failure;
+}
+
 interface PendingPermissionEntry {
+  exactActionFingerprint: string;
   approvalId: string;
   workSessionId: string;
   agentId: AcpAgentPresetId;
@@ -876,16 +889,9 @@ export class AcpExecutor implements TaskExecutor {
       tracker.decisionSourceByToolCallId.set(entry.toolCallId, blocked ? "host_policy" : "explicit_approval");
     }
     if (!actuallyApproved && tracker) {
-      // B10: When a live permission response resolves to `rejected` OR `cancelled` (e.g. single approval
-      // refused escalation because ACP omitted `kind: "allow_once"`), record permission failure in tracker
-      // so the turn can NEVER falsely complete as `succeeded`.
-      // Note: Do NOT set `recoveredAfterFailure = true` upon approval selection alone — ONLY a verified
-      // subsequent non-read-only tool `completed` event (in `onUpdate`) proves recovery succeeded.
-      if (expired) tracker.expiredCount++;
-      else tracker.deniedCount++;
-      tracker.recoveredAfterFailure = false;
-      if (entry.toolCallId) tracker.deniedToolCallIds.add(entry.toolCallId);
-      tracker.lastFailure = { kind: expired ? "expired" : "denied", ...entry.action, approvalId };
+      recordPermissionFailure(tracker, entry.exactActionFingerprint, entry.toolCallId, {
+        ...entry.action, kind: expired ? "expired" : "denied", approvalId,
+      });
     }
     if (this.traceStore && entry.traceId && entry.spanId) {
       this.traceStore.finishSpan({
@@ -1163,6 +1169,13 @@ export class AcpExecutor implements TaskExecutor {
     const exactActionFingerprint = computeAcpExactActionFingerprint({
       toolKind, toolName, command, execCwd, paths: requestPaths, rawInput: req.toolCall?.rawInput,
     });
+    const deny = (reason: string, response = choosePermissionResponse(req.options, "rejected")) => {
+      recordDecisionSource("host_policy");
+      if (tracker) recordPermissionFailure(tracker, exactActionFingerprint, req.toolCall?.toolCallId, { ...action, kind: "denied" });
+      recordImmediatePerm(reason, "cancelled");
+      return response;
+    };
+    if (tracker?.blockedFingerprints.has(exactActionFingerprint)) return deny("already_blocked");
     const environment = boundary?.environment === "readonly" || effectiveMode === "plan" ? "readonly"
       : boundary?.verified && boundary.sandboxed && boundary.environment === "isolated" ? "isolated" : "host";
     const risk = isShell ? classifyAcpShellRisk(command ?? "", execCwd, boundary?.writeRoots, boundary, shell) : null;
@@ -1205,15 +1218,7 @@ export class AcpExecutor implements TaskExecutor {
     };
     const verdict = this.permissionPolicy?.evaluateIntent(intent) ?? decideIntent(intent, trustProfile);
     if (verdict.decision === "deny" || verdict.decision === "handoff") {
-      recordDecisionSource("host_policy");
-      if (tracker) {
-        tracker.deniedCount++;
-        tracker.recoveredAfterFailure = false;
-        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", ...action };
-      }
-      recordImmediatePerm(verdict.reasonCode, "cancelled");
-      return choosePermissionResponse(req.options, "rejected");
+      return deny(verdict.reasonCode);
     }
 
     if (tracker?.backgroundBlocked) return { outcome: { outcome: "cancelled" } };
@@ -1224,16 +1229,7 @@ export class AcpExecutor implements TaskExecutor {
         recordImmediatePerm(permLabel, "approved");
         return resp;
       }
-      // B10-a: ACP server offered no `kind: "allow_once"` option; refuse silent escalation and track denial.
-      recordDecisionSource("host_policy");
-      if (tracker) {
-        tracker.deniedCount += 1;
-        tracker.recoveredAfterFailure = false;
-        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", ...action };
-      }
-      recordImmediatePerm(`${permLabel}_no_allow_once`, "cancelled");
-      return resp;
+      return deny(permLabel + "_no_allow_once", resp);
     };
 
     if (runtimeContext?.approvalGrantId && attemptId && req.options.some(o => o.kind === "allow_once")
@@ -1246,17 +1242,14 @@ export class AcpExecutor implements TaskExecutor {
     }
 
     if (!this.permissionBridge) {
-      recordDecisionSource("host_policy");
-      if (tracker) {
-        tracker.deniedCount += 1;
-        tracker.recoveredAfterFailure = false;
-        if (req.toolCall?.toolCallId) tracker.deniedToolCallIds.add(req.toolCall.toolCallId);
-        tracker.lastFailure = { kind: "denied", ...action };
-      }
-      recordImmediatePerm("no_bridge", "cancelled");
-      return { outcome: { outcome: "cancelled" } };
+      return deny("no_bridge", { outcome: { outcome: "cancelled" } });
     }
 
+    if (backgroundApprovalPolicy === "pause_and_release" && tracker?.lastFailure) {
+      recordDecisionSource("host_policy");
+      recordImmediatePerm("turn_blocked", "cancelled");
+      return { outcome: { outcome: "cancelled" } };
+    }
     const notice = buildWorkNotice("approval_required", classifyWorkAction(command, action.toolKind));
 
     const ttlMs = this.permissionBridge.approvalTtlMs ?? 30 * 60_000;
@@ -1385,6 +1378,7 @@ export class AcpExecutor implements TaskExecutor {
       }, Math.max(10, ttlMs));
       expiryTimer.unref?.();
       this.pendingPermissions.set(approval.id, {
+        exactActionFingerprint,
         approvalId: approval.id,
         workSessionId,
         agentId,
@@ -1942,7 +1936,7 @@ export class AcpExecutor implements TaskExecutor {
     const turnTracker: AcpTurnPermissionTracker = {
       expiredCount: 0,
       deniedCount: 0,
-      recoveredAfterFailure: false,
+      blockedFingerprints: new Set(),
       deniedToolCallIds: new Set(),
       lastFailure: null,
       backgroundBlocked: null,
@@ -2141,19 +2135,15 @@ export class AcpExecutor implements TaskExecutor {
         const errorText = status === "failed" || status === "rejected"
           ? (freshPreview || (typeof prev?.errorText === "string" && prev.errorText ? prev.errorText : (status === "rejected" ? "ACP tool rejected" : "ACP tool failed")))
           : null;
-        const isReadOnly = toolKind === "read"
-          || toolKind === "search"
-          || toolKind === "think"
-          || (extractedCommand !== null && classifyAcpShellRisk(extractedCommand, pooled.cwd, pooled.boundary.writeRoots, pooled.boundary).level === "read");
-        const sideEffect = prev ? (prev.sideEffect && !isReadOnly) : !isReadOnly;
-
         const prevShortName = prev?.toolName ? prev.toolName.replace(/^acp:[^:]+:/, "") : "";
         const effectiveToolName = (u.name || hint?.name || rawLabel || prevShortName).trim().toLowerCase();
-        const isMutatingFileTool = !isReadOnly && (
-          isEditAcpRequest(toolKind, effectiveToolName)
-          || DELETE_TOOL_KINDS.has(toolKind)
-          || DELETE_TOOL_NAME_RE.test(effectiveToolName)
-        );
+        const isMutatingFileTool = isEditAcpRequest(toolKind, effectiveToolName)
+          || DELETE_TOOL_KINDS.has(toolKind) || DELETE_TOOL_NAME_RE.test(effectiveToolName);
+        const isReadOnly = !isMutatingFileTool && (extractedCommand !== null
+          ? classifyAcpShellRisk(extractedCommand, pooled.cwd, pooled.boundary.writeRoots, pooled.boundary,
+              parseShellAction(extractedCommand, pooled.cwd, args)).level === "read"
+          : ["read", "search", "think"].includes(toolKind));
+        const sideEffect = !isReadOnly && (isMutatingFileTool || extractedCommand !== null || prev?.sideEffect !== false);
         // B1 + B9: Stage mutating paths by toolCallId while pending/running so locations emitted
         // on `tool_call` (pending) are preserved when `tool_call_update` (completed) omits locations,
         // while failed/rejected/denied tools discard staged paths and NEVER pollute `changedFiles`.
@@ -2191,14 +2181,6 @@ export class AcpExecutor implements TaskExecutor {
             pendingMutatingPathsByToolCall.delete(tcId);
           }
           for (const p of observedMutatingPaths) diffPaths.add(p);
-          if (
-            prev?.status !== "completed"
-            && (turnTracker.deniedCount > 0 || turnTracker.expiredCount > 0)
-            && !turnTracker.deniedToolCallIds.has(tcId)
-            && !isReadOnly
-          ) {
-            turnTracker.recoveredAfterFailure = true;
-          }
         } else if (observedMutatingPaths.length > 0) {
           let staged = pendingMutatingPathsByToolCall.get(tcId);
           if (!staged) {
@@ -2477,7 +2459,6 @@ export class AcpExecutor implements TaskExecutor {
       headSha: resolvedHeadSha,
       toolSucceededCount,
       toolFailedCount,
-      recoveredAfterPermissionFailure: turnTracker.recoveredAfterFailure,
       finalMessageText,
       negotiatedMode: pooled.negotiatedMode,
       isolationVerified: pooled.boundary.verified,
@@ -2488,7 +2469,7 @@ export class AcpExecutor implements TaskExecutor {
       finalMessageText,
       outcome,
       executionBoundary: pooled.boundary,
-      pendingApprovalId: turnTracker.backgroundBlocked?.approvalId ?? null,
+      pendingApprovalId: outcome.kind === "blocked" && outcome.reason === "approval_required" ? outcome.approvalId : null,
       stopReason,
       agentId,
       nodeId: pooled.agentConfig.nodeId,
@@ -2508,7 +2489,7 @@ export class AcpExecutor implements TaskExecutor {
       ...(configWarnings ? { configWarnings } : {}),
     };
 
-    if (turnTracker.backgroundBlocked && outcome.kind === "blocked") {
+    if (turnTracker.backgroundBlocked && outcome.kind === "blocked" && outcome.reason === "approval_required") {
       const blockedDetail = outcome.detail;
       finalizeAcpTrace({
         status: "paused",

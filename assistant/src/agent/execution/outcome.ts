@@ -220,8 +220,6 @@ export interface AcpOutcomeDerivationInput {
   headSha?: string | null;
   toolSucceededCount: number;
   toolFailedCount: number;
-  /** True ONLY when a real tool execution or permission recovery succeeded AFTER the last permission denial/expiry. */
-  recoveredAfterPermissionFailure?: boolean;
   finalMessageText: string;
   negotiatedMode?: string | null;
   isolationVerified?: boolean;
@@ -236,7 +234,7 @@ export function deriveAcpExecutionOutcome(input: AcpOutcomeDerivationInput): Exe
   const outcome = decideAcpOutcome(input);
   if (outcome.kind !== "blocked" && outcome.kind !== "failed") return outcome;
   const permission = outcome.kind === "blocked" && ["approval_required", "approval_expired", "permission_denied"].includes(outcome.reason);
-  const action = permission ? input.backgroundApprovalBlocked ?? input.lastPermissionFailure : input.lastAction;
+  const action = permission ? input.lastPermissionFailure ?? input.backgroundApprovalBlocked : input.lastAction;
   const command = action?.command === undefined ? action?.toolTitle : action.command ?? undefined;
   outcome.diagnostic = {
     command, actionKind: classifyWorkAction(command, action?.toolKind), stopReason: input.stopReason,
@@ -266,7 +264,7 @@ function decideAcpOutcome(input: AcpOutcomeDerivationInput): ExecutionOutcome {
       toolFailedCount: input.toolFailedCount,
       permissionDeniedCount: input.permissionDeniedCount,
       approvalExpiredCount: input.permissionExpiredCount,
-      approvalId: input.backgroundApprovalBlocked?.approvalId ?? input.lastPermissionFailure?.approvalId ?? null,
+      approvalId: (input.lastPermissionFailure ?? input.backgroundApprovalBlocked)?.approvalId ?? null,
       negotiatedMode: input.negotiatedMode ?? null,
       isolationVerified: input.isolationVerified,
     } satisfies ExecutionEvidence,
@@ -277,23 +275,8 @@ function decideAcpOutcome(input: AcpOutcomeDerivationInput): ExecutionOutcome {
     return { ...base, kind: "cancelled", reason: source, detail: source === "user" ? "用户已取消任务。" : "任务已被新版本取代。" };
   }
 
-  if (input.backgroundApprovalBlocked || source === "approval_release") {
-    const approvalId = input.backgroundApprovalBlocked?.approvalId;
-    return {
-      ...base,
-      kind: "blocked",
-      reason: "approval_required",
-      approvalId,
-      detail: "后台任务等待人工审批。",
-    };
-  }
-
-  // Guard against silent false-completion (B1): once a permission is denied or expires,
-  // earlier read-only approvals or plain-text refusal prose MUST NOT mask the failure into `succeeded`.
-  // Only verified work succeeding AFTER the last permission failure can recover `succeeded`.
   if (source === "permission_denied" || source === "approval_expired"
-    || ((input.permissionExpiredCount > 0 || input.permissionDeniedCount > 0)
-      && (input.stopReason === "cancelled" || !input.recoveredAfterPermissionFailure))) {
+    || input.permissionExpiredCount > 0 || input.permissionDeniedCount > 0) {
     const expired = source === "approval_expired" || (source !== "permission_denied"
       && input.permissionExpiredCount > 0 && input.lastPermissionFailure?.kind !== "denied");
     return {
@@ -302,6 +285,17 @@ function decideAcpOutcome(input: AcpOutcomeDerivationInput): ExecutionOutcome {
       reason: expired ? "approval_expired" : "permission_denied",
       approvalId: input.lastPermissionFailure?.approvalId ?? null,
       detail: expired ? "权限审批已过期。" : "操作权限被拒绝。",
+    };
+  }
+
+  if (input.backgroundApprovalBlocked || source === "approval_release") {
+    const approvalId = input.backgroundApprovalBlocked?.approvalId;
+    return {
+      ...base,
+      kind: "blocked",
+      reason: "approval_required",
+      approvalId,
+      detail: "后台任务等待人工审批。",
     };
   }
 

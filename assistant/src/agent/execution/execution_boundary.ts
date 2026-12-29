@@ -301,6 +301,25 @@ function isReadonlyGitInspection(raw: string): boolean {
   });
 }
 
+const READONLY_INSPECTIONS = new Set(["rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "stat", "ls"]);
+
+function sensitiveTarget(file: string): boolean {
+  return isSensitiveLocalPath(file) || isHighConfidenceSecretFilePath(file);
+}
+
+function isPermittedReadonlyShellInspection(action: ShellAction, cwd?: string, boundary?: ExecutionBoundary): boolean {
+  if (action.ambiguous || action.hasUnquotedOperator || action.hasInputRedirect || action.hasHereDoc
+    || action.hasOutputRedirect || action.redirects.length || action.hasExpansion || action.hasGlob
+    || !action.inspectionOptionsSafe || action.commands.length !== 1) return false;
+  const { bin } = action.commands[0]!;
+  if (!READONLY_INSPECTIONS.has(bin)) return false;
+  const roots = boundary?.readRoots?.length ? boundary.readRoots : cwd ? [cwd] : [];
+  const permitted = (file: string) => !sensitiveTarget(file) && roots.some(root => isPathInsideBaseDir(file, root));
+  if (!action.hasOperand && !(bin === "rg" && boundary?.verified && boundary.sandboxed
+    && boundary.environment !== "host" && permitted(action.cwd))) return false;
+  return action.paths.every(permitted);
+}
+
 export function classifyLocalShellRisk(command: string) {
   return classifyAcpShellRisk(command, undefined, undefined, undefined, null);
 }
@@ -322,15 +341,21 @@ export function classifyAcpShellRisk(command: string, cwd?: string, writeRoots?:
   if (/\brm\s+(?:[^;&|\n]*\s)?(?:\/(?:Users|home)\/[^/\s]+(?:\/(?:Desktop|Downloads|Documents|Library))?|(?:~|\$HOME|\$\{HOME\})\/(?:Desktop|Downloads|Documents|Library)|\$\{HOME\})(?:\/\*?)?(?=$|[\s;&|])/im.test(plain)) {
     return block("critical_home_target");
   }
+  const inspection = action && isPermittedReadonlyShellInspection(action, cwd, boundary);
   if (!action) {
     // Host local_exec receives flattened argv and retains the original conservative checks.
     if (isHighConfidenceSecretFilePath(plain) || plain.split(/[\s|;&=<>()[\]]+/).some(t => t && isSensitiveLocalPath(t))
       || /(?:^|[\s/])assistant\/src\/kernel(?:\/|\b)|(?:^|[\s/])\.git\/(?:config|hooks|objects)\b/i.test(plain)) return block("sensitive_path");
   } else {
     const targets = [...action.paths, ...action.redirects];
-    const readKernel = boundary?.environment !== "isolated" && /^(?:cat|head|tail|rg|grep)\s/.test(raw) && !/[;&|<>$\x60\n]/.test(raw);
-    if (targets.some(file => isSensitiveLocalPath(file) || isHighConfidenceSecretFilePath(file)
-      || (!readKernel && /\/assistant\/src\/kernel(?:\/|$)/i.test(file)))) return block("sensitive_path");
+    if (targets.some(file => sensitiveTarget(file) || (!inspection && /\/assistant\/src\/kernel(?:\/|$)/i.test(file)))) {
+      return block("sensitive_path");
+    }
+    // Search patterns are masked in inspection. Never interpret dynamic argv as literal data.
+    if ((action.hasSearch && action.hasExpansion)
+      || (action.hasCommandSubstitution && action.commands.some(({ bin }) => READONLY_INSPECTIONS.has(bin)))) {
+      return block("unsafe_expansion");
+    }
     if (action.ambiguous) return { ...block("unparsed_command"), confirmation: "execute" };
     if (cwd && action.redirects.some(file => /[$\x60*?{}]/.test(file) || file.split("/").includes(".git")
       || !(writeRoots ?? [cwd, "/tmp", "/private/tmp"]).some(root => isPathInsideBaseDir(file, root)))) {
@@ -356,7 +381,7 @@ export function classifyAcpShellRisk(command: string, cwd?: string, writeRoots?:
   const remoteInspection = action && !action.redirects.length && !/[;&|$\x60<>\n]/.test(raw)
     && /^git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|[^\s]+)\s+)?ls-remote(?:\s+(?:--(?:heads|tags|refs|symref|exit-code)|[a-zA-Z0-9_./:@*-]+))*$/.test(raw)
     && !/\s(?:--?upload-pack|--?exec|ext::)/.test(raw) && boundary?.environment !== "readonly";
-  return remoteInspection || READ_DIAGNOSTICS.has(raw) || /^ping -c [1-5] -t [1-5] [0-9.]+$/.test(raw) || /^git status(?: --short)?$/.test(raw)
+  return inspection || remoteInspection || READ_DIAGNOSTICS.has(raw) || /^ping -c [1-5] -t [1-5] [0-9.]+$/.test(raw) || /^git status(?: --short)?$/.test(raw)
     || (boundary?.environment === "readonly" && boundary.verified && boundary.sandboxed && isReadonlyGitInspection(raw))
     ? { level: "read" }
     : { level: "unknown_syntax" };

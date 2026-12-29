@@ -3,9 +3,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { initReviewRepo } from "./fixtures/evolution_review.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 import { parseShellAction } from "../src/agent/execution/acp_action.ts";
-import { classifyAcpShellRisk } from "../src/agent/execution/execution_boundary.ts";
+import { classifyAcpShellRisk, classifyLocalShellRisk, type ExecutionBoundary } from "../src/agent/execution/execution_boundary.ts";
 import { resolveExecutionPolicy } from "../src/agent/execution/execution_policy.ts";
 import { deriveAcpExecutionOutcome } from "../src/agent/execution/outcome.ts";
 import type { TaskExecutionRequest } from "../src/agent/extensions/types.ts";
@@ -130,6 +131,105 @@ test("only path operands are checked, including script file reads and redirects"
   const outcome = deriveAcpExecutionOutcome({ taskId: "work", taskRevision: 1, attemptId: "one", stopReason: "cancelled",
     permissionDeniedCount: 0, permissionExpiredCount: 1, toolSucceededCount: 0, toolFailedCount: 0, changedFiles: [], finalMessageText: "" });
   expect(outcome).toMatchObject({ kind: "blocked", reason: "approval_expired" });
+  // Explicit user cancellation / supersede still takes precedence over an earlier denial, while denial beats background approval_required.
+  expect(deriveAcpExecutionOutcome({ taskId: "work", taskRevision: 1, attemptId: "two", stopReason: "cancelled",
+    cancellationSource: "user", permissionDeniedCount: 1, permissionExpiredCount: 0, toolSucceededCount: 0, toolFailedCount: 1, changedFiles: [], finalMessageText: "" }))
+    .toMatchObject({ kind: "cancelled", reason: "user" });
+  expect(deriveAcpExecutionOutcome({ taskId: "work", taskRevision: 1, attemptId: "three", stopReason: "cancelled",
+    backgroundApprovalBlocked: { approvalId: "apr_bg", toolKind: "execute", toolTitle: "push", command: "git push" },
+    permissionDeniedCount: 1, permissionExpiredCount: 0, toolSucceededCount: 0, toolFailedCount: 1, changedFiles: [], finalMessageText: "" }))
+    .toMatchObject({ kind: "blocked", reason: "permission_denied" });
+});
+
+test("structured inspections bind all targets and distinguish regex literals from executable syntax", () => {
+  const { repo } = fixture();
+  const boundary: ExecutionBoundary = {
+    environment: "isolated", readRoots: [repo], writeRoots: [repo], verified: true, sandboxed: true,
+    network: "none", credentials: "none", negotiatedMode: "workspace-write", verificationDetail: "fixture",
+  };
+  const risk = (command: string, context = boundary) => classifyAcpShellRisk(command, repo, context.writeRoots, context);
+  const kernel = "assistant/src/kernel/db.ts";
+  expect(parseShellAction('rg "a|b" src | head -n 2', repo)).toMatchObject({
+    commands: [{ bin: "rg", argv: ["a|b", "src"] }, { bin: "head", argv: ["-n", "2"] }],
+    hasUnquotedOperator: true, hasExpansion: false,
+  });
+  expect(parseShellAction("cat <<EOF\nok\nEOF")).toMatchObject({ hasInputRedirect: true, hasHereDoc: true });
+  expect(parseShellAction("cat < input")).toMatchObject({ hasInputRedirect: true, hasHereDoc: false });
+  expect(parseShellAction("cat *.ts").hasGlob).toBe(true);
+  expect(parseShellAction('rg -m5 -Tjs --max-depth 3 --iglob "*.ts" --color never --ignore-file=ignore -fpatterns -- src', repo))
+    .toMatchObject({ hasGlob: false, paths: ["ignore", "patterns", "src"].map(file => path.join(repo, file)) });
+  for (const cmd of [
+    "rg -n 'a|b'", "rg -n --max-count 5 --type-not js -- 'a|b' src", "rg --files src",
+    "rg -n -fpatterns src", "grep -rin --exclude-from=exclude -e '.env' src", "grep -- -R src",
+    "rg '$(literal)' src", 'rg "\\$literal" src', "cat " + kernel, "wc -l src/file.ts", "ls -la src",
+    "tail -n 4 file", "head -20 file", "stat src", "egrep -i 'a|b' src", "fgrep x src",
+  ]) expect({ cmd, level: risk(cmd).level }).toEqual({ cmd, level: "read" });
+  for (const flag of ["--pre sh", "--pre-glob x", "--hostname-bin=x", "-z", "--search-zip", "--hidden", "-.",
+    "--no-ignore", "-u", "-uu", "--unrestricted", "-L", "-rnL", "-nz", "--follow"]) {
+    expect(risk("rg " + flag + " foo src").level).not.toBe("read");
+  }
+  for (const cmd of ["grep -R foo src", "grep -inR foo src", "grep --dereference-recursive foo src", "tail -f file",
+    "tail -F file", "tail -zf file", "tail --follow=name file", "cat *", "cat < /etc/passwd", "cat file >/dev/null",
+    "cat file 2>&1", "rg foo src > /tmp/out", "rg foo src | sh", "rg foo src && pwd", "cat", "grep foo", "sed -n 1p src",
+    "find src", "awk 1 src", "./cat src", "env cat src", "cat 'unterminated"]) expect(risk(cmd).level).not.toBe("read");
+  for (const cmd of ["echo x > " + kernel, "tee " + kernel, "git add " + kernel, "git checkout -- " + kernel,
+    "git reset " + kernel, "git commit " + kernel, "sed -i '' s/a/b/ " + kernel + " README.md",
+    "sed -i '' s/a/b/ " + kernel, "cat " + kernel + " | sh", "rg foo " + kernel + " > /tmp/out",
+    "rg --pre sh x " + kernel, "rg --ignore-file .env x src", "grep --exclude-from=.env x src", "rg -f.env src",
+    "cat .env", "cat ~/.ssh/id_rsa", "cat data/assistant/state.json", "cat ~/Library/Keychains/login.keychain-db"]) {
+    expect(risk(cmd)).toEqual({ level: "hard_red_line", reason: "sensitive_path" });
+  }
+  for (const cmd of ['rg -n "$(cat ~/.ssh/id_rsa)" assistant/src/types.ts', 'grep "${OPENAI_API_KEY}" README.md',
+    'rg "\x60cat .env\x60" src', 'rg "$VAR" src', 'env rg "$(cat .env)" src']) {
+    expect(parseShellAction(cmd).hasExpansion).toBe(true);
+    expect(risk(cmd)).toMatchObject({ level: "hard_red_line" });
+    expect(risk(cmd).confirmation).toBeUndefined();
+  }
+  const host = { ...boundary, environment: "host" as const, verified: false, sandboxed: false };
+  expect(risk("cat /etc/passwd", host).level).not.toBe("read");
+  expect(risk("rg foo", host).level).not.toBe("read");
+  expect(risk("rg -fpatterns", host).level).not.toBe("read");
+  expect(risk("rg foo", { ...boundary, verified: false }).level).not.toBe("read");
+  expect(risk("cat " + kernel, host).level).toBe("read");
+  expect(classifyLocalShellRisk("cat " + kernel).level).toBe("hard_red_line");
+  fs.symlinkSync("/etc/passwd", path.join(repo, "escape"));
+  fs.symlinkSync("/etc", path.join(repo, "escapedir"));
+  fs.linkSync(path.join(repo, "dirty.ts"), path.join(repo, "hardlink"));
+  for (const cmd of ["cat escape", "cat escapedir/../outside", "cat ~root/file", "cat hardlink", "rg --ignore-file escape foo src", "grep -fescape src"]) {
+    expect(risk(cmd, host).level).not.toBe("read");
+  }
+});
+
+test("paused evolution keeps its original diagnostic through system cleanup", async () => {
+  const { app, repo } = fixture();
+  initReviewRepo(repo);
+  const command = "tee assistant/src/kernel/db.ts";
+  const run = app.workSessions.spawnWorkSession({
+    sourceKind: "evolution", parentSessionId: null, executor: "agy", profile: "coding",
+    title: "权限暂停", goal: "INCIDENT:" + JSON.stringify(command), cwd: repo, worktreePath: repo,
+    executionModeIntent: "workspace_write", requireVerifiedBoundary: true, backgroundApprovalPolicy: "pause_and_release",
+  });
+  await run.completion;
+  const id = run.workSession.id;
+  const before = app.workSessions.getWorkSessionDetail(id);
+  expect(before.session.status).toBe("paused");
+  expect(before.spec.lastOutcome).toMatchObject({ kind: "blocked", reason: "permission_denied" });
+  const diagnosticId = before.spec.lastOutcome!.notice!.diagnosticId!;
+  expect(app.workSessions.cancelWorkSessionsForWorktree(repo)).toEqual([id]);
+  const after = app.workSessions.getWorkSessionDetail(id);
+  expect(after.session.status).toBe("cancelled");
+  expect(after.spec.lastOutcome).toEqual(before.spec.lastOutcome);
+  expect(app.workSessions.diagnostics.readForWork(id, diagnosticId)).toMatchObject({ command, code: "permission_denied" });
+  expect(app.db.listWorkAttempts(id)).toHaveLength(1);
+});
+
+test("host inspection outside read roots still requires explicit approval", async () => {
+  const { app, spawn } = fixture();
+  const run = spawn("cat /etc/passwd");
+  await run.completion;
+  const spec = app.workSessions.getWorkSessionDetail(run.workSession.id).spec;
+  expect(spec.lastOutcome).toMatchObject({ kind: "blocked", reason: "approval_required" });
+  expect(app.toolGateway.ledger.getApproval(spec.pendingApprovalId!)?.status).toBe("pending");
 });
 
 test("native trust follows user provenance and policy changes replace pooled processes", async () => {
@@ -240,6 +340,8 @@ test("ordinal replies select just one pending child and rejection never resumes 
   expect(await reply("拒绝第二个")).toMatchObject({ action: "rejected" });
   const rejected = app.toolGateway.ledger.getApproval(selected)!;
   expect(rejected.status).toBe("rejected");
+  expect(() => app.workSessions.controlWorkSession(rejected.sessionId, "resume", undefined, { approvalGrantId: selected })).toThrow(/审批/);
+  expect(app.db.listWorkAttempts(rejected.sessionId)).toHaveLength(1);
   expect(app.workSessions.getWorkSessionDetail(rejected.sessionId).spec.lastOutcome).toMatchObject({ reason: "permission_denied" });
   expect(app.toolGateway.ledger.listApprovals("pending")).toHaveLength(1);
   expect(await reply("拒绝")).toMatchObject({ action: "rejected" });
@@ -273,6 +375,8 @@ test("failed Bark delivery cannot suppress or duplicate the chat card, watchdog 
   expect(messages().filter(m => m.metadata.inlineApprovals?.[0]?.id === id)).toHaveLength(1);
   await app.recoveryWatchdog.runSweep(new Date(Date.now() + 3_600_000));
   expect(app.toolGateway.ledger.getApproval(id)?.status).toBe("expired");
+  expect(() => app.workSessions.controlWorkSession(run.workSession.id, "resume", undefined, { approvalGrantId: id })).toThrow(/审批/);
+  expect(app.db.listWorkAttempts(run.workSession.id)).toHaveLength(1);
   expect(app.workSessions.getWorkSessionDetail(run.workSession.id).spec.lastOutcome).toMatchObject({ reason: "approval_expired" });
   expect(messages().at(-1)?.content).toBe("提交并推送的审批已过期，任务已暂停。");
   const { notice } = messages().at(-1)!.metadata.workerDigest as { notice: { diagnosticId: string } };
