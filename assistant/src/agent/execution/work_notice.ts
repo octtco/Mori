@@ -88,6 +88,8 @@ export function buildWorkNotice(code: string, actionKind?: WorkActionKind, devic
     case "acp_refusal": return notice("执行代理拒绝了本次请求，任务未完成。");
     case "acp_shutdown": case "acp_provider_cancelled": case "execution_interrupted":
       return notice("任务执行中断，请核对进度后再继续。");
+    case "process_restart":
+      return notice("后端进程重启导致任务暂停，请核对进度后再继续。", "resume");
     default: return notice("任务执行失败，请打开任务查看详情。");
   }
 }
@@ -98,6 +100,7 @@ export function sanitizePauseSummary(text?: string): string {
   if (/审批.*(?:过期|失效)/s.test(raw)) return buildWorkNotice("approval_expired").summary;
   if (/权限.*(?:拒绝|拦截)/s.test(raw)) return buildWorkNotice("permission_denied").summary;
   if (/结果未知|核实外部结果/.test(raw)) return buildWorkNotice("unknown").summary;
+  if (/后端进程重启|进程重启/.test(raw)) return buildWorkNotice("process_restart").summary;
   if (/超时|timed out/i.test(raw)) return buildWorkNotice("execution_timeout").summary;
   return buildWorkNotice("needs_human").summary;
 }

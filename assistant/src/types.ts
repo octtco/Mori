@@ -1147,6 +1147,7 @@ export interface BackupInfo { filename: string; path: string; sizeBytes: number;
 export interface BackupVerificationResult { ok: boolean; integrity: string; tables: string[]; error?: string; }
 export interface RecoveryReport {
   interruptedMessagesRecovered: number; staleBudgetReservationsRecovered: number; pausedWorkSessions: number;
+  pausedWorkSessionIds?: string[];
   restorePaused: boolean; restorePausedReason: string | null;
 }
 

@@ -434,7 +434,7 @@ export function createRuntimeInspectTools(deps: RuntimeInspectToolDeps): ToolHan
             out.stuckRunningTraces = [];
             out.recentAuditErrors = deps.db
               .listAuditEvents(Math.min(limit * 4, 150))
-              .filter((e) => allowed(e.sessionId) && /(?:fail|error|reject|block|abort|timeout)/i.test(e.eventType))
+              .filter((e) => allowed(e.sessionId) && /(?:fail|error|reject|block|abort|timeout|interrupt|recovery\.work_session|recovery\.pending_tools_marked_unknown|runtime\.shutdown|db\.restored_paused)/i.test(e.eventType))
               .slice(0, limit);
           }
           return {

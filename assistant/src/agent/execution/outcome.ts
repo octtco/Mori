@@ -119,6 +119,8 @@ function pauseReport(outcome: Exclude<ExecutionOutcome, { kind: "succeeded" | "c
       if (input?.stopReason === "acp_idle_stall") code = "acp_idle_stall";
       else if (["length", "max_tokens", "max_output_tokens"].includes(input?.stopReason ?? "")) code = "output_truncated";
       else if (detail.startsWith("浏览器已交由用户接管")) code = "browser_handoff";
+    } else if (code === "needs_human" && detail.startsWith("后端进程重启")) {
+      code = "process_restart";
     }
   } else if (outcome.kind === "failed") {
     code = outcome.errorCode ?? "failed";

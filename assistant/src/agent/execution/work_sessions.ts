@@ -1176,6 +1176,11 @@ export class WorkSessionManager {
   }
 
   public pauseOrphan(workSessionId: string, fromStartup = false) {
+    let pauseReasonText = fromStartup
+      ? "后端进程重启导致后台任务中断，请核实执行进度后恢复。"
+      : "后台任务异常中断，请核实执行进度后恢复。";
+    let recordedAttempt: ReturnType<KernelDatabase["listWorkAttempts"]>[number] | undefined;
+    let recordedTaskRevision = 1;
     const paused = this.db.raw.transaction(() => {
       const work = this.db.getSession(workSessionId);
       if (!work || work.status !== (fromStartup ? "paused" : "active") || this.isRunning(workSessionId)
@@ -1186,12 +1191,69 @@ export class WorkSessionManager {
         this.db.updateSessionStatus(work.id, "paused");
         return true;
       }
-      spec.pauseReason = "后台任务异常中断，请核实执行进度后恢复。";
+      spec.pauseReason = pauseReasonText;
+      recordedTaskRevision = work.taskRevision ?? 1;
       const attempt = this.db.listWorkAttempts(workSessionId, 1)[0];
-      this.commitPause(work, spec, attempt?.status === "running" ? attempt.id : undefined);
+      recordedAttempt = attempt;
+      const runningAttemptId = attempt?.status === "running" ? attempt.id : undefined;
+      this.commitPause(work, spec, runningAttemptId);
+      if (fromStartup && attempt && !runningAttemptId && !attempt.errorText) {
+        this.db.updateWorkAttempt(attempt.id, { errorText: pauseReasonText });
+      }
       return true;
     }).immediate();
-    if (paused) this.reportPause(workSessionId);
+    if (paused) {
+      if (this.traceStore) {
+        const recTraceId = newTraceId();
+        const recSpanId = newSpanId();
+        const reason = fromStartup ? "process_restart" : "orphan_interrupted";
+        this.traceStore.startRun({
+          traceId: recTraceId,
+          rootKind: "watchdog_recovery",
+          sessionId: workSessionId,
+          taskId: workSessionId,
+          taskRevision: recordedTaskRevision,
+        });
+        this.traceStore.startSpan({
+          spanId: recSpanId,
+          traceId: recTraceId,
+          kind: "orphan_reconciled",
+          name: fromStartup ? "recovery.work_session_paused" : "work.orphan_paused",
+          status: "ok",
+          sessionId: workSessionId,
+          taskId: workSessionId,
+          taskRevision: recordedTaskRevision,
+          attemptId: recordedAttempt?.id ?? null,
+          summary: {
+            reason,
+            fromStartup,
+            pauseReason: pauseReasonText,
+            workSessionId,
+            attemptId: recordedAttempt?.id ?? null,
+          },
+        });
+        if (recordedAttempt?.briefJson) {
+          try {
+            const parsedPrev = parseTraceCarrier(JSON.parse(recordedAttempt.briefJson));
+            if (parsedPrev.valid && parsedPrev.carrier && parsedPrev.carrier.traceId !== recTraceId) {
+              this.traceStore.addLink({
+                fromTraceId: recTraceId,
+                toTraceId: parsedPrev.carrier.traceId,
+                fromSpanId: recSpanId,
+                toSpanId: parsedPrev.carrier.originSpanId,
+                relation: "derived_from",
+                metadata: { reason, workSessionId },
+              });
+            }
+          } catch {
+            // Ignore malformed brief JSON during recovery trace linking.
+          }
+        }
+        this.traceStore.finishSpan({ spanId: recSpanId, traceId: recTraceId, status: "ok" });
+        this.traceStore.finishRun(recTraceId, "ok");
+      }
+      this.reportPause(workSessionId);
+    }
     return paused;
   }
 

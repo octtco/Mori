@@ -1288,4 +1288,112 @@ describe("Wave-2 Observability, Zero-Zombie Tracing, ACP NDJSON Integrity, Self-
     expect(sp6?.errorMessage).toContain("EGO_PAGE_UNRESPONSIVE: correlated execution proxy reset");
     expect(sp6?.message).toBe(sp6?.errorMessage);
   });
+
+  test("10. Process restart / SIGTERM lifecycle audit & startup recovery surface clearly in diagnose, errors, and work_distill", async () => {
+    const dataDir = makeTempDir("obs-process-restart-");
+    const app1 = makeTestApp(dataDir);
+    const primary = app1.db.getOrCreatePrimaryBotSession();
+    const work = app1.db.createSession({
+      kind: "work",
+      title: "验证重启中断可观测性",
+      taskSpecJson: JSON.stringify({ goal: "测试进程重启可观测性", parentSessionId: primary.id }),
+    });
+    const prevTraceId = newTraceId();
+    const prevSpanId = newSpanId();
+    const attempt = app1.db.createWorkAttempt({
+      taskId: work.id,
+      taskRevision: 1,
+      ownerGeneration: 1,
+      executorName: "acp_orchestrator",
+      briefJson: JSON.stringify({
+        goal: "测试进程重启可观测性",
+        _trace: buildTraceCarrier({ traceId: prevTraceId, originSpanId: prevSpanId, rootKind: "user_turn" }),
+      }),
+    });
+    // Simulate quiesce marking the attempt superseded with empty errorText right as SIGTERM arrives
+    app1.db.updateWorkAttempt(attempt.id, { status: "superseded", finishedAt: new Date().toISOString() });
+
+    await app1.shutdownGracefully(500, "signal:SIGTERM");
+
+    // Reopen backend (triggers runStartupRecovery + pauseOrphan(id, true))
+    const app2 = makeTestApp(dataDir);
+    expect(app2.recoveryReport.pausedWorkSessions).toBe(1);
+    expect(app2.recoveryReport.pausedWorkSessionIds).toContain(work.id);
+    app2.traceStore.flush();
+
+    const audits = app2.db.listAuditEvents(50);
+    const shutdownEv = audits.find((e) => e.eventType === "runtime.shutdown");
+    expect(shutdownEv).toBeDefined();
+    expect(shutdownEv?.payload.signal).toBe("SIGTERM");
+    expect(shutdownEv?.payload.activeWorkSessionIds).toEqual([work.id]);
+
+    const perWorkPauseEv = audits.find((e) => e.eventType === "recovery.work_session_paused" && e.sessionId === work.id);
+    expect(perWorkPauseEv).toBeDefined();
+    expect(perWorkPauseEv?.payload.reason).toBe("process_restart");
+
+    const aggPauseEv = audits.find((e) => e.eventType === "recovery.work_sessions_paused");
+    expect(aggPauseEv).toBeDefined();
+    expect(aggPauseEv?.payload.workSessionIds).toEqual([work.id]);
+
+    const pausedWork = app2.db.getSession(work.id)!;
+    expect(pausedWork.status).toBe("paused");
+    expect(JSON.parse(pausedWork.taskSpecJson ?? "{}").pauseReason).toContain("后端进程重启");
+    expect(app2.db.getWorkAttempt(attempt.id)?.errorText).toContain("后端进程重启");
+
+    // Even after resuming clears spec.pauseReason, diagnose + errors + work_distill MUST still explain the restart!
+    const resumedSpec = JSON.parse(pausedWork.taskSpecJson ?? "{}") as Record<string, unknown>;
+    delete resumedSpec.pauseReason;
+    app2.db.updateSessionTaskSpec(work.id, JSON.stringify(resumedSpec));
+    app2.db.updateSessionStatus(work.id, "active");
+
+    const inspectTool = createRuntimeInspectTools({
+      db: app2.db,
+      sideEffectLedger: app2.toolGateway.ledger,
+      traceQueries: app2.traceQueries,
+    })[0]!;
+
+    const diagRes = await inspectTool.execute({ section: "diagnose" }, { sessionId: primary.id, idempotencyKey: "restart_diag" });
+    const diag = (diagRes.output as {
+      diagnosis: {
+        recentErrors: Array<{ source: string; code: string; message: string }>;
+        likelyCauses: Array<{ category: string; summary: string }>;
+      };
+    }).diagnosis;
+
+    expect(diag.recentErrors.some((e) => e.code === "runtime.shutdown" && e.message.includes("SIGTERM") && e.message.includes(work.id))).toBe(true);
+    expect(diag.recentErrors.some((e) => e.code === "recovery.work_sessions_paused" && e.message.includes(work.id))).toBe(true);
+    // Per-session duplicate is collapsed when the matching aggregate restart pause is already surfaced.
+    expect(diag.recentErrors.some((e) => e.code === "recovery.work_session_paused")).toBe(false);
+    expect(diag.likelyCauses.some((c) => c.category === "process_restart" && c.summary.includes("重启"))).toBe(true);
+
+    const errsRes = await inspectTool.execute({ section: "errors", limit: 20 }, { sessionId: primary.id, idempotencyKey: "restart_errs" });
+    const auditErrs = (errsRes.output as { recentAuditErrors: Array<{ eventType: string }> }).recentAuditErrors;
+    expect(auditErrs.some((e) => e.eventType === "runtime.shutdown")).toBe(true);
+    expect(auditErrs.some((e) => e.eventType === "recovery.work_sessions_paused")).toBe(true);
+
+    const distilled = await app2.workDistillation.distill({
+      workSessionId: work.id,
+      callerSessionId: primary.id,
+      focusQuestion: "刚才为什么中断暂停了？",
+    });
+    expect(distilled.pitfallsAndFixes.some((p) => p.includes("后端进程重启"))).toBe(true);
+    const recoveryTraces = app2.traceQueries.findTraces({ taskId: work.id, limit: 5 });
+    expect(recoveryTraces.some((t) => t.rootKind === "watchdog_recovery")).toBe(true);
+
+    // Quiet planned shutdown (no signal, 0 active work sessions) MUST NOT pollute diagnose errors or likelyCauses.
+    const quietDir = makeTempDir("obs-quiet-shutdown-");
+    const quietApp1 = makeTestApp(quietDir);
+    await quietApp1.shutdownGracefully(500);
+    const quietApp2 = makeTestApp(quietDir);
+    const quietInspect = createRuntimeInspectTools({
+      db: quietApp2.db,
+      sideEffectLedger: quietApp2.toolGateway.ledger,
+      traceQueries: quietApp2.traceQueries,
+    })[0]!;
+    const quietDiag = (await quietInspect.execute({ section: "diagnose" }, { sessionId: quietApp2.db.getOrCreatePrimaryBotSession().id, idempotencyKey: "quiet_diag" })).output as {
+      diagnosis: { recentErrors: Array<{ code: string }>; likelyCauses: Array<{ category: string }> };
+    };
+    expect(quietDiag.diagnosis.recentErrors.some((e) => e.code === "runtime.shutdown")).toBe(false);
+    expect(quietDiag.diagnosis.likelyCauses.some((c) => c.category === "process_restart")).toBe(false);
+  });
 });

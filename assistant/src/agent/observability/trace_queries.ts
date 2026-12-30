@@ -165,6 +165,7 @@ export type LikelyCauseCategory =
   | "expected_human_wait"
   | "cache_miss"
   | "provider_transient"
+  | "process_restart"
   | "runtime_bug";
 
 export interface DiagnosticLikelyCause {
@@ -414,10 +415,24 @@ export function extractSpanErrorMessage(summary: Record<string, unknown>, maxCha
 }
 
 const AUDIT_ERROR_EVENT_RE = /(?:fail|error|reject|block|interrupt|abort|timeout|stall|corrupt|invalid|dead_letter|rollback|orphan|denied)/i;
-const AUDIT_BENIGN_EVENTS = new Set(["dreaming.completed", "db.backup_created", "cognition.forgotten_t5", "gateway.model_completed"]);
+const AUDIT_DISRUPTION_EVENTS = new Set([
+  "recovery.work_sessions_paused",
+  "recovery.work_session_paused",
+  "recovery.pending_tools_marked_unknown",
+  "db.restored_paused",
+]);
+const AUDIT_BENIGN_EVENTS = new Set(["dreaming.completed", "db.backup_created", "cognition.forgotten_t5", "gateway.model_completed", "runtime.started"]);
 
 function isErrorLikeAuditEvent(ev: AuditEventRecord): boolean {
   if (AUDIT_BENIGN_EVENTS.has(ev.eventType)) return false;
+  if (AUDIT_DISRUPTION_EVENTS.has(ev.eventType)) return true;
+  if (ev.eventType === "runtime.shutdown") {
+    const p = ev.payload && typeof ev.payload === "object" ? ev.payload : null;
+    if (!p) return false;
+    const hasSignal = typeof p.signal === "string" && p.signal.trim().length > 0;
+    const interruptedActive = typeof p.activeWorkCount === "number" && p.activeWorkCount > 0;
+    return hasSignal || interruptedActive;
+  }
   if (AUDIT_ERROR_EVENT_RE.test(ev.eventType)) return true;
   if (ev.payload && typeof ev.payload === "object") {
     const p = ev.payload;
@@ -425,6 +440,42 @@ function isErrorLikeAuditEvent(ev: AuditEventRecord): boolean {
     if (typeof p.errorCode === "string" && p.errorCode.trim()) return true;
   }
   return false;
+}
+
+function formatAuditEventDiagnosticMessage(ev: AuditEventRecord): string {
+  const p = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+  if (ev.eventType === "runtime.shutdown") {
+    const signal = typeof p.signal === "string" && p.signal.trim() ? p.signal.trim() : null;
+    const reason = typeof p.reason === "string" && p.reason.trim() ? p.reason.trim() : "shutdown";
+    const pid = typeof p.pid === "number" ? `pid=${p.pid}` : "";
+    const ids = Array.isArray(p.activeWorkSessionIds)
+      ? p.activeWorkSessionIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : [];
+    const activeCount = typeof p.activeWorkCount === "number" ? p.activeWorkCount : ids.length;
+    const workPart = activeCount > 0
+      ? `，中断 ${activeCount} 个活动任务${ids.length > 0 ? `（${ids.slice(0, 3).join(",")}）` : ""}`
+      : "";
+    return clipStr(
+      `后端进程退出（${signal ? `signal=${signal}` : reason}${pid ? `, ${pid}` : ""}${workPart}）`,
+      140,
+    ) ?? ev.eventType;
+  }
+  if (ev.eventType === "recovery.work_sessions_paused" || ev.eventType === "recovery.work_session_paused") {
+    const reason = typeof p.reason === "string" && p.reason.trim() ? p.reason.trim() : "process_restart";
+    const ids = Array.isArray(p.workSessionIds)
+      ? p.workSessionIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : (typeof p.workSessionId === "string" && p.workSessionId.trim() ? [p.workSessionId.trim()] : (ev.sessionId ? [ev.sessionId] : []));
+    const count = typeof p.count === "number" ? p.count : Math.max(1, ids.length);
+    return clipStr(
+      `进程重启恢复暂停了 ${count} 个后台任务${ids.length > 0 ? `（${ids.slice(0, 3).join(",")}）` : ""}（reason=${reason}）`,
+      140,
+    ) ?? ev.eventType;
+  }
+  if (ev.eventType === "recovery.pending_tools_marked_unknown") {
+    const count = typeof p.count === "number" ? p.count : 1;
+    return clipStr(`进程重启导致 ${count} 个执行中工具标记为 unknown（reason=process_restart）`, 140) ?? ev.eventType;
+  }
+  return clipStr(p.reason ?? p.error ?? p.message ?? ev.eventType, 140) ?? ev.eventType;
 }
 
 /** Parses an archived `acp_frames_ndjson` string into a bounded structured diagnostic digest. */
@@ -1719,8 +1770,20 @@ export class TraceQueryService {
         message: `Running for ${Math.round(st.ageMs / 60_000)}m without finish (openSpan=${st.openSpanKind ?? "none"})`,
       });
     }
+    const aggregatePauseTimestamps = new Set(
+      recentAuditErrors
+        .filter((ev) => ev.eventType === "recovery.work_sessions_paused" && typeof ev.payload?.recoveredAt === "string")
+        .map((ev) => String(ev.payload.recoveredAt)),
+    );
     for (const ev of recentAuditErrors) {
-      const key = `${ev.traceId ?? "no_trace"}:${ev.eventType}`;
+      if (
+        ev.eventType === "recovery.work_session_paused"
+        && typeof ev.payload?.recoveredAt === "string"
+        && aggregatePauseTimestamps.has(ev.payload.recoveredAt)
+      ) {
+        continue;
+      }
+      const key = `${ev.traceId ?? "no_trace"}:${ev.eventType}:${ev.sessionId ?? ""}`;
       if (seenErrKey.has(key)) continue;
       seenErrKey.add(key);
       recentErrors.push({
@@ -1729,7 +1792,7 @@ export class TraceQueryService {
         at: ev.createdAt,
         code: ev.eventType,
         kind: ev.actor,
-        message: clipStr(ev.payload?.reason ?? ev.payload?.error ?? ev.payload?.message ?? ev.eventType, 140) ?? ev.eventType,
+        message: formatAuditEventDiagnosticMessage(ev),
       });
     }
     // Sort recentErrors keeping currently-stuck running traces & newest errors visible at the top.
@@ -1791,14 +1854,26 @@ export class TraceQueryService {
     const causes: DiagnosticLikelyCause[] = [];
     const configEvidence = new Set<string>();
     const transientEvidence = new Set<string>();
+    const restartEvidence = new Set<string>();
     const runtimeEvidence = new Set<string>();
     const configSamples: string[] = [];
     const transientSamples: string[] = [];
+    const restartSamples: string[] = [];
     const runtimeSamples: string[] = [];
 
     for (const err of input.recentErrors) {
       const hay = `${err.code} ${err.kind} ${err.message}`.toLowerCase();
       if (
+        err.code === "runtime.shutdown"
+        || err.code === "recovery.work_sessions_paused"
+        || err.code === "recovery.work_session_paused"
+        || err.code === "recovery.streaming_interrupted"
+        || err.code === "recovery.pending_tools_marked_unknown"
+        || hay.includes("process_restart")
+      ) {
+        if (err.traceId) restartEvidence.add(err.traceId);
+        if (restartSamples.length < 2) restartSamples.push(`${err.code}: ${err.message}`);
+      } else if (
         hay.includes("bark") && /(400|401|403|device|key|密钥|token)/.test(hay)
         || /(invalid_api_key|authentication_error|unauthorized|http_401|http_403|permission_denied|未授权|设备密钥)/.test(hay)
       ) {
@@ -1811,6 +1886,16 @@ export class TraceQueryService {
         if (err.traceId) runtimeEvidence.add(err.traceId);
         if (runtimeSamples.length < 2) runtimeSamples.push(`${err.code}: ${err.message}`);
       }
+    }
+
+    if (restartSamples.length > 0) {
+      causes.push({
+        category: "process_restart",
+        confidence: "high",
+        summary: `后端进程发生重启或收到退出信号导致任务中断：${restartSamples.join("；")}`,
+        evidenceTraceIds: Array.from(restartEvidence).slice(0, 4),
+        suggestion: "属于后端进程重启触发的安全恢复暂停（非权限审批拦截）；核实任务进度后可继续，并检查外部是否有 launchctl、热重载或系统信号触发了重启。",
+      });
     }
 
     if (configSamples.length > 0) {

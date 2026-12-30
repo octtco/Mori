@@ -182,7 +182,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   traceStore: TraceStore; traceQueries: TraceQueryService;
   recoveryReport: RecoveryReport;
   runMaintenanceTick: (options?: { now?: Date; force?: boolean }) => MaintenanceTickReport;
-  shutdown: () => void; shutdownGracefully: (timeoutMs?: number) => Promise<void>;
+  shutdown: () => void; shutdownGracefully: (timeoutMs?: number, reason?: string) => Promise<void>;
 }
 
 export interface BootstrapOverrides {
@@ -1747,8 +1747,31 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     void browserAdapter.dispose?.();
     runtime.abortAll(); server?.stop(); traceStore.close(); db.close();
   };
-  const shutdownGracefully = async (timeoutMs = 2000) => {
+  const shutdownGracefully = async (timeoutMs = 2000, reason?: string) => {
     if (shutdownComplete) return;
+    const normalizedReason = reason?.trim() || "shutdown_graceful";
+    const signalName = normalizedReason.startsWith("signal:") ? normalizedReason.slice("signal:".length) : null;
+    try {
+      const activeWorkSessionIds = db.raw
+        .query<{ id: string }, []>("SELECT id FROM sessions WHERE kind = 'work' AND status = 'active'")
+        .all()
+        .map((row) => row.id);
+      db.appendAuditEvent({
+        eventType: "runtime.shutdown",
+        actor: "kernel",
+        dataClass: "public",
+        payload: {
+          reason: normalizedReason,
+          signal: signalName,
+          pid: process.pid,
+          activeWorkCount: activeWorkSessionIds.length,
+          activeWorkSessionIds,
+          at: new Date().toISOString(),
+        },
+      });
+    } catch {
+      // Ignore audit failure if database is already closed during shutdown.
+    }
     clearBackgroundTimers();
     runtime.abortAll();
     const waitMs = Math.max(100, timeoutMs);
@@ -1791,14 +1814,27 @@ if (import.meta.main) {
     process.exit(0);
   }
   const app = bootstrapAssistant(config);
-  console.log(`[personal-agent] Listening at ${app.server.url} (provider=${app.gateway.getProviderInfo().name}/${app.gateway.getProviderInfo().model})`);
+  const listeningAt = new Date().toISOString();
+  app.db.appendAuditEvent({
+    eventType: "runtime.started",
+    actor: "kernel",
+    dataClass: "public",
+    payload: {
+      pid: process.pid,
+      startedAt: listeningAt,
+      pausedWorkSessions: app.recoveryReport.pausedWorkSessions,
+      pausedWorkSessionIds: app.recoveryReport.pausedWorkSessionIds ?? [],
+      interruptedMessagesRecovered: app.recoveryReport.interruptedMessagesRecovered,
+    },
+  });
+  console.log(`[personal-agent] ${listeningAt} Listening at ${app.server.url} (pid=${process.pid}, provider=${app.gateway.getProviderInfo().name}/${app.gateway.getProviderInfo().model})`);
   let exiting = false;
-  const onSignal = () => {
+  const onSignal = (signal: NodeJS.Signals) => {
     if (exiting) return;
     exiting = true;
-    console.log("\n[personal-agent] Shutting down cleanly...");
-    void app.shutdownGracefully(2000).finally(() => process.exit(0));
+    console.log(`\n[personal-agent] ${new Date().toISOString()} Received ${signal} (pid=${process.pid}), shutting down cleanly...`);
+    void app.shutdownGracefully(2000, `signal:${signal}`).finally(() => process.exit(0));
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
 }

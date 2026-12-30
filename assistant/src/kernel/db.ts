@@ -1518,22 +1518,41 @@ export class BackupService {
 export function runStartupRecovery(db: KernelDatabase): RecoveryReport {
   const now = nowIso();
   let interruptedMessagesRecovered = 0, staleBudgetReservationsRecovered = 0, pausedWorkSessions = 0;
+  let pausedWorkSessionIds: string[] = [];
   db.raw.transaction(() => {
     for (const row of db.raw.query<{ id: string; session_id: string; metadata_json: string }, []>("SELECT id, session_id, metadata_json FROM messages WHERE status = 'streaming'").all()) {
       const meta = { ...parseJsonObject(row.metadata_json), interruptedReason: "process_restart", recoveredAt: now };
       db.raw.query("UPDATE messages SET status = 'interrupted', metadata_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(meta), now, row.id);
-      db.appendAuditEvent({ eventType: "recovery.streaming_interrupted", sessionId: row.session_id, actor: "kernel", dataClass: "public", payload: { messageId: row.id, reason: "process_restart" } });
+      db.appendAuditEvent({ eventType: "recovery.streaming_interrupted", sessionId: row.session_id, actor: "kernel", dataClass: "public", payload: { messageId: row.id, reason: "process_restart", recoveredAt: now } });
       interruptedMessagesRecovered += 1;
     }
     staleBudgetReservationsRecovered = db.raw.query("UPDATE budget_ledger SET status = 'stale_recovered', settled_at = ? WHERE status = 'reserved'").run(now).changes;
     if (staleBudgetReservationsRecovered > 0) db.appendAuditEvent({ eventType: "recovery.stale_budget_recovered", actor: "kernel", dataClass: "public", payload: { count: staleBudgetReservationsRecovered } });
+    const activeWorkRows = db.raw.query<{ id: string; title: string }, []>("SELECT id, title FROM sessions WHERE kind = 'work' AND status = 'active'").all();
+    pausedWorkSessionIds = activeWorkRows.map((row) => row.id);
     pausedWorkSessions = db.raw.query("UPDATE sessions SET status = 'paused', updated_at = ? WHERE kind = 'work' AND status = 'active'").run(now).changes;
-    if (pausedWorkSessions > 0) db.appendAuditEvent({ eventType: "recovery.work_sessions_paused", actor: "kernel", dataClass: "public", payload: { count: pausedWorkSessions, reason: "process_restart" } });
+    if (pausedWorkSessions > 0) {
+      for (const row of activeWorkRows) {
+        db.appendAuditEvent({
+          eventType: "recovery.work_session_paused",
+          sessionId: row.id,
+          actor: "kernel",
+          dataClass: "public",
+          payload: { workSessionId: row.id, title: row.title, reason: "process_restart", recoveredAt: now },
+        });
+      }
+      db.appendAuditEvent({
+        eventType: "recovery.work_sessions_paused",
+        actor: "kernel",
+        dataClass: "public",
+        payload: { count: pausedWorkSessions, workSessionIds: pausedWorkSessionIds, reason: "process_restart", recoveredAt: now },
+      });
+    }
     let pendingTools = db.raw.query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Process restarted while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'").run(now).changes;
     if (hasColumn(db.raw, "approvals_executions", "execution_state")) {
       pendingTools += db.raw.query("UPDATE approvals_executions SET status = 'unknown', execution_state = 'unknown', error_text = COALESCE(error_text, 'Process restarted while dispatching'), updated_at = ? WHERE record_kind = 'execution' AND execution_state = 'dispatching'").run(now).changes;
     }
-    if (pendingTools > 0) db.appendAuditEvent({ eventType: "recovery.pending_tools_marked_unknown", actor: "kernel", dataClass: "public", payload: { count: pendingTools } });
+    if (pendingTools > 0) db.appendAuditEvent({ eventType: "recovery.pending_tools_marked_unknown", actor: "kernel", dataClass: "public", payload: { count: pendingTools, reason: "process_restart", recoveredAt: now } });
   })();
-  return { interruptedMessagesRecovered, staleBudgetReservationsRecovered, pausedWorkSessions, restorePaused: db.getState("restore_paused") === "true", restorePausedReason: db.getState("restore_paused_reason") || null };
+  return { interruptedMessagesRecovered, staleBudgetReservationsRecovered, pausedWorkSessions, pausedWorkSessionIds, restorePaused: db.getState("restore_paused") === "true", restorePausedReason: db.getState("restore_paused_reason") || null };
 }
