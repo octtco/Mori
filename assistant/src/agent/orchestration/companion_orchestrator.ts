@@ -54,7 +54,7 @@ export class CompanionOrchestrator {
     userContent: string,
     assistantContent: string,
     meta: Record<string, unknown>,
-    requestMeta?: { originDevice?: DeviceContext; clientMutationId?: string },
+    requestMeta?: { originDevice?: DeviceContext; clientMutationId?: string; clientPayloadDigest?: string },
   ) {
     const localNode = this.db.getLocalDeviceIdentity();
     const originDevice: DeviceContext = requestMeta?.originDevice ?? {
@@ -66,7 +66,7 @@ export class CompanionOrchestrator {
         controlFastPath: true,
         originDevice,
         syncClock: this.db.tickSyncClock(),
-        ...(requestMeta?.clientMutationId ? { clientMutationId: requestMeta.clientMutationId } : {}),
+        ...(requestMeta?.clientMutationId ? { clientMutationId: requestMeta.clientMutationId, clientPayloadDigest: requestMeta.clientPayloadDigest } : {}),
       },
     });
     this.runtime.emit({ type: "message.created", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
@@ -99,7 +99,7 @@ export class CompanionOrchestrator {
   public async tryHandleControlFastPath(
     sessionId: string,
     rawContent: string,
-    requestMeta?: { originDevice?: DeviceContext; clientMutationId?: string },
+    requestMeta?: { originDevice?: DeviceContext; clientMutationId?: string; clientPayloadDigest?: string },
   ): Promise<FastPathControlResult> {
     const trimmed = rawContent.trim();
     if (!trimmed || trimmed.length > 36 || META_OR_QUOTED_RE.test(trimmed)) return { handled: false };

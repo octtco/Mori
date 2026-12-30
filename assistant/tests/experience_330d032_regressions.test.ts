@@ -222,7 +222,11 @@ describe("Mori UX experience review regressions (UX1 – UX6)", () => {
 
       // 6. Explicit UI button (POST /api/work/:id/control action=resume) resumes directly without LLM!
       const wButton = createWaiting();
-      const btnRes = await callApi(app, "POST", `/api/work/${wButton}/control`, { action: "resume", note: "三个人" });
+      const btnRes = await callApi(app, "POST", `/api/work/${wButton}/control`, {
+        action: "resume",
+        note: "三个人",
+        expectedTaskRevision: app.db.getSession(wButton)?.taskRevision ?? 1,
+      });
       expect(btnRes.status).toBe(200);
       await waitUntil(() => !app.workSessions.isRunning(wButton) && app.db.getSession(wButton)?.status === "completed");
       expect(app.db.getSession(wButton)?.status).toBe("completed");

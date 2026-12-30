@@ -14,7 +14,7 @@ import { toolTaskContext } from "../core/permission_policy.ts";
 import { formatTaskSource, isWorkSourceRevoked, resolveAuthorizedSourceContext } from "./work_sources.ts";
 import { canContinue, checkDeliverable, isReworkEligible, prepareReview, verifyWork, type WorkAcceptance, type WorkReview } from "./work_acceptance.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
-import { formatConstraintsForPrompt, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
+import { formatConstraintsForPromptWithMeta, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
@@ -29,6 +29,15 @@ import {
   buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext,
 } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
+
+export class WorkControlConflictError extends Error {
+  public readonly currentTaskRevision: number;
+  constructor(message: string, currentTaskRevision: number) {
+    super(message);
+    this.name = "WorkControlConflictError";
+    this.currentTaskRevision = currentTaskRevision;
+  }
+}
 
 export interface ArtifactRecord {
   id: string; sessionId: string; title: string; kind: "markdown" | "text" | "json" | "file_ref";
@@ -1522,6 +1531,7 @@ export class WorkSessionManager {
     data_class: StoredDataClass;
     parent_session_id: string | null;
     task_spec_json: string | null;
+    task_revision: number | null;
   }> {
     try {
       if (parentSessionId) {
@@ -1531,8 +1541,9 @@ export class WorkSessionManager {
           data_class: StoredDataClass;
           parent_session_id: string | null;
           task_spec_json: string | null;
+          task_revision: number | null;
         }, [string]>(
-          `SELECT id, title, data_class, parent_session_id, task_spec_json
+          `SELECT id, title, data_class, parent_session_id, task_spec_json, task_revision
            FROM sessions
            WHERE kind = 'work' AND status = 'paused'
              AND (parent_session_id = ? OR parent_session_id IS NULL)
@@ -1545,8 +1556,9 @@ export class WorkSessionManager {
         data_class: StoredDataClass;
         parent_session_id: string | null;
         task_spec_json: string | null;
+        task_revision: number | null;
       }, []>(
-        `SELECT id, title, data_class, parent_session_id, task_spec_json
+        `SELECT id, title, data_class, parent_session_id, task_spec_json, task_revision
          FROM sessions
          WHERE kind = 'work' AND status = 'paused'
          ORDER BY updated_at DESC`,
@@ -1560,6 +1572,7 @@ export class WorkSessionManager {
           data_class: w.dataClass,
           parent_session_id: w.parentSessionId ?? null,
           task_spec_json: w.taskSpecJson,
+          task_revision: w.taskRevision ?? 1,
         }));
     }
   }
@@ -1651,6 +1664,9 @@ export class WorkSessionManager {
     reason: string | null;
     agentId: string | null;
     dataClass: StoredDataClass;
+    taskRevision: number;
+    canResume: boolean;
+    resumeBlockReason: string | null;
   }> {
     const requestedParentId = options.parentSessionId?.trim() || null;
     const includeSideChats = options.includeSideChats === true;
@@ -1686,6 +1702,20 @@ export class WorkSessionManager {
         : rawReason;
       const agentId = spec.acpAgentId
         ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null);
+      const taskRevision = w.task_revision != null ? Number(w.task_revision) : 1;
+      const fullSess = this.db.getSession(w.id);
+      let resumeBlockReason: string | null = null;
+      if (this.backgroundPaused()) {
+        resumeBlockReason = "background_paused";
+      } else if (this.hasPendingUnknownSideEffect(w.id)) {
+        resumeBlockReason = "unknown_side_effect";
+      } else if (this.hasPendingApprovalForWork(w.id, spec)) {
+        resumeBlockReason = "pending_approval";
+      } else if (spec.pendingClarification) {
+        resumeBlockReason = "pending_clarification";
+      } else if (!fullSess || !this.resolveWaitingDeviceTarget(fullSess, spec).ok) {
+        resumeBlockReason = "target_not_ready";
+      }
       return [{
         workSessionId: w.id,
         title: safeTitle,
@@ -1695,6 +1725,9 @@ export class WorkSessionManager {
         reason: safeReason,
         agentId,
         dataClass: w.data_class,
+        taskRevision,
+        canResume: resumeBlockReason === null,
+        resumeBlockReason,
       }];
     });
   }
@@ -1856,6 +1889,101 @@ export class WorkSessionManager {
     return cancelledIds;
   }
 
+  private hasPendingUnknownSideEffect(workSessionId: string): boolean {
+    // Unlimited SQLite EXISTS scan covering both `status` and `execution_state` so tasks with >100 executions never miss an older unknown side effect.
+    const unknownExec = this.db.raw
+      .query<{ found: number }, [string]>(
+        `SELECT 1 AS found
+         FROM approvals_executions
+         WHERE session_id = ?
+           AND record_kind = 'execution'
+           AND side_effect = 1
+           AND (status = 'unknown' OR execution_state = 'unknown')
+         LIMIT 1`,
+      )
+      .get(workSessionId);
+    if (unknownExec) return true;
+    const unknownApproval = this.db.raw
+      .query<{ found: number }, [string]>(
+        `SELECT 1 AS found
+         FROM approvals_executions
+         WHERE session_id = ?
+           AND record_kind = 'approval'
+           AND kind = 'unknown_side_effect'
+           AND status = 'pending'
+         LIMIT 1`,
+      )
+      .get(workSessionId);
+    return Boolean(unknownApproval);
+  }
+
+  private hasPendingApprovalForWork(workSessionId: string, spec: WorkTaskSpec): boolean {
+    if (spec.pendingApprovalId && this.sideEffects.getApproval(spec.pendingApprovalId)?.status === "pending") {
+      return true;
+    }
+    return this.sideEffects.listApprovals("pending").some((a) => a.sessionId === workSessionId);
+  }
+
+  private resolveWaitingDeviceTarget(
+    session: SessionRecord,
+    spec: WorkTaskSpec,
+    candidateNodeId?: string,
+  ): { ok: true; targetNodeId: string; policy: NodeExecutionPolicy } | { ok: false; reason: string } {
+    const waitingNode = spec.waitingForNodeId?.trim();
+    if (!waitingNode) return { ok: false, reason: "任务未处于等待设备状态。" };
+    const effectiveExplicitExecutor = resolveExplicitExecutorChoice(spec.executor, spec.acpAgentId);
+    const policy: NodeExecutionPolicy = spec.nodePolicy ?? "local";
+    const requestedNode = candidateNodeId?.trim() || (waitingNode === "any_online" ? undefined : waitingNode);
+    const routePolicy: NodeExecutionPolicy = (waitingNode === "any_online" || policy === "any_online") ? "any_online" : "pinned_node";
+
+    if (candidateNodeId) {
+      const normalized = candidateNodeId.trim();
+      if (!normalized) return { ok: false, reason: "设备节点标识无效。" };
+      if (waitingNode !== "any_online" && waitingNode !== normalized) {
+        return { ok: false, reason: `任务等待的目标设备为「${waitingNode}」。` };
+      }
+      if (session.dataClass === "restricted" && spec.allowRestrictedModelEgress !== true && normalized !== "local") {
+        return { ok: false, reason: "受限任务未经授权不可在远端设备恢复。" };
+      }
+      if (this.executor.resolveNodeRoute) {
+        const check = this.executor.resolveNodeRoute({
+          profile: spec.profile ?? "general",
+          explicitExecutor: effectiveExplicitExecutor,
+          acpAgentId: spec.acpAgentId?.trim() || undefined,
+          nodeId: normalized,
+          nodePolicy: "pinned_node",
+        });
+        if (check.status !== "ready" || check.targetNodeId !== normalized) {
+          return { ok: false, reason: `目标设备「${normalized}」当前未就绪。` };
+        }
+      }
+      return { ok: true, targetNodeId: normalized, policy };
+    }
+
+    // Single-task manual resume: resolve against live ready node without draining sibling tasks.
+    if (this.executor.resolveNodeRoute) {
+      const check = this.executor.resolveNodeRoute({
+        profile: spec.profile ?? "general",
+        explicitExecutor: effectiveExplicitExecutor,
+        acpAgentId: spec.acpAgentId?.trim() || undefined,
+        nodeId: requestedNode,
+        nodePolicy: routePolicy,
+      });
+      if (check.status !== "ready" || !check.targetNodeId) {
+        return { ok: false, reason: `目标设备「${waitingNode}」当前仍未在线就绪，请等待设备上线后再试。` };
+      }
+      if (session.dataClass === "restricted" && spec.allowRestrictedModelEgress !== true && check.targetNodeId !== "local") {
+        return { ok: false, reason: "受限任务未经授权不可在远端设备恢复。" };
+      }
+      return { ok: true, targetNodeId: check.targetNodeId, policy };
+    }
+    const fallbackNode = requestedNode ?? "local";
+    if (session.dataClass === "restricted" && spec.allowRestrictedModelEgress !== true && fallbackNode !== "local") {
+      return { ok: false, reason: "受限任务未经授权不可在远端设备恢复。" };
+    }
+    return { ok: true, targetNodeId: fallbackNode, policy };
+  }
+
   public drainWaitingForDevice(onlineNodeId: string): string[] {
     if (this.backgroundPaused()) return [];
     const normalizedNodeId = onlineNodeId.trim();
@@ -1867,51 +1995,28 @@ export class WorkSessionManager {
       if (this.isRunning(w.id) || this.activeAttempts.has(w.id)) continue;
       const spec = parseTaskSpec(w.taskSpecJson);
       if (!spec.waitingForNodeId || spec.pendingClarification) continue;
-      if (w.dataClass === "restricted" && spec.allowRestrictedModelEgress !== true && normalizedNodeId !== "local") {
-        continue;
-      }
-
-      const effectiveExplicitExecutor = resolveExplicitExecutorChoice(spec.executor, spec.acpAgentId);
-      const policy: NodeExecutionPolicy = spec.nodePolicy ?? "local";
-      let matched = false;
-      if (spec.waitingForNodeId === normalizedNodeId) {
-        if (this.executor.resolveNodeRoute) {
-          const check = this.executor.resolveNodeRoute({
-            profile: spec.profile ?? "general",
-            explicitExecutor: effectiveExplicitExecutor,
-            acpAgentId: spec.acpAgentId?.trim() || undefined,
-            nodeId: normalizedNodeId,
-            nodePolicy: policy === "any_online" ? "any_online" : "pinned_node",
-          });
-          matched = check.status === "ready" && check.targetNodeId === normalizedNodeId;
-        } else {
-          matched = true;
-        }
-      } else if (policy === "any_online" && this.executor.resolveNodeRoute) {
-        const check = this.executor.resolveNodeRoute({
-          profile: spec.profile ?? "general",
-          explicitExecutor: effectiveExplicitExecutor,
-          acpAgentId: spec.acpAgentId?.trim() || undefined,
-          nodeId: normalizedNodeId,
-          nodePolicy: "any_online",
-        });
-        matched = check.status === "ready" && check.targetNodeId === normalizedNodeId;
-      }
-      if (!matched) continue;
+      if (this.hasPendingUnknownSideEffect(w.id) || this.hasPendingApprovalForWork(w.id, spec)) continue;
+      const route = this.resolveWaitingDeviceTarget(w, spec, normalizedNodeId);
+      if (!route.ok) continue;
 
       const claimed = this.db.raw.transaction(() => {
+        if (this.backgroundPaused()) return false;
         const fresh = this.db.getSession(w.id);
         if (!fresh || fresh.kind !== "work" || fresh.status !== "paused") return false;
         if (this.isRunning(w.id) || this.activeAttempts.has(w.id)) return false;
         const freshSpec = parseTaskSpec(fresh.taskSpecJson);
         if (!freshSpec.waitingForNodeId || freshSpec.pendingClarification) return false;
+        if (this.hasPendingUnknownSideEffect(w.id) || this.hasPendingApprovalForWork(w.id, freshSpec)) return false;
+        const freshRoute = this.resolveWaitingDeviceTarget(fresh, freshSpec, normalizedNodeId);
+        if (!freshRoute.ok) return false;
         suppressDelivery(freshSpec);
         freshSpec.waitingForNodeId = null;
         freshSpec.waitingForDeviceSince = null;
         freshSpec.waitingForDeviceReason = null;
         freshSpec.pauseReason = undefined;
-        freshSpec.nodeId = normalizedNodeId;
+        freshSpec.nodeId = freshRoute.targetNodeId;
         this.db.updateSessionTaskSpec(w.id, JSON.stringify(freshSpec));
+        this.db.bumpSessionTaskRevision(w.id);
         this.db.updateSessionStatus(w.id, "active");
         this.db.appendAuditEvent({
           eventType: "work.device_resumed",
@@ -1920,8 +2025,8 @@ export class WorkSessionManager {
           dataClass: fresh.dataClass,
           payload: {
             workSessionId: w.id,
-            nodeId: normalizedNodeId,
-            nodePolicy: policy,
+            nodeId: freshRoute.targetNodeId,
+            nodePolicy: freshRoute.policy,
             agentId: freshSpec.acpAgentId ?? (freshSpec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(freshSpec.executor) ? freshSpec.executor : null),
           },
         });
@@ -2026,7 +2131,7 @@ export class WorkSessionManager {
       spec.pendingUpdates.push({ text: prompt, createdAt: new Date().toISOString() });
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
       if (spec.pendingClarification || spec.waitingForNodeId) return { resumed: false, status: session.status };
-      this.controlWorkSession(workSessionId, "resume");
+      this.controlWorkSession(workSessionId, "resume", undefined, session.status === "completed" ? { allowCompletedFollowUp: true } : undefined);
       return { resumed: true, status: "active" as const };
     }
     this.controlWorkSession(workSessionId, "update", prompt);
@@ -2039,8 +2144,10 @@ export class WorkSessionManager {
     note?: string,
     options?: {
       bumpTaskRevision?: boolean;
+      expectedTaskRevision?: number;
+      allowCompletedFollowUp?: boolean;
       approvalGrantId?: string;
-      actor?: "user" | "system";
+      actor?: "user" | "system" | "agent";
       preserveDiagnosticOutcome?: boolean;
       sourceMessageIds?: readonly string[];
       callerScope?: ChannelDataScope;
@@ -2061,6 +2168,12 @@ export class WorkSessionManager {
     options: Parameters<WorkSessionManager["controlWorkSession"]>[3]) {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work") throw new Error(`Work session not found: ${workSessionId}`);
+    if (options?.expectedTaskRevision !== undefined) {
+      const currentRev = session.taskRevision ?? 1;
+      if (currentRev !== options.expectedTaskRevision) {
+        throw new WorkControlConflictError("任务状态刚刚发生了变更，请刷新后确认再继续。", currentRev);
+      }
+    }
     if (session.status === "cancelled" && action !== "cancel") throw new Error("已取消的事务不可再变更状态。");
     if (action === "resume" && options?.approvalGrantId !== undefined
       && this.sideEffects.getApproval(options.approvalGrantId)?.status !== "approved") {
@@ -2077,8 +2190,42 @@ export class WorkSessionManager {
     const running = this.running.get(workSessionId);
     const activeRun = running && running.token === this.runTokens.get(workSessionId);
     const spec = parseTaskSpec(session.taskSpecJson);
-    if (action === "resume" && spec.pendingApprovalId && this.sideEffects.getApproval(spec.pendingApprovalId)?.status === "pending") {
-      throw new Error("任务仍在等待审批，请先批准或拒绝该操作。");
+    const wasWaitingForDevice = Boolean(spec.waitingForNodeId);
+    if (action === "resume") {
+      // Unconditional lifecycle guard: a `completed` task can NEVER be restarted via `resume`
+      // (neither via REST, nor via the Agent `work_session` tool, nor after drain clears waitingForNodeId),
+      // unless an explicit internal ACP/approval follow-up opts in via `allowCompletedFollowUp`.
+      if (session.status === "completed" && options?.allowCompletedFollowUp !== true) {
+        throw new WorkControlConflictError("该任务已完成，不能通过恢复重新启动，请刷新或创建新任务。", session.taskRevision ?? 1);
+      }
+      // Any revision-guarded resume (all REST/Agent tool resume requests), agent/user actor, or waiting-for-device claim
+      // MUST only transition a genuinely `paused` task — never restarting a `completed` or already-`active` task.
+      const strictPauseGuard = wasWaitingForDevice
+        || options?.expectedTaskRevision !== undefined
+        || options?.actor === "agent"
+        || options?.actor === "user";
+      if (strictPauseGuard && session.status !== "paused") {
+        throw new WorkControlConflictError("该任务当前状态已不是暂停，请刷新查看最新进展。", session.taskRevision ?? 1);
+      }
+      if (strictPauseGuard && (activeRun || this.activeAttempts.has(workSessionId))) {
+        throw new WorkControlConflictError("该任务已在恢复执行中。", session.taskRevision ?? 1);
+      }
+      if (this.hasPendingUnknownSideEffect(workSessionId)) {
+        throw new Error("任务存在结果未知的外部操作，请先核实结果后再继续。");
+      }
+      if (this.hasPendingApprovalForWork(workSessionId, spec)) {
+        throw new Error("任务仍在等待审批，请先批准或拒绝该操作。");
+      }
+      if (wasWaitingForDevice) {
+        if (spec.pendingClarification && !note?.trim()) {
+          throw new Error("任务仍在等待你的澄清回复，请先回复后再继续。");
+        }
+        const deviceRoute = this.resolveWaitingDeviceTarget(session, spec);
+        if (!deviceRoute.ok) {
+          throw new Error(deviceRoute.reason);
+        }
+        spec.nodeId = deviceRoute.targetNodeId;
+      }
     }
     const restart = action === "update" && session.status === "completed" && isPending(spec.deliveryIntent)
       && spec.deliveryIntent.kind === "completed" && !this.backgroundPaused();
@@ -2089,7 +2236,7 @@ export class WorkSessionManager {
     }
     if (action !== "update" || restart) suppressDelivery(spec);
     let nextTaskRevision = session.taskRevision ?? 1;
-    if (action === "cancel" || options?.bumpTaskRevision === true || options?.temporaryOverride) {
+    if (action === "cancel" || (action === "resume" && wasWaitingForDevice) || options?.bumpTaskRevision === true || options?.temporaryOverride) {
       nextTaskRevision = this.db.bumpSessionTaskRevision(workSessionId);
     }
     if (nextTaskRevision !== (session.taskRevision ?? 1) && action !== "cancel") {
@@ -2385,7 +2532,7 @@ export class WorkSessionManager {
     const taskRevision = current.taskRevision ?? 1;
     const ownerGeneration = this.ownerGeneration;
     const prior = this.sideEffects.listExecutions(workSessionId, 12);
-    const dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
+    let dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
     if (dataClass !== current.dataClass) this.db.updateSessionDataClass(workSessionId, dataClass);
     const effectiveExplicitExecutor = resolveExplicitExecutorChoice(initSpec.executor, initSpec.acpAgentId);
     const requestedAgentId = initSpec.acpAgentId
@@ -2494,6 +2641,23 @@ export class WorkSessionManager {
           sharedSideChatRuleIds: initSpec.sharedSideChatRuleIds,
         }, audience)
       : null;
+    const formattedConstraints = resolution ? formatConstraintsForPromptWithMeta(resolution) : null;
+    if (formattedConstraints) {
+      const mergedClass = resolveEffectiveDataClass([dataClass, formattedConstraints.dataClass]) as StoredDataClass;
+      if (mergedClass !== dataClass) {
+        dataClass = mergedClass;
+        this.db.updateSessionDataClass(workSessionId, dataClass);
+      }
+      if (dataClass === "restricted" && initSpec.allowRestrictedModelEgress !== true && route && !route.isLocal) {
+        const v05Reason = `V05: 受限（restricted）规则约束进入任务上下文，禁止派发到远程设备节点「${route.targetNodeId}」，需显式授权 allowRestrictedModelEgress。`;
+        initSpec.pauseReason = v05Reason;
+        initSpec.waitingForNodeId = null;
+        initSpec.waitingForDeviceSince = null;
+        initSpec.waitingForDeviceReason = null;
+        initSpec.pendingUpdates = rawPoppedUpdates;
+        return pauseBeforeAttempt();
+      }
+    }
     const activeTrace = getCurrentTraceContext();
     const attemptTraceId = activeTrace?.traceId ?? newTraceId();
     const attemptSpanId = newSpanId();
@@ -2612,7 +2776,7 @@ export class WorkSessionManager {
     if (resolution && this.feedbackLedger) {
       this.feedbackLedger.recordResolutionDelivery({ taskId: workSessionId, taskRevision, attemptId: attempt.id, resolution });
     }
-    const briefBlock = resolution ? formatConstraintsForPrompt(resolution) : "";
+    const briefBlock = formattedConstraints?.text ?? "";
     const handoffBlock = initSpec.handoffContext ? formatCrossWorkerHandoffBlock(initSpec.handoffContext) : "";
     const scopeBlock = formatScopeConstraintLines(initSpec);
     const basePrompt = initial && !updates.length
@@ -3656,6 +3820,8 @@ export class WorkSessionManager {
             action as "update" | "pause" | "resume" | "cancel",
             typeof args.note === "string" ? args.note : undefined,
             {
+              actor: "agent",
+              ...(action === "resume" ? { expectedTaskRevision: target.taskRevision ?? 1 } : {}),
               sourceMessageIds, callerScope,
               ...(temporaryOverride ? { temporaryOverride } : {}),
               ...(args.keepPendingClarification === true ? { keepPendingClarification: true } : {}),

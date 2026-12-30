@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { SideChatSpec, ModelRoleSlot, SideChatRecord, StoredDataClass, SideChatPrivacyMode } from "../../types.ts";
 import { resolveSideChatCapabilities, validateSideChatSpec, validSideId } from "../cognition/side_chat_policy.ts";
 import { BindingError, checkBinding, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
-import { LocalModelStore } from "./local_models.ts";
+import { LocalModelConflict, LocalModelStore } from "./local_models.ts";
 import type { LocalImageService } from "./local_image_service.ts";
 import { PersonaStore } from "./persona_store.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -67,9 +67,9 @@ type CreateSideChat = Partial<Omit<SideChatSpec, "version" | "modelBinding">> & 
   modelSlot?: ModelRoleSlot;
   presetId?: string;
 };
-const editable = ["topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode", "illustrationMode"];
+const editable = ["includeAnchorNeighbors", "topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode", "illustrationMode", "allowCrossSessionPersonaMemory"];
 const legacy = ["topic", "parentSessionId", "anchorMessageId"];
-const allowed = new Set([...legacy, ...editable, "modelSlot", "presetId", "mode", "privacyMode", "personaId", "participantPersonaIds"]);
+const allowed = new Set([...legacy, ...editable, "anchorExcerpt", "modelSlot", "presetId", "mode", "privacyMode", "personaId", "participantPersonaIds"]);
 const pullGroupAllowed = new Set(["additionalPersonaIds", ...editable]);
 
 export class PullGroupConflict extends Error {
@@ -87,11 +87,22 @@ export interface SideChatPersonaMemoryHooks {
 
 function validateForStorage(spec: SideChatSpec) {
   const validated = validateSideChatSpec(spec);
+  const excerpt = validated.anchorExcerpt;
+  if (excerpt && (classifyLocalSensitivity(excerpt).level === "secret" || detectInlineSecretPattern([excerpt]))) {
+    throw new Error("Anchor excerpt must not contain credentials.");
+  }
   const prompt = validated.scenePrompt;
   if (prompt && (classifyLocalSensitivity(prompt).level === "secret" || detectInlineSecretPattern([prompt]))) {
     throw new Error("Scene prompt must not contain credentials.");
   }
   return validated;
+}
+
+export class SideChatConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SideChatConflictError";
+  }
 }
 
 export class SideChatManager {
@@ -112,6 +123,10 @@ export class SideChatManager {
     private traceStore?: TraceStore,
     private readonly localImageService?: LocalImageService,
   ) {
+    this.runtime.onSideBindingChanged = id => {
+      const sideChat = this.getSideChat(id);
+      if (sideChat) this.runtime.emit({ type: "side_chat.updated", sideChat });
+    };
     this.personas = new PersonaStore(db);
     this.presets = new LocalModelStore(db);
     this.runtime.subscribe((event) => {
@@ -181,17 +196,24 @@ export class SideChatManager {
     return parent;
   }
 
-  public capabilities(parentSessionId?: string, includeBatch2Features = false) {
+  public capabilities(parentSessionId?: string, caps: {
+    personaMemory?: boolean; groupMemoryToggle?: boolean; trustedPresetSwitch?: boolean;
+  } = {}) {
     const parentId = this.resolveParent(parentSessionId).id;
     const models = this.gateway ? LiveSlotDescriptorRegistry.availableModels(this.gateway, parentId) : [];
-    const base = {
-      version: 2,
-      cloud: { defaultSlot: "companion", models },
-      local: { presetCount: this.presets.list().length, hostLabel: this.db.getLocalDeviceIdentity().label },
+    const catalog = caps.trustedPresetSwitch && this.gateway
+      ? LiveSlotDescriptorRegistry.settings.get(this.gateway)?.conversationCatalog() : undefined;
+    const features = {
+      ...(caps.personaMemory && { pullGroup: true, personaMemory: true, personaRecents: true }),
+      ...(caps.groupMemoryToggle && { groupMemoryToggle: true }),
+      ...(caps.trustedPresetSwitch && { trustedPresetSwitch: true }),
     };
-    return includeBatch2Features
-      ? { ...base, features: { pullGroup: true, personaMemory: true, personaRecents: true } }
-      : base;
+    return {
+      version: 2,
+      cloud: { defaultSlot: "companion", models, ...catalog },
+      local: { presetCount: this.presets.list().length, hostLabel: this.db.getLocalDeviceIdentity().label },
+      ...(Object.keys(features).length && { features }),
+    };
   }
 
   public pullGroupFromDirect(
@@ -241,6 +263,9 @@ export class SideChatManager {
     if (input.directorMode !== undefined && input.directorMode !== "auto" && input.directorMode !== "deterministic") {
       throw new Error("Invalid directorMode.");
     }
+    if (input.allowCrossSessionPersonaMemory !== undefined && typeof input.allowCrossSessionPersonaMemory !== "boolean") {
+      throw new Error("Invalid allowCrossSessionPersonaMemory.");
+    }
     if (idempotencyKey !== undefined && idempotencyKey.trim().length > 120) {
       throw new Error("Idempotency-Key exceeds maximum length of 120 characters.");
     }
@@ -251,6 +276,7 @@ export class SideChatManager {
     const includeUserProfile = input.includeUserProfile === true;
     const maxAutoReplies = input.maxAutoReplies ?? 4;
     const directorMode = (input.directorMode ?? "auto") as SideChatSpec["directorMode"];
+    const allowCrossSessionPersonaMemory = input.allowCrossSessionPersonaMemory !== false;
 
     if (!this.gateway) throw new BindingError("Model gateway unavailable.");
     try {
@@ -272,6 +298,7 @@ export class SideChatManager {
           maxAutoReplies,
           directorMode,
           illustrationMode,
+          allowCrossSessionPersonaMemory,
         })).digest("hex")
       : "";
 
@@ -337,6 +364,7 @@ export class SideChatManager {
         maxAutoReplies,
         directorMode,
         illustrationMode,
+        allowCrossSessionPersonaMemory,
       });
       referencedPersonas(this.db, spec);
 
@@ -440,8 +468,10 @@ export class SideChatManager {
     if (privacyMode === "local_only") {
       if (!presetId || modelSlot !== undefined) throw new Error("Local chat requires a local preset only.");
       modelBinding = { ...this.presets.get(presetId), kind: "local_preset" };
+    } else if (presetId !== undefined) {
+      if (!this.gateway || modelSlot !== undefined || mode !== "standard") throw new Error("Invalid cloud preset selection.");
+      modelBinding = LiveSlotDescriptorRegistry.resolve(this.gateway, presetId).binding;
     } else {
-      if (presetId !== undefined) throw new Error("Cloud chat cannot use a local preset.");
       if (!this.gateway) throw new BindingError("Model gateway unavailable.");
       modelBinding = LiveSlotDescriptorRegistry.snapshot(this.gateway, parentId, modelSlot === undefined ? "companion" : modelSlot);
     }
@@ -451,6 +481,10 @@ export class SideChatManager {
   }
 
   public createSideChat(input: CreateSideChat): SideChatRecord {
+    return this.createOnce(input).sideChat;
+  }
+
+  public createOnce(input: CreateSideChat, key?: string) {
     this.runtime.assertAcceptingTurns();
     if (Object.keys(input).some(k => !allowed.has(k))) throw new Error("Unknown side chat field.");
     const parent = this.resolveParent(input.parentSessionId);
@@ -459,8 +493,20 @@ export class SideChatManager {
       throw new Error("Anchor message does not belong to parent.");
     }
     const topic = input.topic?.trim().slice(0, 200) || DEFAULT_SIDE_CHAT_TOPIC;
-    const side = this.db.raw.transaction(() => {
+    if (key && key.length > 120) throw new Error("Invalid Idempotency-Key.");
+    const stateKey = "side_chat_create_idempotency_v1";
+    const digest = key ? createHash("sha256").update(JSON.stringify({ ...input, parentSessionId: parentId, topic }, [...allowed].sort())).digest("hex") : "";
+    const result = this.db.raw.transaction(() => {
+      const records: Array<{ key: string; digest: string; sessionId: string }> = key ? JSON.parse(this.db.getState(stateKey) ?? "[]") : [];
+      const prior = records.find(r => r.key === key);
+      if (prior) {
+        if (prior.digest !== digest) throw new SideChatConflictError("相同幂等键提交了不同的旁聊配置。");
+        const sideChat = this.getSideChat(prior.sessionId);
+        if (!sideChat) throw new SideChatConflictError("旁聊已删除，请重新创建。");
+        return { sideChat, replayed: true };
+      }
       const spec = this.createSpec(input, parentId);
+      if (spec?.anchorExcerpt && (!input.anchorMessageId || !this.db.getMessage(input.anchorMessageId)?.content.includes(spec.anchorExcerpt))) throw new Error("Invalid anchor excerpt.");
       const session = this.db.createSession({
         kind: "bot",
         channel: "web_sidechat",
@@ -472,29 +518,102 @@ export class SideChatManager {
       if (binding?.kind === "cloud_slot") {
         LiveSlotDescriptorRegistry.snapshot(this.gateway!, session.id, binding.slot);
         this.db.lockSessionModel(session.id, binding.slot, binding.provider, binding.model);
+      } else if (binding?.kind === "cloud_preset") {
+        this.db.lockSessionModel(session.id, "companion", binding.provider, binding.model);
       } else if (binding?.kind === "local_preset") {
         this.db.lockSessionModel(session.id, "companion", "local_preset", binding.model);
       }
       const now = new Date().toISOString();
       this.db.raw.query("INSERT INTO side_chats (session_id, parent_session_id, anchor_message_id, topic, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run(session.id, parentId, input.anchorMessageId ?? null, topic, now, now);
-      return this.getSideChat(session.id)!;
+      const sideChat = this.getSideChat(session.id)!;
+      if (key) {
+        records.push({ key, digest, sessionId: session.id });
+        this.db.setStateBatch({ [stateKey]: JSON.stringify(records.slice(-200)) });
+      }
+      return { sideChat, replayed: false };
     }).immediate();
-    this.runtime.emit({ type: "side_chat.updated", sideChat: side });
-    return side;
+    if (!result.replayed) this.runtime.emit({ type: "side_chat.updated", sideChat: result.sideChat });
+    return result;
+  }
+
+  public rebindLocalModel(id: string, input: Record<string, unknown>) {
+    if (typeof input.targetId !== "string" || input.targetId === id) throw new Error("Invalid replacement.");
+    const target = this.presets.get(input.targetId);
+    const sessions = this.presets.dependentSessions(id);
+    if (sessions.length !== input.expectedCount || target.baseUrl !== input.baseUrl || target.model !== input.model) {
+      throw new LocalModelConflict("Local bindings changed.");
+    }
+    this.db.raw.transaction(() => {
+      for (const session of sessions) {
+        this.runtime.assertSessionAdmission(session.id);
+        const policy = resolveSideChatCapabilities(session);
+        if (this.runtime.isSessionActive(session.id) || !policy.isLocalOnly || !policy.spec || policy.corrupt) {
+          throw new LocalModelConflict("Local chat unavailable.");
+        }
+        const modelBinding = { ...target, kind: "local_preset" as const };
+        const sideChat = validateForStorage({ ...policy.spec, modelBinding });
+        this.db.updateSessionTaskSpec(session.id, JSON.stringify({ sideChat }));
+        this.db.lockSessionModel(session.id, "companion", "local_preset", target.model, { forceRebind: true });
+        this.db.raw.query("UPDATE side_chats SET updated_at=? WHERE session_id=?").run(new Date().toISOString(), session.id);
+      }
+    }).immediate();
+    for (const session of sessions) this.runtime.emit({ type: "side_chat.updated", sideChat: this.getSideChat(session.id)! });
+    return { changed: sessions.length };
   }
 
   public patchSideChat(id: string, patch: Record<string, unknown>) {
     this.runtime.assertSessionAdmission(id);
     const side = this.getSideChat(id);
-    if (!side || side.corrupt || Object.keys(patch).some(k => !editable.includes(k))) throw new Error("Invalid side chat patch.");
-    const { topic, ...options } = patch;
+    const { expectedAllowCrossSessionPersonaMemory, expectedUpdatedAt, ...rawPatch } = patch;
+    if (!side || side.corrupt || Object.keys(rawPatch).some(k => !editable.includes(k))) throw new Error("Invalid side chat patch.");
+    if (expectedUpdatedAt !== undefined) {
+      if (typeof expectedUpdatedAt !== "string") throw new Error("Invalid expectedUpdatedAt.");
+      if (side.updatedAt && side.updatedAt !== expectedUpdatedAt) {
+        throw new SideChatConflictError("旁聊设置已在其他设备更新，请刷新后再保存。");
+      }
+    }
+    const currentPrivacyVal = side.allowCrossSessionPersonaMemory !== false;
+    if (rawPatch.allowCrossSessionPersonaMemory !== undefined) {
+      if (typeof rawPatch.allowCrossSessionPersonaMemory !== "boolean") {
+        throw new Error("Invalid allowCrossSessionPersonaMemory.");
+      }
+      if (rawPatch.allowCrossSessionPersonaMemory !== currentPrivacyVal) {
+        if (typeof expectedAllowCrossSessionPersonaMemory !== "boolean") {
+          throw new SideChatConflictError("变更群聊隐私记忆开关必须提供当前预期状态（expectedAllowCrossSessionPersonaMemory），请刷新后重试。");
+        }
+        if (currentPrivacyVal !== expectedAllowCrossSessionPersonaMemory) {
+          throw new SideChatConflictError("群聊隐私记忆开关已在其他设备变更，请刷新后确认。");
+        }
+      } else if (expectedAllowCrossSessionPersonaMemory !== undefined) {
+        if (typeof expectedAllowCrossSessionPersonaMemory !== "boolean") {
+          throw new Error("Invalid expectedAllowCrossSessionPersonaMemory.");
+        }
+        if (currentPrivacyVal !== expectedAllowCrossSessionPersonaMemory) {
+          throw new SideChatConflictError("群聊隐私记忆开关已在其他设备变更，请刷新后确认。");
+        }
+      }
+    } else if (expectedAllowCrossSessionPersonaMemory !== undefined) {
+      if (typeof expectedAllowCrossSessionPersonaMemory !== "boolean") {
+        throw new Error("Invalid expectedAllowCrossSessionPersonaMemory.");
+      }
+      if (currentPrivacyVal !== expectedAllowCrossSessionPersonaMemory) {
+        throw new SideChatConflictError("群聊隐私记忆开关已在其他设备变更，请刷新后确认。");
+      }
+    }
+    const { topic, ...options } = rawPatch;
     if (topic !== undefined && (typeof topic !== "string" || !topic.trim() || topic.length > 200)) throw new Error("Invalid topic.");
     const { spec } = resolveSideChatCapabilities(this.db.getSession(id));
     this.db.raw.transaction(() => {
       if (Object.keys(options).length) {
-        if (!spec) throw new Error("Legacy side chats only support renaming.");
-        const sideChat = validateForStorage({ ...spec, ...options });
+        let base = spec;
+        if (!base) {
+          if (!this.gateway || Object.keys(options).some(k => !["scenePrompt", "includeAnchorNeighbors"].includes(k))) throw new Error("Invalid legacy side chat patch.");
+          const modelBinding = LiveSlotDescriptorRegistry.snapshot(this.gateway, id, "companion");
+          base = { version: 2, mode: "standard", privacyMode: "standard", modelBinding };
+          this.db.lockSessionModel(id, modelBinding.slot, modelBinding.provider, modelBinding.model);
+        }
+        const sideChat = validateForStorage({ ...base, ...options });
         this.db.updateSessionTaskSpec(id, JSON.stringify({ sideChat }));
       }
       const name = typeof topic === "string" ? topic.trim() : side.topic;

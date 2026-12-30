@@ -100,7 +100,11 @@ describe("Core flows: Side Chat anchor & auto-distill, Worker clarification & In
     const resumeRes = await fetch(`${app.server.url}/api/work/${workSession.id}/control`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "resume", note: "需要保留旧接口兼容" }),
+      body: JSON.stringify({
+        action: "resume",
+        note: "需要保留旧接口兼容",
+        expectedTaskRevision: app.db.getSession(workSession.id)?.taskRevision ?? 1,
+      }),
     });
     expect(resumeRes.status).toBe(200);
     await app.runtime.waitForSessionIdle(workSession.id);

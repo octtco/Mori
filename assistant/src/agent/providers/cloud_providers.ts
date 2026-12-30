@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   CUSTOM_PROVIDER_SECRET_RE, isProviderSecretName, type CredentialLookupResult, type ProviderSecretName,
 } from "../../kernel/cred_broker.ts";
@@ -16,6 +17,8 @@ export interface CloudProviderConfig {
   vendor?: typeof VENDORS[number];
   baseUrl?: string;
   secretName: ProviderSecretName;
+  trustedForConversation?: boolean;
+  trustRevision?: number;
 }
 
 export interface CloudProviderInput {
@@ -25,6 +28,7 @@ export interface CloudProviderInput {
   baseUrl?: string | null;
   apiKey?: string;
   clearApiKey?: boolean;
+  trustedForConversation?: boolean;
 }
 
 export interface CloudProviderView extends CloudProviderConfig {
@@ -32,6 +36,9 @@ export interface CloudProviderView extends CloudProviderConfig {
   secretSource: CredentialLookupResult["source"];
   maskedPreview: string | null;
   modelCount: number;
+  trustedForConversation: boolean;
+  trustRevision: number;
+  connectionFingerprint: string;
 }
 
 type Connection = Pick<CloudProviderConfig, "protocol" | "vendor" | "baseUrl" | "secretName">;
@@ -75,33 +82,91 @@ function customSecretName(id: string): ProviderSecretName {
 function validateConfig(config: CloudProviderConfig) {
   if (!config.name || !CLOUD_PROTOCOLS.includes(config.protocol)
     || (config.vendor !== undefined && !VENDORS.includes(config.vendor))
-    || !isProviderSecretName(config.secretName)) throw new Error("Invalid cloud provider.");
+    || !isProviderSecretName(config.secretName)
+    || (config.trustedForConversation !== undefined && typeof config.trustedForConversation !== "boolean")
+    || (config.trustRevision !== undefined && (!Number.isInteger(config.trustRevision) || config.trustRevision < 0))) {
+    throw new Error("Invalid cloud provider.");
+  }
+}
+
+export function cloudProviderConnectionFingerprint(
+  config: Pick<CloudProviderConfig, "providerId" | "protocol" | "vendor" | "baseUrl" | "secretName" | "trustRevision">,
+  credentialMeta?: { present?: boolean; maskedPreview?: string | null },
+): string {
+  const effectiveVendor = config.vendor ?? (config.protocol === "openai_responses" ? "openai" : undefined);
+  const endpoint = config.baseUrl ?? (config.vendor === "custom_relay" ? undefined : resolveOfficialBaseUrl(config.protocol, config.vendor));
+  return createHash("sha256")
+    .update(JSON.stringify([
+      config.providerId,
+      config.protocol,
+      effectiveVendor ?? "",
+      endpoint ?? "",
+      config.secretName,
+      config.trustRevision ?? 0,
+      credentialMeta?.present === true,
+      credentialMeta?.maskedPreview ?? "",
+    ]))
+    .digest("hex")
+    .slice(0, 32);
 }
 
 export function buildCloudProvider(input: Partial<CloudProviderInput>, existing?: CloudProviderConfig) {
-  checkFields(input, ["name", "protocol", "vendor", "baseUrl", "apiKey", "clearApiKey"]);
+  checkFields(input, ["name", "protocol", "vendor", "baseUrl", "apiKey", "clearApiKey", "trustedForConversation"]);
   if (!Object.keys(input).length || (input.clearApiKey !== undefined && typeof input.clearApiKey !== "boolean")
+    || (input.trustedForConversation !== undefined && typeof input.trustedForConversation !== "boolean")
     || (input.apiKey !== undefined && input.clearApiKey)) throw new Error("Invalid provider update.");
   const providerId = existing?.providerId ?? crypto.randomUUID();
   const protocol = input.protocol === undefined ? existing?.protocol : input.protocol;
   if (!protocol) throw new Error("Provider protocol required.");
+  const nextVendor = input.vendor === undefined ? existing?.vendor : input.vendor ?? undefined;
+  const nextBaseUrl = input.baseUrl === undefined ? existing?.baseUrl : normalizeOptionalCloudBaseUrl(input.baseUrl);
+  const secretName = existing?.secretName ?? customSecretName(providerId);
+  const key = input.apiKey === undefined ? undefined : cleanText(input.apiKey, 8192);
+  if (key === "") throw new Error("Empty provider credential.");
+  const value = input.clearApiKey ? null : key;
+  const pending = value === undefined ? undefined : { name: secretName, value };
+
+  const prevTrusted = existing?.trustedForConversation === true;
+  const prevRevision = existing?.trustRevision ?? 0;
+  const connectionChanged = existing !== undefined && (
+    existing.protocol !== protocol
+    || (existing.vendor ?? undefined) !== (nextVendor ?? undefined)
+    || (existing.baseUrl ?? undefined) !== (nextBaseUrl ?? undefined)
+  );
+  const credentialChanged = pending !== undefined;
+
+  if ((connectionChanged || credentialChanged) && input.trustedForConversation === true) {
+    throw new Error("修改连接信息或更换密钥后，请先保存并验证，再重新确认可信授权。");
+  }
+
+  let trustedForConversation: boolean;
+  let trustRevision = prevRevision;
+  if (connectionChanged || credentialChanged) {
+    trustedForConversation = false;
+    trustRevision += 1;
+  } else if (input.trustedForConversation !== undefined) {
+    trustedForConversation = input.trustedForConversation;
+    if (trustedForConversation !== prevTrusted) trustRevision += 1;
+  } else {
+    trustedForConversation = prevTrusted;
+  }
+
   const config: CloudProviderConfig = {
     providerId, protocol,
     name: cleanText(input.name === undefined ? existing?.name ?? "" : input.name, 80),
     ...(existing?.builtIn ? { builtIn: true } : {}),
-    vendor: input.vendor === undefined ? existing?.vendor : input.vendor ?? undefined,
-    baseUrl: input.baseUrl === undefined ? existing?.baseUrl : normalizeOptionalCloudBaseUrl(input.baseUrl),
-    secretName: existing?.secretName ?? customSecretName(providerId),
+    vendor: nextVendor,
+    baseUrl: nextBaseUrl,
+    secretName,
+    ...(trustedForConversation ? { trustedForConversation: true } : {}),
+    ...(trustRevision > 0 ? { trustRevision } : {}),
   };
   validateConfig(config);
   if (config.vendor === "custom_relay" && !config.baseUrl) throw new Error("Base URL required for custom relay.");
   if (!config.baseUrl && config.protocol === "openai_responses" && config.vendor && config.vendor !== "openai") {
     throw new Error("Explicit Base URL required for non-OpenAI Responses providers.");
   }
-  const key = input.apiKey === undefined ? undefined : cleanText(input.apiKey, 8192);
-  if (key === "") throw new Error("Empty provider credential.");
-  const value = input.clearApiKey ? null : key;
-  return { config, pending: value === undefined ? undefined : { name: config.secretName, value } };
+  return { config, pending };
 }
 
 function decodePercentForSecretCheck(text: string): string | null {
@@ -140,7 +205,7 @@ export function readCloudProviders(raw: string | null, presets: (Connection & { 
   if (!Array.isArray(stored)) throw new Error("Corrupt cloud providers.");
   const ids = new Set<string>();
   for (const item of stored) {
-    checkFields(item, ["providerId", "name", "builtIn", "protocol", "vendor", "baseUrl", "secretName"]);
+    checkFields(item, ["providerId", "name", "builtIn", "protocol", "vendor", "baseUrl", "secretName", "trustedForConversation", "trustRevision"]);
     checkPresetId(item.providerId);
     if (ids.has(item.providerId)) throw new Error("Duplicate provider ID.");
     ids.add(item.providerId);

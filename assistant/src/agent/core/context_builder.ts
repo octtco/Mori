@@ -1,3 +1,5 @@
+import { redactSecretString } from "../observability/redaction.ts";
+import type { ModelProjection } from "../../types.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -208,8 +210,12 @@ function shortHash(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
 }
 
+/** Minimum snapshot security version proving Wiki directory & conflict rules propagated restricted dataClass (Phase 1 P0 #2). */
+export const TURN_CONTEXT_SNAPSHOT_SECURITY_VERSION = 2;
+
 /** Persisted clean dynamic turn context snapshot on `userMessage.metadata.turnContextSnapshot` for append-only cross-turn KV-cache stability. */
 export interface PersistedTurnContextSnapshot {
+  securityVersion?: number;
   envelope: string;
   dataClass: "public" | "personal";
   blockHashes: Record<string, string>;
@@ -223,6 +229,7 @@ export interface DynamicBlockEntry {
   contentHash: string;
   dataClass: StoredDataClass;
   deduplicatable: boolean;
+  receiptIds?: string[];
 }
 
 export interface DynamicTurnContextResult {
@@ -300,7 +307,11 @@ export function parsePersistedTurnContextSnapshot(raw: unknown): PersistedTurnCo
   const cognitiveIds = Array.isArray(obj.cognitiveIds)
     ? obj.cognitiveIds.filter((r): r is string => typeof r === "string" && r.length > 0)
     : undefined;
+  const securityVersion = typeof obj.securityVersion === "number" && Number.isInteger(obj.securityVersion)
+    ? obj.securityVersion
+    : undefined;
   return {
+    ...(securityVersion !== undefined ? { securityVersion } : {}),
     envelope: obj.envelope,
     dataClass: obj.dataClass,
     blockHashes,
@@ -339,12 +350,24 @@ function isTurnContextSnapshotSafeToReplay(
   snap: PersistedTurnContextSnapshot,
   scope: ChannelDataScope,
 ): boolean {
+  // Reject pre-Phase-1 snapshots that lack the verified security version gate (may contain downgraded restricted Wiki/rules).
+  if (snap.securityVersion !== TURN_CONTEXT_SNAPSHOT_SECURITY_VERSION) return false;
   if (scope === "public_only" && snap.dataClass !== "public") return false;
   if (detectInlineSecretPattern([snap.envelope]) || classifyLocalSensitivity(snap.envelope).level === "secret") return false;
   const { revokedItems, revokedSources } = loadRevocationSets(db.dataDir);
-  if (snap.cognitiveIds?.length && revokedItems.size > 0) {
+  if (snap.cognitiveIds?.length) {
     for (const id of snap.cognitiveIds) {
       if (revokedItems.has(id) || revokedSources.has(id)) return false;
+      try {
+        const row = db.raw
+          .query<{ classification: string | null; state: string }, [string]>(
+            "SELECT classification, state FROM cognitive_index WHERE item_id = ? LIMIT 1",
+          )
+          .get(id);
+        if (row && (row.classification === "restricted" || row.state === "revoked")) return false;
+      } catch {
+        return false;
+      }
     }
   }
   if (snap.sourceRefs?.length) {
@@ -770,12 +793,12 @@ export function collectDynamicTurnContext(params: {
     name: string,
     text: string,
     dataClass: StoredDataClass,
-    opts?: { deduplicatable?: boolean; publicPreview?: string },
+    opts?: { deduplicatable?: boolean; publicPreview?: string; receiptIds?: string[] },
   ) => {
     const contentHash = shortHash(text);
     blocks.push(text);
     dataClasses.push(dataClass);
-    blockEntries.push({ name, text, contentHash, dataClass, deduplicatable: opts?.deduplicatable ?? true });
+    blockEntries.push({ name, text, contentHash, dataClass, receiptIds: opts?.receiptIds, deduplicatable: opts?.deduplicatable ?? true });
     dynamicBlocks.push({
       name,
       contentHash,
@@ -803,16 +826,31 @@ export function collectDynamicTurnContext(params: {
       if (side) {
         const lines = [`旁聊主题：${side.topic}`];
         let anchorClass: StoredDataClass = "personal";
+        const spec = resolveSideChatCapabilities(session).spec;
+        const scene = spec?.scenePrompt;
+        if (scene) {
+          const level = classifyLocalSensitivity(scene).level;
+          if (level !== "secret" && !detectInlineSecretPattern([scene]) && (level !== "restricted" || allowRestricted)) {
+            pushBlock("side_chat_scene", `[SIDE CHAT SCENE]\n${JSON.stringify(scene)}\n[/SIDE CHAT SCENE]`,
+              level === "restricted" ? "restricted" : "personal", { deduplicatable: false });
+          }
+        }
         if (side.anchor_message_id) {
-          // R13: Bounded O(window) query around anchor_message_id (zero full-table scan on 100k-message main chat!).
-          const nearby = db.listMessagesAround(side.parent_session_id, [side.anchor_message_id], { before: 1, after: 1 })
-            .filter((m) => m.status === "committed");
-          const idx = nearby.findIndex((m) => m.id === side.anchor_message_id);
-          if (idx >= 0) {
-            for (const m of nearby.slice(Math.max(0, idx - 1), Math.min(nearby.length, idx + 2))) {
-              if (m.dataClass === "restricted" && !allowRestricted) continue;
+          const radius = spec?.includeAnchorNeighbors === true ? 1 : 0;
+          const nearby = db.listMessagesAround(side.parent_session_id, [side.anchor_message_id], { before: radius, after: radius })
+            .filter(m => m.status === "committed" && !m.metadata.superseded && (m.dataClass !== "restricted" || allowRestricted));
+          const anchor = nearby.find(m => m.id === side.anchor_message_id);
+          if (!anchor || (spec?.anchorExcerpt && !anchor.content.includes(spec.anchorExcerpt))) {
+            lines.push("[锚定原消息已变更或不可用，不再作为上下文注入]");
+          } else {
+            for (const m of nearby) {
+              const target = m.id === anchor.id;
+              if (!target && !radius) continue;
+              const raw = target && spec?.anchorExcerpt ? spec.anchorExcerpt : m.content;
+              const chars = Array.from(raw);
+              const text = chars.length > 1200 ? chars.slice(0, 1200).join("") + "[已截取前 1200 字]" : raw;
               if (m.dataClass === "restricted") anchorClass = "restricted";
-              lines.push(`${m.id === side.anchor_message_id ? "[锚定消息]" : "[邻近上文]"} ${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 1200)}`);
+              lines.push(`${target ? "[锚定消息]" : "[邻近上文]"} ${m.role === "user" ? "用户" : "助手"}：${text}`);
               sourceRefs.push({ sourceKind: "message", sourceId: m.id, sensitive: true });
             }
           }
@@ -856,9 +894,18 @@ export function collectDynamicTurnContext(params: {
         if (extra?.diagnostics?.sourceRefs?.length) sourceRefs.push(...extra.diagnostics.sourceRefs);
         if (extra?.text) {
           if (extra.recalledMemoryIds?.length) recalledMemoryIds.push(...extra.recalledMemoryIds);
+          const ids = new Set(extra.recalledMemoryIds);
+          const receiptIds = extra.diagnostics?.memoryCandidates?.filter((item) =>
+            item.decision === "included" && ids.has(item.id) && item.dataClass !== "restricted"
+            && item.source !== "retired_history" && item.source !== "wiki_directory"
+          ).map((item) => item.id) ?? [];
+          const applied = new Set(extra.diagnostics?.rules?.filter((r) => r.decision === "applied" && r.dataClass !== "restricted").map((r) => r.id));
+          for (const ref of extra.diagnostics?.sourceRefs ?? []) {
+            if (ref.sourceKind === "cognitive_doc" && applied.has(ref.sourceId)) receiptIds.push(ref.sourceId);
+          }
           const deduplicatable = c.name !== "dream_notices" && c.name !== "runtime_health_pulse";
           pushBlock(c.name, extra.text, extra.dataClass, {
-            deduplicatable,
+            deduplicatable, receiptIds,
             publicPreview: extra.dataClass === "public" && !detectInlineSecretPattern([extra.text])
               ? extra.text.slice(0, 480)
               : undefined,
@@ -1114,7 +1161,30 @@ export function clearedToolOutput(entry: PersistedToolTraceEntry): string {
   return `[tool output cleared from history for context budget; tool=${entry.toolName}; status=${entry.status}; originalOutputChars=${entry.outputChars}; ${note}${error}]`;
 }
 
+export function sameProjection(value: unknown, current: ModelProjection): boolean {
+  const prior = value as Partial<ModelProjection> | undefined;
+  return !!prior && !!current.endpointFingerprint && prior.endpointFingerprint === current.endpointFingerprint
+    && prior.model === current.model && prior.protocol === current.protocol && prior.trustRevision === current.trustRevision;
+}
+
+function projectedTool(trace: PersistedToolTraceEntry, original: StoredDataClass, allowRestricted: boolean) {
+  const args = trace.argsPreview ?? "";
+  const result = trace.outputPreview || trace.errorText || "";
+  const level = classifyLocalSensitivity([args, result].join("\n")).level;
+  const restricted = level === "restricted" || original === "restricted";
+  const blocked = level === "secret" || detectInlineSecretPattern([args, result]) || (restricted && !allowRestricted);
+  const summary = (text: string) => blocked ? "[已隐藏敏感内容]" : redactSecretString(text).value.slice(0, 600);
+  return {
+    argumentsJson: JSON.stringify({ summary: summary(args) }),
+    output: JSON.stringify({ status: trace.status, summary: summary(result) }),
+    dataClass: blocked ? "public" as const : restricted ? "restricted" as const : original,
+  };
+}
+
 export function buildConversationItems(params: {
+  projectionIdentity?: ModelProjection;
+  allowLegacySameSlot?: boolean;
+  allowRestricted?: boolean;
   db: KernelDatabase; toolGateway?: KernelToolGateway; session: SessionRecord; history: ContextMessage[];
   scope: ChannelDataScope; availableTools: ReadonlySet<string>; itemMessageIds: Map<ModelConversationItem, string>;
   /** Current turn's user message ID (never replays an older turnContextSnapshot onto itself). */
@@ -1123,6 +1193,12 @@ export function buildConversationItems(params: {
   replayedWindowBlockHashes?: Record<string, string>;
 }): ModelConversationItem[] {
   const { db, toolGateway, session, history, scope, availableTools, itemMessageIds } = params;
+  // Offline cache inspection has no egress destination. Every live model turn supplies its projection.
+  const exact = history.map(({ metadata }) => {
+    if (!params.projectionIdentity) return true;
+    if (metadata.modelProjection == null) return params.allowLegacySameSlot === true;
+    return sameProjection(metadata.modelProjection, params.projectionIdentity);
+  });
   const traces = history.map((msg) => msg.role === "assistant"
     ? (msg.metadata.toolTrace ?? []).filter((e) => {
         const resolved = toolGateway?.resolveToolName(e.toolName) ?? e.toolName;
@@ -1136,7 +1212,7 @@ export function buildConversationItems(params: {
   const traceMsgIndices = traces.flatMap((t, i) => (t.length ? [i] : []));
   let cutoffIdx = session.toolClearCutoffMessageId ? history.findIndex((m) => m.id === session.toolClearCutoffMessageId) : -1;
   const eligibleIdx = traceMsgIndices.length > RECENT_TOOL_TRACE_MESSAGES ? traceMsgIndices[traceMsgIndices.length - RECENT_TOOL_TRACE_MESSAGES - 1]! : -1;
-  if (eligibleIdx > cutoffIdx) {
+  if (eligibleIdx > cutoffIdx && traces.every((t, i) => !t.length || exact[i])) {
     const lastMs = session.lastModelCallAt ? Date.parse(session.lastModelCallAt) : NaN;
     const cold = !Number.isFinite(lastMs) || (Date.now() - lastMs) > PROMPT_CACHE_WARM_WINDOW_MS;
     let clearableChars = 0;
@@ -1163,10 +1239,13 @@ export function buildConversationItems(params: {
     const outputs: ModelConversationItem[] = [];
     let contentStart = 0;
     for (const [index, e] of entries.entries()) {
-      const callId = reserveToolCallId(e.callId, usedCallIds);
-      const dataClass = e.dataClass ?? msg.dataClass;
+      const callId = reserveToolCallId(exact[msgIdx] ? e.callId : "history_" + msgIdx + "_" + index, usedCallIds);
+      const original = e.dataClass ?? msg.dataClass;
+      const projected = exact[msgIdx] ? undefined : projectedTool(e,
+        msg.dataClass === "restricted" ? "restricted" : original, params.allowRestricted === true);
+      const dataClass = projected?.dataClass ?? original;
       const clear = pastWatermark && clearable(e.toolName);
-      const output = clear ? clearedToolOutput(e)
+      const output = projected ? projected.output : clear ? clearedToolOutput(e)
         : readToolReplay(db.dataDir, session.id, msg.id, e, dataClass, scope)
           ?? (e.outputPreview || e.errorText || `[tool status=${e.status}]`);
       if (e.stepTextRange && msg.role === "assistant") {
@@ -1180,7 +1259,7 @@ export function buildConversationItems(params: {
           contentStart = to;
         }
       }
-      items.push({ type: "function_call", callId, name: e.toolName, argumentsJson: traceArguments(e.argumentsJson ?? e.argsPreview), vendorExtra: e.vendorExtra, dataClass });
+      items.push({ type: "function_call", callId, name: e.toolName, argumentsJson: projected?.argumentsJson ?? traceArguments(e.argumentsJson ?? e.argsPreview), ...(projected ? {} : { vendorExtra: e.vendorExtra }), dataClass });
       outputs.push({ type: "function_call_output", callId, output, dataClass });
       // Match executeToolBatch's calls-first order. Old ungrouped traces remain pairs.
       if (e.batchStep === undefined || e.batchStep !== entries[index + 1]?.batchStep) {
@@ -1197,6 +1276,7 @@ export function buildConversationItems(params: {
       // at its original chronological position until anchor rollover/compaction (skipping revoked/restricted snapshots).
       if (
         msg.role === "user"
+        && exact[msgIdx] && session.channel !== "web_sidechat"
         && msg.id !== params.currentUserMessageId
         && !msg.metadata.compressedSegment
         && session.kind === "bot"

@@ -5,7 +5,14 @@ import { classifyLocalSensitivity, computeApprovalBindingHash, type KernelToolGa
 import type { ApprovalRequestRecord, ReasoningEffort, SessionRecord, StoredDataClass } from "../../types.ts";
 import { isValidReasoningEffort } from "../providers/reasoning_capability.ts";
 
+export class ModelBindingConflictError extends Error {
+  constructor() { super("Model binding changed. Refresh and confirm your selection."); }
+}
+
 export interface ChatOptions {
+  presetId?: string;
+  expectedBindingRevision?: number;
+  allowCrossProviderRestricted?: boolean;
   effort?: ReasoningEffort;
   slot?: "companion" | "worker" | "utility";
   model?: string;
@@ -18,13 +25,24 @@ export function chatOptions(value: unknown, session: SessionRecord, gateway: Ker
   if (policy.corrupt) throw new Error("Invalid side chat configuration.");
   if (value === undefined) return;
   if (!value || typeof value !== "object" || Array.isArray(value) || session.kind !== "bot") throw new Error("Invalid chat options.");
-  const { effort, slot, provider, model } = value as ChatOptions;
+  const { effort, slot, provider, model, presetId, expectedBindingRevision, allowCrossProviderRestricted } = value as ChatOptions;
+  const fields = ["slot", "provider", "model", "effort", "presetId", "expectedBindingRevision", "allowCrossProviderRestricted"];
+  if (Object.keys(value).some(k => !fields.includes(k))
+    || (expectedBindingRevision !== undefined && (!Number.isSafeInteger(expectedBindingRevision) || expectedBindingRevision < 0))
+    || (allowCrossProviderRestricted !== undefined && typeof allowCrossProviderRestricted !== "boolean")) throw new Error("Invalid chat options.");
   if (effort !== undefined && !isValidReasoningEffort(effort)) throw new Error("Invalid reasoning effort.");
   const allowStandardCloudSwitch = policy.spec?.mode === "standard"
     && policy.spec.privacyMode === "standard"
-    && policy.spec.modelBinding.kind === "cloud_slot";
+    && !policy.isIsolated;
+  if (presetId !== undefined) {
+    if (typeof presetId !== "string" || !/^[\w-]{1,128}$/.test(presetId)
+      || [slot, provider, model].some(v => v !== undefined)
+      || session.channel.startsWith("eval")
+      || (session.channel === "web_sidechat" && !allowStandardCloudSwitch)) throw new Error("Invalid conversation preset.");
+    return { presetId, effort, expectedBindingRevision, allowCrossProviderRestricted };
+  }
   if (policy.spec && !allowStandardCloudSwitch && (slot || provider || model)) throw new Error("Side chat model is locked.");
-  if (slot === undefined) return { effort };
+  if (slot === undefined) return { effort, expectedBindingRevision, allowCrossProviderRestricted };
   const validSlots = allowStandardCloudSwitch ? ["companion", "worker", "utility"] : ["worker", "utility"];
   if (!validSlots.includes(slot)) throw new Error("Invalid chat model slot.");
   const base = gateway.getSlotInfo("companion"), target = gateway.getSlotInfo(slot);
@@ -35,7 +53,7 @@ export function chatOptions(value: unknown, session: SessionRecord, gateway: Ker
     || provider !== base.name
     || target.name !== provider
     || target.model !== model) throw new Error("当前模型不可用于此对话，请重新选择。");
-  return { effort, slot, provider, model };
+  return { effort, slot, provider, model, expectedBindingRevision };
 }
 
 const tool = "reminder_agent_inbox";

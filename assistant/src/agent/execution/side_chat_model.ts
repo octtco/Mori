@@ -14,6 +14,14 @@ type Descriptor = Pick<Cloud, "slot" | "provider" | "model" | "protocol" | "norm
 export class BindingError extends Error {}
 
 export class LiveSlotDescriptorRegistry {
+  static readonly settings = new WeakMap<KernelGateway, import("../providers/model_settings.ts").ModelSettingsManager>();
+
+  static resolve(gateway: KernelGateway, id: string, revision = 0) {
+    const manager = this.settings.get(gateway);
+    if (!manager) throw new BindingError("Model library unavailable.");
+    return manager.resolveTrustedConversationPreset(id, revision);
+  }
+
   private static readonly slots = new WeakMap<KernelGateway, Map<ModelRoleSlot, Descriptor>>();
   static register(gateway: KernelGateway, slot: ModelRoleSlot, settings?: { protocol: Cloud["protocol"]; baseUrl?: string } | null) {
     const slots = this.slots.get(gateway) ?? new Map<ModelRoleSlot, Descriptor>();
@@ -80,12 +88,35 @@ export function checkBinding(db: KernelDatabase, gateway: KernelGateway, session
     }
     return;
   }
+  if (b.kind === "cloud_preset") {
+    const resolved = LiveSlotDescriptorRegistry.resolve(gateway, b.presetId, b.bindingRevision);
+    if (Object.entries(resolved.binding).some(([key, value]) => b[key as keyof typeof b] !== value)) {
+      throw new BindingError("Trusted model binding changed.");
+    }
+    return resolved;
+  }
   if (b.kind !== "cloud_slot") throw new BindingError("Missing side chat binding.");
   const live = LiveSlotDescriptorRegistry.snapshot(gateway, sessionId, b.slot);
   if (live.provider !== b.provider || live.model !== b.model || live.protocol !== b.protocol
     || live.normalizedBaseUrl !== b.normalizedBaseUrl || live.companionProvider !== b.companionProvider) {
     throw new BindingError("Side chat model binding changed.");
   }
+}
+
+function localRpSamplingDefaults(binding: Local, cacheLane?: string): Record<string, unknown> | null {
+  if (!cacheLane || !/^(?:chat|group):/.test(cacheLane) || /:(?:director|alcor)$/.test(cacheLane)) return null;
+  if (binding.runtime === "mlx" || (binding.runtime === "openai_compatible" && /(?:mlx|mxfp)/i.test(binding.model))) {
+    return {
+      temperature: 0.92,
+      top_p: 0.95,
+      min_p: 0.06,
+      presence_penalty: 0.55,
+      presence_context_size: 900,
+      xtc_probability: 0.25,
+      xtc_threshold: 0.15,
+    };
+  }
+  return { temperature: 0.92, top_p: 0.95, presence_penalty: 0.55 };
 }
 
 /** Pure loopback local inference without turn_traces / TraceStore writes (reused by foreground turns and private background distillation). */
@@ -103,8 +134,24 @@ export async function* streamLocalPresetInference(
   if (detectInlineSecretPattern([req.instructions, ...req.messages.map(m => m.content)])) {
     throw new EgressBlockedError("Credentials blocked before local model inference.", "secret");
   }
+  const sampling = localRpSamplingDefaults(binding, req.cacheLane);
+  const fetchImpl = (sampling
+    ? (input: string | URL | Request, init?: RequestInit) => {
+        if (typeof init?.body === "string") {
+          try {
+            const parsed = JSON.parse(init.body) as Record<string, unknown>;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              return loopbackFetch(input, { ...init, body: JSON.stringify({ ...sampling, ...parsed }) });
+            }
+          } catch {
+            // Keep original body if non-JSON.
+          }
+        }
+        return loopbackFetch(input, init);
+      }
+    : loopbackFetch) as typeof fetch;
   const provider = new OpenAIChatCompletionsProvider({
-    model: binding.model, vendor: "custom_relay", baseUrl: binding.baseUrl, fetchImpl: loopbackFetch as typeof fetch,
+    model: binding.model, vendor: "custom_relay", baseUrl: binding.baseUrl, fetchImpl,
     pricing: { inputPerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0 },
   });
   for await (const chunk of provider.stream({
@@ -123,7 +170,14 @@ export async function* streamBoundModel(db: KernelDatabase, gateway: KernelGatew
   if (!spec) return yield* gateway.streamModel(req);
   const binding = spec.modelBinding;
   if (policy.isIsolated && (req.tools?.length || req.metadata?.contextCompaction)) throw new BindingError("Isolated model operation denied.");
-  checkBinding(db, gateway, req.sessionId, spec);
+  const live = checkBinding(db, gateway, req.sessionId, spec);
+  if (binding.kind === "cloud_preset" && live) {
+    if (req.resolvedModel && (req.resolvedModel.endpointFingerprint !== live.endpointFingerprint || req.resolvedModel.model !== live.model)) {
+      throw new BindingError("Model changed during turn.");
+    }
+    return yield* gateway.streamModel({ ...req, resolvedModel: req.resolvedModel ?? live });
+  }
+  if (req.resolvedModel) throw new BindingError("Unexpected preset for slot binding.");
   if (binding.kind === "cloud_slot") {
     const stream = gateway.streamModel({ ...req, roleSlot: binding.slot, queryPreview: policy.isIsolated ? "" : req.queryPreview });
     const first = await stream.next();

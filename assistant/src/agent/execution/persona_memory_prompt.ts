@@ -13,6 +13,7 @@ export interface PromptProjectionInput {
   mode: "chat_only" | "group_chat";
   currentBindingScope: string;
   maxTokens: number;
+  allowCrossSessionMemory?: boolean;
   isEntryLive: (source: PersonaMemorySource, entry: PersonaMemoryEntry) => boolean;
 }
 
@@ -98,7 +99,7 @@ function takeWithinBudget(
 }
 
 export function projectPersonaMemoryForPrompt(input: PromptProjectionInput): string {
-  const { doc, currentSessionId, mode, currentBindingScope, maxTokens, isEntryLive } = input;
+  const { doc, currentSessionId, mode, currentBindingScope, maxTokens, allowCrossSessionMemory = true, isEntryLive } = input;
   if (!doc || maxTokens < 24 || doc.entries.length === 0) return "";
 
   const sourceMap = new Map(doc.sources.map((s) => [s.sessionId, s]));
@@ -109,8 +110,12 @@ export function projectPersonaMemoryForPrompt(input: PromptProjectionInput): str
   // Walk newest-first so recency wins when fitting inside tight windows.
   for (let i = doc.entries.length - 1; i >= 0; i -= 1) {
     const entry = doc.entries[i]!;
+    if (mode === "group_chat" && entry.excludeFromGroups) continue;
     const src = sourceMap.get(entry.source);
     if (!src || src.closed || src.bindingScope !== currentBindingScope) continue;
+    if (mode === "group_chat" && !allowCrossSessionMemory && (src.kind !== "group" || src.sessionId !== currentSessionId)) {
+      continue;
+    }
     if (!isEntryLive(src, entry)) continue;
     if (src.kind === "direct") liveDirect.push(entry);
     else if (src.sessionId === currentSessionId) liveCurrentGroup.push(entry);

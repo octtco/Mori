@@ -131,13 +131,20 @@ describe("Phase 1.5 — Mac Client Alignment (Object Registry, Durable Pins, If-
     expect(app.workspace.readFile("notes/plan.md").content).toContain("Version 2 from Obsidian");
     expect(app.workspace.readFile(conflictBody.conflictPath).content).toContain("My draft from Mac UI");
 
-    // Explicit force save after user diff review succeeds.
+    // Blind force save is forbidden (409); saving merged content with latest diskHash succeeds.
     const forcePut = await fetch(`${app.server.url}/api/workspace/file`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: "notes/plan.md", content: "Merged final version\n", force: true }),
     });
-    expect(forcePut.status).toBe(200);
+    expect(forcePut.status).toBe(409);
+
+    const checkedMergePut = await fetch(`${app.server.url}/api/workspace/file`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${conflictBody.diskHash}"` },
+      body: JSON.stringify({ path: "notes/plan.md", content: "Merged final version\n" }),
+    });
+    expect(checkedMergePut.status).toBe(200);
     expect(app.workspace.readFile("notes/plan.md").content).toBe("Merged final version\n");
 
     // --- B. Identity doc If-Match 409 ---
@@ -188,7 +195,7 @@ describe("Phase 1.5 — Mac Client Alignment (Object Registry, Durable Pins, If-
     expect(vaultConflict.diskContent).toContain("先给结论");
 
     const vaultList2 = (await (await fetch(`${app.server.url}/api/cognitive/docs`)).json()) as {
-      conflicts: Array<{ relPath: string; localBody: string; conflictBody: string }>;
+      conflicts: Array<{ relPath: string; localBody: string; conflictBody: string; localHash: string; conflictHash: string }>;
     };
     expect(vaultList2.conflicts.length).toBe(1);
     expect(vaultList2.conflicts[0]!.localBody).toContain("先给结论");
@@ -202,6 +209,8 @@ describe("Phase 1.5 — Mac Client Alignment (Object Registry, Durable Pins, If-
         conflictRelPath: vaultList2.conflicts[0]!.relPath,
         action: "save_merged",
         mergedBody: "先给结论，再补充三点依据。",
+        expectedLocalHash: vaultList2.conflicts[0]!.localHash,
+        expectedConflictHash: vaultList2.conflicts[0]!.conflictHash,
       }),
     });
     expect(resolveResp.status).toBe(200);

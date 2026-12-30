@@ -22,6 +22,7 @@ import {
   type PersonaMemoryEntry,
   type PersonaMemorySource,
   type PersonaMemoryView,
+  type PersonaMemoryPatch,
 } from "../execution/persona_memory_store.ts";
 import { checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
 
@@ -214,6 +215,7 @@ export class PersonaMemoryService {
       mode: params.spec.mode,
       currentBindingScope,
       maxTokens,
+      allowCrossSessionMemory: params.spec.allowCrossSessionPersonaMemory !== false,
       isEntryLive: (src: PersonaMemorySource, entry: PersonaMemoryEntry) => {
         const state = checkSourceLive(src);
         if (!state.ok) return false;
@@ -225,6 +227,17 @@ export class PersonaMemoryService {
 
   public getView(domain: PersonaMemoryDomain, personaId: string): PersonaMemoryView {
     return this.store.getView(domain, personaId);
+  }
+
+  public changeEntry(domain: PersonaMemoryDomain, personaId: string, id: string, patch: PersonaMemoryPatch | null, token: string) {
+    const view = patch
+      ? this.store.patchEntry(personaId, domain, id, patch, token)
+      : this.store.deleteEntry(personaId, domain, id, token);
+    // The synchronous mutation rotates generation before an aborted model can resume.
+    if (view && this.activeJob?.domain === domain && this.activeJob.personaIds.has(personaId)) {
+      this.activeJob.controller.abort("memory_changed");
+    }
+    return view;
   }
 
   public async clearPersonaMemory(

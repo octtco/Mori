@@ -829,9 +829,11 @@ export class CognitiveIndex {
     topicBoost?: TopicBoostSlot;
   }): {
     episodes: CognitiveIndexRecord[];
+    directoryRows: CognitiveIndexRecord[];
     candidates: CognitiveIndexRecord[];
     notes: CognitiveIndexRecord[];
     formattedText: string;
+    dataClass: StoredDataClass;
     diagnostics: ContextManifestMemoryCandidate[];
   } {
     const terms = extractLexicalTerms(params.query);
@@ -1030,7 +1032,16 @@ export class CognitiveIndex {
     }).filter((e) => !matchedIds.has(e.itemId));
 
     for (const dirItem of directoryRows) {
-      if (seenDiagIds.has(dirItem.itemId)) continue;
+      if (seenDiagIds.has(dirItem.itemId)) {
+        const existingDiag = diagnostics.find((d) => d.id === dirItem.itemId);
+        if (existingDiag) {
+          existingDiag.source = "wiki_directory";
+          existingDiag.decision = "included";
+          existingDiag.reason = "active_wiki_directory";
+          existingDiag.dataClass = toDataClass(dirItem.classification);
+        }
+        continue;
+      }
       seenDiagIds.add(dirItem.itemId);
       diagnostics.push({
         id: dirItem.itemId,
@@ -1077,7 +1088,15 @@ export class CognitiveIndex {
       );
     }
 
-    return { episodes, candidates, notes, formattedText: sections.join("\n\n"), diagnostics };
+    const renderedItems = [...episodes, ...directoryRows, ...notes, ...candidates];
+    const formattedText = sections.join("\n\n");
+    const dataClass: StoredDataClass = !formattedText
+      ? "public"
+      : renderedItems.some((i) => i.classification === "restricted")
+        ? "restricted"
+        : "personal";
+
+    return { episodes, directoryRows, candidates, notes, formattedText, dataClass, diagnostics };
   }
 
   private extractCurrentSummaryLine(body: string): string {

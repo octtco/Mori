@@ -46,7 +46,7 @@ import {
 import { createWorkDistillationTool, WorkDistillationService } from "./agent/orchestration/work_distillation.ts";
 import { createRuleTools } from "./agent/cognition/rule_tools.ts";
 import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
-import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
+import { formatConstraintsForPromptWithMeta, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
 import { FeedbackLedger } from "./agent/cognition/feedback_ledger.ts";
 import { MarkdownVault } from "./agent/cognition/markdown_vault.ts";
 import {
@@ -72,6 +72,7 @@ import { MockModelProvider } from "./agent/providers/mock.ts";
 import { ModelSettingsManager } from "./agent/providers/model_settings.ts";
 import { createCardAuthoringGuideTool, InlineCardsService } from "./agent/cards/inline_cards_service.ts";
 import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
+import { MobilePairingManager } from "./agent/server/mobile_pairing.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
 import { BrowserContinuations } from "./agent/tools/browser_continuation.ts";
@@ -582,7 +583,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         taskKind: session.taskKind ?? null,
         taskRevision: session.taskRevision ?? 1,
       }, isSideChat ? "side_chat" : "companion");
-      const text = formatConstraintsForPrompt(resolution);
+      const formatted = formatConstraintsForPromptWithMeta(resolution);
+      const text = formatted.text;
       const toDc = (c: string | null | undefined) => (c === "public" || c === "restricted" ? c : "personal") as "public" | "personal" | "restricted";
       const ruleDiags = [
         ...resolution.applied.map((r) => ({
@@ -606,7 +608,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           decision: "conflict" as const, reason: `intersecting_scope_conflict:${c.ruleKey}`, byRuleId: null, dataClass: toDc(r.classification),
         }))),
       ];
-      const sourceRefs = [...resolution.applied, ...resolution.candidates].map((r) => ({
+      const sourceRefs = formatted.includedRules.map((r) => ({
         sourceKind: "cognitive_doc",
         sourceId: r.itemId,
         sourceVersion: String(r.version),
@@ -615,7 +617,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       if (!text && ruleDiags.length === 0) return null;
       return {
         text,
-        dataClass: text ? "personal" : "public",
+        dataClass: formatted.dataClass,
         diagnostics: { rules: ruleDiags, sourceRefs },
       };
     },
@@ -634,8 +636,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         allowRestricted: scope === "full_trust" && allowRestricted === true,
         topicBoost: overrides.topicBoost,
       });
-      const includedIds = [...recalled.episodes, ...recalled.candidates, ...recalled.notes].map((i) => i.itemId);
-      const sourceRefs = [...recalled.episodes, ...recalled.candidates, ...recalled.notes].map((i) => ({
+      const allIncluded = [...recalled.episodes, ...recalled.directoryRows, ...recalled.candidates, ...recalled.notes];
+      const includedIds = Array.from(new Set(allIncluded.map((i) => i.itemId)));
+      const sourceRefs = allIncluded.map((i) => ({
         sourceKind: "cognitive_doc",
         sourceId: i.itemId,
         sourceVersion: String(i.version),
@@ -644,7 +647,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       if (!recalled.formattedText && recalled.diagnostics.length === 0) return null;
       return {
         text: recalled.formattedText,
-        dataClass: recalled.formattedText ? "personal" : "public",
+        dataClass: recalled.dataClass,
         recalledMemoryIds: includedIds,
         diagnostics: { memoryCandidates: recalled.diagnostics, sourceRefs },
       };
@@ -799,6 +802,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     browserResume: (id, message) => continuations.resumeArgs(resolveBrowserSessionKey(id), message),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
+    resolveMemoryReference: (itemId) => {
+      const item = cognitiveIndex.getItem(itemId);
+      if (!item || item.classification === "restricted" || item.visibility.kind !== "global" || item.state !== "active") return null;
+      const memory = item.kind === "rule" || item.scope.domain?.startsWith("memory:");
+      return { itemId, kind: memory ? "memory" : "wiki", version: String(item.version), sourceRefs: item.sourceRefs };
+    },
     contextContributors: [
       workingStateContributor,
       deviceNodesContributor,
@@ -846,6 +855,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     traceStore,
     permissionPolicy,
   );
+  modelSettings.onTrustChanged = () => runtime.invalidateRevokedModels();
   const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), acpExecutor, {
     defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "acp" || env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "acp" : "internal",
     deviceNodeHub,
@@ -1482,20 +1492,131 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     runtime.emit({ type: "system.status", status: { online: true, provider: gateway.getProviderInfo() } });
   };
 
-  const updateConnectionSettings = (update: ConnectionSettingsUpdate): ConnectionSettingsSnapshot => {
-    if (update.openaiApiKey?.trim()) credBroker.setManagedSecret("OPENAI_API_KEY", update.openaiApiKey.trim());
-    if (update.openaiModel?.trim()) db.setState("openai_model", update.openaiModel.trim().slice(0, 120));
-    if (update.openaiBaseUrl?.trim()) {
-      const normalized = update.openaiBaseUrl.trim().replace(/\/+$/, "");
-      if (!/^https?:\/\/[^/\s]+/i.test(normalized)) throw new Error("Invalid OpenAI Base URL (must start with http:// or https://).");
-      db.setState("openai_base_url", normalized);
+  const parseValidHttpBaseUrl = (raw: string): string => {
+    const normalized = raw.trim().replace(/\/+$/, "");
+    let parsed: URL;
+    try {
+      parsed = new URL(normalized);
+    } catch {
+      throw new Error("Invalid OpenAI Base URL (must be a valid http:// or https:// URL).");
     }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname || parsed.username || parsed.password) {
+      throw new Error("Invalid OpenAI Base URL (must be a valid http:// or https:// URL with a hostname and no embedded credentials).");
+    }
+    return normalized;
+  };
+
+  const tryRestoreManagedSecret = (key: ProviderSecretName, previousValue: string | null): boolean => {
+    try {
+      if (previousValue !== null) credBroker.setManagedSecret(key, previousValue);
+      else credBroker.deleteManagedSecret(key);
+      // Verify directly against the underlying secret store with ZERO env-var fallback.
+      return credBroker.getStoredSecretDirect(key) === previousValue;
+    } catch {
+      credBroker.invalidateSecretCache(key);
+      return false;
+    }
+  };
+
+  const updateConnectionSettings = (update: ConnectionSettingsUpdate): ConnectionSettingsSnapshot => {
+    const nextApiKey = update.openaiApiKey?.trim() ?? "";
+    const nextModel = update.openaiModel?.trim() ?? "";
+    const nextBaseUrl = update.openaiBaseUrl?.trim() ? parseValidHttpBaseUrl(update.openaiBaseUrl) : "";
+
+    const prevBase = (db.getState("openai_base_url")?.trim() || config.openaiBaseUrl).replace(/\/+$/, "");
+    const baseChanged = Boolean(nextBaseUrl && nextBaseUrl !== prevBase);
+    const openaiAuthOrBaseChanged = Boolean(nextApiKey) || baseChanged;
+    const dbChanges: Record<string, string | null> = {};
+    if (nextModel) dbChanges.openai_model = nextModel.slice(0, 120);
+    if (nextBaseUrl) dbChanges.openai_base_url = nextBaseUrl;
+    const revokedPatch = openaiAuthOrBaseChanged
+      ? modelSettings.prepareExternalSecretRevocation("OPENAI_API_KEY")
+      : null;
+    if (revokedPatch) Object.assign(dbChanges, revokedPatch);
+
+    let previousApiKey: string | null = null;
+    if (nextApiKey) {
+      // Fail-fast if existing secret cannot be read from underlying store (distinguish unreadable vs verified absent).
+      previousApiKey = credBroker.getStoredSecretDirect("OPENAI_API_KEY");
+      try {
+        credBroker.setManagedSecret("OPENAI_API_KEY", nextApiKey);
+      } catch (err) {
+        // Keychain write may have partially persisted before readback verification threw;
+        // verify directly against underlying store (ZERO env fallback), attempt rollback, and fail-closed on trust if uncertain.
+        let stillIntact = false;
+        try { stillIntact = credBroker.getStoredSecretDirect("OPENAI_API_KEY") === previousApiKey; } catch { stillIntact = false; }
+        if (!stillIntact && !tryRestoreManagedSecret("OPENAI_API_KEY", previousApiKey)) {
+          modelSettings.forceRevokeSecretInMemory("OPENAI_API_KEY");
+          if (revokedPatch) {
+            try { db.setStateBatch(revokedPatch); } catch { /* in-memory fail-closed revocation already active */ }
+          }
+        }
+        throw err;
+      }
+    }
+
+    if (Object.keys(dbChanges).length > 0) {
+      try {
+        // Atomic commit: model, baseUrl, and trust revocation succeed or fail together with zero partial residue.
+        db.setStateBatch(dbChanges);
+      } catch (err) {
+        if (nextApiKey) {
+          const restored = tryRestoreManagedSecret("OPENAI_API_KEY", previousApiKey);
+          if (!restored) {
+            modelSettings.forceRevokeSecretInMemory("OPENAI_API_KEY");
+            throw new Error(
+              `Failed to persist connection settings and failed to restore previous OPENAI_API_KEY; trust revoked fail-closed (${err instanceof Error ? err.message : String(err)}).`,
+            );
+          }
+        }
+        throw err;
+      }
+    }
+    runtime.invalidateRevokedModels();
     reloadLiveConnections();
     return getConnectionSettings();
   };
 
   const clearConnectionSecret = (key: ProviderSecretName): ConnectionSettingsSnapshot => {
-    credBroker.deleteManagedSecret(key);
+    // Fail-fast if existing secret cannot be read from underlying store (never treat unreadable as absent).
+    const previousApiKey = credBroker.getStoredSecretDirect(key);
+    const revokedPatch = modelSettings.prepareExternalSecretRevocation(key);
+    try {
+      credBroker.deleteManagedSecret(key);
+    } catch (err) {
+      // Re-read real underlying store directly (ZERO env fallback); if deleted or unreadable, attempt restore or fail-closed untrusted!
+      let stillIntact = false;
+      try {
+        stillIntact = credBroker.getStoredSecretDirect(key) === previousApiKey;
+      } catch {
+        stillIntact = false;
+      }
+      if (!stillIntact) {
+        const restored = tryRestoreManagedSecret(key, previousApiKey);
+        if (!restored) {
+          modelSettings.forceRevokeSecretInMemory(key);
+          if (revokedPatch) {
+            try { db.setStateBatch(revokedPatch); } catch { /* fail-closed active in memory */ }
+          }
+        }
+      }
+      throw err;
+    }
+    if (revokedPatch) {
+      try {
+        db.setStateBatch(revokedPatch);
+      } catch (err) {
+        const restored = tryRestoreManagedSecret(key, previousApiKey);
+        if (!restored) {
+          modelSettings.forceRevokeSecretInMemory(key);
+          throw new Error(
+            `Failed to persist trust revocation after clearing ${key} and failed to restore secret; trust revoked fail-closed (${err instanceof Error ? err.message : String(err)}).`,
+          );
+        }
+        throw err;
+      }
+    }
+    runtime.invalidateRevokedModels();
     reloadLiveConnections();
     return getConnectionSettings();
   };
@@ -1513,7 +1634,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime, traceStore });
   routinesRef = routines;
   const inlineCards = new InlineCardsService(db, runtime, traceStore);
+  const apiToken = env.ASSISTANT_API_TOKEN?.trim() || undefined;
   const apiDeps: ApiRouterDeps = {
+    mobilePairing: new MobilePairingManager(() => db.getLocalDeviceIdentity(), apiToken),
     notifications, routines, browserAdapter, inlineCards, permissionPolicy,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore, deviceNodeHub,
@@ -1524,7 +1647,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     recoveryReport, startedAt,
   };
   const server = overrides.disableHttpServer ? null : createAssistantServer({
-    host: config.host, port: config.port, deps: apiDeps, apiToken: env.ASSISTANT_API_TOKEN?.trim() || undefined,
+    host: config.host, port: config.port, deps: apiDeps, apiToken,
   });
   serverRef = server;
 

@@ -101,6 +101,17 @@ export class ReversibleWorkspace {
     return { full, stat };
   }
 
+  /** Safely inspects path & lstat metadata WITHOUT throwing on files exceeding `maxFileBytes`, so callers can map >512 KiB cleanly to HTTP 413. */
+  public statSafeFile(relativePath: string): { full: string; rel: string; stat: fs.BigIntStats } | null {
+    const full = this.resolveSafePath(relativePath);
+    const stat = fs.lstatSync(full, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+      throw new Error("Expected a regular, unlinked workspace file.");
+    }
+    return { full, rel: path.relative(this.workspaceDir, full), stat };
+  }
+
   public validateGeneratedFile(relativePath: string) {
     const { full } = this.checkedFile(relativePath);
     if (this.computeDirSize(this.workspaceDir) > this.maxTotalBytes) throw new Error("Workspace disk quota exceeded.");
@@ -237,6 +248,150 @@ export class ReversibleWorkspace {
     return { path: rel, sizeBytes: bytes, snapshotId };
   }
 
+  /** Exclusively creates a new workspace file (`O_CREAT | O_EXCL | O_NOFOLLOW`); throws EEXIST if created concurrently. */
+  public writeFileExclusiveNew(relativePath: string, content: string, maxBytes: number): { path: string; sizeBytes: number } {
+    const full = this.resolveSafePath(relativePath);
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (bytes > maxBytes || bytes > this.maxFileBytes) {
+      throw new Error(`File size (${bytes} bytes) exceeds limit.`);
+    }
+    if (this.computeDirSize(this.workspaceDir) + bytes > this.maxTotalBytes) {
+      throw new Error(`Workspace disk quota (${this.maxTotalBytes} bytes) exceeded.`);
+    }
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    const realParent = fs.realpathSync(path.dirname(full));
+    if (realParent !== this.workspaceDir && !realParent.startsWith(`${this.workspaceDir}${path.sep}`)) {
+      throw new Error("Parent directory escaped workspace root.");
+    }
+    const fd = fs.openSync(
+      full,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      fs.writeFileSync(fd, content, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const rel = path.relative(this.workspaceDir, full);
+    this.inspectCache.delete(rel);
+    return { path: rel, sizeBytes: bytes };
+  }
+
+  /**
+   * Optimistically writes an existing workspace file with hash verification, re-checking
+   * inode/size/mtimeNs + contentHash immediately before atomic rename so concurrent external
+   * edits cannot be silently clobbered.
+   */
+  public writeFileWithHashCheck(
+    relativePath: string,
+    content: string,
+    expectedHash: string,
+    maxBytes: number,
+  ):
+    | { ok: true; path: string; sizeBytes: number; snapshotId: string | null }
+    | { ok: false; reason: "deleted" | "too_large_readonly" }
+    | { ok: false; reason: "conflict"; diskHash: string; diskContent: string; conflictPath: string } {
+    const first = this.statSafeFile(relativePath);
+    if (!first) return { ok: false, reason: "deleted" };
+    if (Number(first.stat.size) > maxBytes) return { ok: false, reason: "too_large_readonly" };
+
+    // Snapshot-free verification path: reads ONLY the target file stat/bytes and computes SHA-256 directly
+    // (never calling inspectFile / listSnapshots / readdirSync) so ZERO unrelated disk I/O happens before renameSync.
+    const readVerified = () => {
+      const st = this.statSafeFile(relativePath);
+      if (!st) return { status: "deleted" as const };
+      if (Number(st.stat.size) > maxBytes) return { status: "too_large_readonly" as const };
+      const raw = this.readFileBytes(relativePath);
+      if (raw.length > maxBytes) return { status: "too_large_readonly" as const };
+      const mimeType = mimeTypes[path.extname(st.full).toLowerCase()] ?? "application/octet-stream";
+      const isImage = mimeType.startsWith("image/") && mimeType !== "image/svg+xml";
+      let isText = !isImage && mimeType !== "application/pdf";
+      if (mimeType === "application/octet-stream") {
+        isText = !raw.includes(0) && isUtf8(raw);
+      }
+      if (!isText) return { status: "too_large_readonly" as const };
+      const contentHash = crypto.createHash("sha256").update(raw).digest("hex");
+      return { status: "ok" as const, stat: st.stat, full: st.full, rel: st.rel, raw, contentHash };
+    };
+
+    const before = readVerified();
+    if (before.status === "deleted") return { ok: false, reason: "deleted" };
+    if (before.status === "too_large_readonly") return { ok: false, reason: "too_large_readonly" };
+    if (before.contentHash !== expectedHash) {
+      const copy = this.writeConflictCopy(relativePath, content);
+      return {
+        ok: false,
+        reason: "conflict",
+        diskHash: before.contentHash,
+        diskContent: new TextDecoder().decode(before.raw),
+        conflictPath: copy.path,
+      };
+    }
+
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (bytes > maxBytes || bytes > this.maxFileBytes) {
+      throw new Error(`File size (${bytes} bytes) exceeds workspace per-file limit.`);
+    }
+    if (this.computeDirSize(this.workspaceDir) - before.raw.length + bytes > this.maxTotalBytes) {
+      throw new Error(`Workspace disk quota (${this.maxTotalBytes} bytes) exceeded.`);
+    }
+
+    const tmp = `${before.full}.tmp.${crypto.randomUUID()}`;
+    let preparedSnap: { snapName: string; fullPath: string } | null = null;
+    const cleanupUnused = () => {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* best-effort */ }
+      if (preparedSnap) {
+        try { if (fs.existsSync(preparedSnap.fullPath)) fs.unlinkSync(preparedSnap.fullPath); } catch { /* best-effort */ }
+      }
+    };
+    let committed = false;
+    let snapshotId: string | null = null;
+    try {
+      fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+      // Prepare pre-edit snapshot from verified `before.raw` BEFORE the final snapshot-free disk recheck
+      // so ZERO snapshot directory scans or file copies execute between `recheck` and atomic `fs.renameSync`.
+      preparedSnap = this.prepareSnapshotFromBuffer(before.rel, before.raw);
+      const recheck = readVerified();
+      if (recheck.status === "deleted") {
+        cleanupUnused();
+        return { ok: false, reason: "deleted" };
+      }
+      if (recheck.status === "too_large_readonly") {
+        cleanupUnused();
+        return { ok: false, reason: "too_large_readonly" };
+      }
+      const statChanged = recheck.stat.ino !== before.stat.ino
+        || recheck.stat.size !== before.stat.size
+        || recheck.stat.mtimeNs !== before.stat.mtimeNs;
+      if (statChanged || recheck.contentHash !== expectedHash) {
+        cleanupUnused();
+        const copy = this.writeConflictCopy(relativePath, content);
+        return {
+          ok: false,
+          reason: "conflict",
+          diskHash: recheck.contentHash,
+          diskContent: new TextDecoder().decode(recheck.raw),
+          conflictPath: copy.path,
+        };
+      }
+      fs.renameSync(tmp, before.full);
+      committed = true;
+      snapshotId = preparedSnap.snapName;
+      preparedSnap = null;
+    } catch (err) {
+      if (!committed) cleanupUnused();
+      throw err;
+    }
+    // Post-commit maintenance (cache invalidation & quota pruning) must never fail a committed atomic rename.
+    this.inspectCache.delete(before.rel);
+    try {
+      this.enforceSnapshotQuota();
+    } catch { /* post-commit maintenance failure must not report a committed write as failed */ }
+    return { ok: true, path: before.rel, sizeBytes: bytes, snapshotId };
+  }
+
   public deleteFile(relativePath: string, options: { privacyPurge?: boolean } = {}) {
     const full = this.resolveSafePath(relativePath), rel = path.relative(this.workspaceDir, full);
     if (!fs.existsSync(full)) return { path: rel, deleted: false, snapshotsPurged: false, snapshotId: null as string | null };
@@ -279,6 +434,23 @@ export class ReversibleWorkspace {
 
   private snapshotDirFor(relPath: string): string {
     return path.join(this.snapshotsDir, crypto.createHash("sha256").update(relPath).digest("hex").slice(0, 24));
+  }
+
+  private prepareSnapshotFromBuffer(relPath: string, raw: Buffer): { snapName: string; fullPath: string } {
+    const snapDir = this.snapshotDirFor(relPath);
+    fs.mkdirSync(snapDir, { recursive: true });
+    // Snapshot names sort newest-first even for multiple writes in one millisecond.
+    const last = Number.parseInt(this.listSnapshots(relPath)[0] ?? "0", 10) || 0;
+    const snapName = `${Math.max(Date.now(), last + 1)}-${crypto.randomUUID().slice(0, 6)}.snap`;
+    const fullPath = path.join(snapDir, snapName);
+    try {
+      fs.writeFileSync(fullPath, raw);
+    } catch (err) {
+      // Remove any truncated/partial `.snap` artifact created before ENOSPC or I/O failure.
+      try { if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath); } catch { /* best-effort */ }
+      throw err;
+    }
+    return { snapName, fullPath };
   }
 
   private saveSnapshot(relPath: string, sourceFullPath: string): string {

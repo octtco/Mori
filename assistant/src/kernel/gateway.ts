@@ -359,12 +359,12 @@ export class KernelGateway {
     const startedAt = performance.now(), slot = request.roleSlot ?? "companion";
     const taskKind = request.taskKind ?? (slot === "worker" ? "work_session" : slot === "utility" ? "web_distill" : "main_chat");
     const sessStart = this.options.db.getSession(request.sessionId);
-    const selected = this.selectProvider(request.sessionId, slot, Boolean(sessStart?.lockedProvider)), provider = selected.provider;
+    const selected = this.selectProvider(request.sessionId, slot, Boolean(sessStart?.lockedProvider)), provider = request.resolvedModel?.provider ?? selected.provider;
     const lockedMismatch = Boolean(sessStart?.lockedProvider && (provider.name !== sessStart.lockedProvider || provider.model !== sessStart.lockedModel));
     const slotReasoning = this.getSlotReasoning(slot);
     const reasoningEffort = request.reasoningEffort ?? slotReasoning.reasoningEffort;
     const reasoningSummary = request.reasoningSummary ?? slotReasoning.reasoningSummary ?? (reasoningEffort !== "off");
-    const scope = this.getChannelDataScope(slot);
+    const scope = request.resolvedModel ? "full_trust" : this.getChannelDataScope(slot);
 
     const scopedMessages = scope === "public_only" ? request.messages.filter((m) => m.dataClass === "public")
       : scope === "work_only" ? minimizeWorkerContext(request.messages) : request.messages;
@@ -430,7 +430,10 @@ export class KernelGateway {
       if (lockedMismatch) throw new Error("Worker model snapshot locked but unavailable; refusing silent provider switch.");
       if (scope === "public_only" && (request.contextDataClasses ?? []).some((c) => c !== "public")) throw new EgressBlockedError("Public-only slot cannot receive private context.", dataClass);
       const egress = evaluateEgressPolicy(inputClasses, "openai_model", { allowRestrictedModelEgress: request.allowRestrictedModelEgress === true });
-      const crossBlocked = !evaluateCrossProviderEgress({ dataClass, slot, companionVendor: this.slots.get("companion")!.provider.name, targetVendor: provider.name, allowCrossProviderRestricted: selected.allowCrossProviderRestricted });
+      const crossBlocked = request.resolvedModel
+        ? request.resolvedModel.isCrossProvider && dataClass === "restricted"
+          && !(request.allowRestrictedModelEgress === true && request.allowCrossProviderRestricted === true)
+        : !evaluateCrossProviderEgress({ dataClass, slot, companionVendor: this.slots.get("companion")!.provider.name, targetVendor: provider.name, allowCrossProviderRestricted: selected.allowCrossProviderRestricted });
       if (!egress.allowed || crossBlocked) {
         const reason = crossBlocked ? `Restricted data cannot leave the companion provider for ${slot} without slot authorization.` : (egress.reason ?? "Model egress blocked by Kernel policy.");
         this.options.db.appendAuditEvent({ eventType: "gateway.egress_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, traceId, spanId: modelSpanId, payload: { target: egress.target, effectiveDataClass: dataClass, detectedInlineSecret: dataClass === "secret", reason } });

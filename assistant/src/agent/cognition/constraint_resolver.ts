@@ -305,14 +305,20 @@ export function resolveConstraints(
 }
 
 /**
- * Formats resolved constraints for either Companion turn context or Worker/External Task Brief.
- * For workers/external_executors: emits ONLY clean rule bodies & temporary overrides — never transcripts or sourceRefs.
- * V06.1: the host projects authorized, redacted task-turn messages separately at dispatch (A01).
+ * Formats resolved constraints for either Companion turn context or Worker/External Task Brief,
+ * returning the highest dataClass across ALL actually emitted sections (applied rules,
+ * companion candidates, and conflict competing-rule summaries) so restricted content never downgrades.
  */
-export function formatConstraintsForPrompt(resolution: ConstraintResolution): string {
+export function formatConstraintsForPromptWithMeta(resolution: ConstraintResolution): {
+  text: string;
+  dataClass: "public" | "personal" | "restricted";
+  includedRules: CognitiveIndexRecord[];
+} {
   const sections: string[] = [];
+  const includedRules: CognitiveIndexRecord[] = [];
 
   if (resolution.applied.length > 0) {
+    includedRules.push(...resolution.applied);
     const lines = resolution.applied.map((r) => `- [${r.itemId}@v${r.version} | ${r.ruleKey ?? "rule"}] ${r.body}`);
     sections.push(`[ACTIVE CONSTRAINTS]\n${lines.join("\n")}\n[/ACTIVE CONSTRAINTS]`);
   }
@@ -323,6 +329,7 @@ export function formatConstraintsForPrompt(resolution: ConstraintResolution): st
   }
 
   if (resolution.candidates.length > 0 && resolution.audience === "companion") {
+    includedRules.push(...resolution.candidates);
     const lines = resolution.candidates.map((r) => {
       const tk = r.scope.taskKind ?? "general";
       return `- [CANDIDATE RULE — 仅当意图匹配任务类型 ${tk} 时采用 | ${r.itemId}@v${r.version}] ${r.body}`;
@@ -331,9 +338,21 @@ export function formatConstraintsForPrompt(resolution: ConstraintResolution): st
   }
 
   if (resolution.conflicts.length > 0) {
+    for (const c of resolution.conflicts) includedRules.push(...c.competingRules);
     const lines = resolution.conflicts.map((c) => `- ${c.clarificationHint}`);
     sections.push(`[CONSTRAINT CONFLICTS — 请先向用户确认一次]\n${lines.join("\n")}\n[/CONSTRAINT CONFLICTS]`);
   }
 
-  return sections.join("\n\n");
+  const text = sections.join("\n\n");
+  const dataClass: "public" | "personal" | "restricted" = !text
+    ? "public"
+    : includedRules.some((r) => r.classification === "restricted")
+      ? "restricted"
+      : "personal";
+
+  return { text, dataClass, includedRules };
+}
+
+export function formatConstraintsForPrompt(resolution: ConstraintResolution): string {
+  return formatConstraintsForPromptWithMeta(resolution).text;
 }

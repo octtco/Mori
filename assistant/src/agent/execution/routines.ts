@@ -55,6 +55,29 @@ export function computeRunKey(schedule: RoutineSchedule, date: Date): string | n
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+// Calendar schedules follow the host clock. Intervals are elapsed time, even across DST.
+export function computeNextRuns(schedule: RoutineSchedule, from = new Date(), count = 3): string[] {
+  if (!Number.isFinite(+from)) throw new RangeError("Invalid start date");
+  if (!Number.isSafeInteger(count) || count < 0) throw new RangeError("Invalid run count");
+  if (schedule.kind === "interval") {
+    const period = schedule.everyMinutes * 60_000;
+    return Array.from({ length: count }, (_, i) => new Date(+from + (i + 1) * period).toISOString());
+  }
+  const hour = Number(schedule.time.slice(0, 2));
+  const minute = Number(schedule.time.slice(3));
+  const stride = schedule.kind === "weekly" ? 7 : 1;
+  let day = from.getDate();
+  if (schedule.kind === "weekly") day += (schedule.weekday - from.getDay() + 7) % 7;
+  const runs: string[] = [];
+  while (runs.length < count) {
+    const next = new Date(from.getFullYear(), from.getMonth(), day, hour, minute);
+    if (!Number.isFinite(+next)) throw new RangeError("Run date out of range");
+    if (next > from && next.toISOString() !== runs.at(-1)) runs.push(next.toISOString());
+    day += stride;
+  }
+  return runs;
+}
+
 export class RoutineManager {
   private readonly file: string;
   private readonly now: () => Date;
@@ -120,6 +143,21 @@ export class RoutineManager {
   }
 
   public listRoutines(): RoutineRecord[] { return structuredClone(this.records); }
+  public listWithPreview() {
+    const now = this.now();
+    const serverTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const routines = this.listRoutines().map((record) => {
+      let anchor = now;
+      if (record.schedule.kind === "interval" && record.lastRunAt) {
+        const previous = new Date(record.lastRunAt);
+        if (+previous + record.schedule.everyMinutes * 60_000 > +now) anchor = previous;
+      }
+      const nextRuns = record.enabled ? computeNextRuns(record.schedule, anchor) : [];
+      return { ...record, nextRuns, nextRunAt: nextRuns[0] ?? null, serverTimeZone };
+    });
+    return { routines, serverTimeZone };
+  }
+
   public getRoutine(id: string): RoutineRecord {
     const record = this.records.find((r) => r.id === id);
     if (!record) throw new Error("定时任务不存在。");

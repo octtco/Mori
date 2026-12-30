@@ -18,9 +18,11 @@ export interface KernelDatabaseOptions {
   maxBackups?: number;
   getTraceContext?: () => { traceId?: string; spanId?: string } | undefined;
 }
+export const SESSION_COMPACTION_SECURITY_VERSION = 2;
 export interface SessionCompaction {
+  projectionIdentity?: import("../types.ts").ModelProjection;
   sessionId: string; cutoffMessageId: string; summaryText: string; dataClass: StoredDataClass;
-  tokensBefore: number; tokensAfter: number; updatedAt: string;
+  tokensBefore: number; tokensAfter: number; updatedAt: string; securityVersion?: number;
 }
 export interface StoredPermissionRule {
   toolName: string; mode: PermissionMode; scope: Record<string, unknown>; enabled: boolean; updatedAt: string;
@@ -795,7 +797,11 @@ export class KernelDatabase {
     try { return JSON.parse(row.compaction_json) as SessionCompaction; } catch { return null; }
   }
   public upsertSessionCompaction(input: Omit<SessionCompaction, "updatedAt"> & { updatedAt?: string }): SessionCompaction {
-    const value: SessionCompaction = { ...input, updatedAt: input.updatedAt ?? nowIso() };
+    const value: SessionCompaction = {
+      ...input,
+      securityVersion: input.securityVersion ?? SESSION_COMPACTION_SECURITY_VERSION,
+      updatedAt: input.updatedAt ?? nowIso(),
+    };
     this.db.query("UPDATE sessions SET compaction_json = ? WHERE id = ?").run(JSON.stringify(value), input.sessionId);
     return value;
   }

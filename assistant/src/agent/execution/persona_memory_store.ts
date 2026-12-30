@@ -4,7 +4,7 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
-import { validSideId } from "../cognition/side_chat_policy.ts";
+import { parseSideChatSpec, validSideId } from "../cognition/side_chat_policy.ts";
 
 export type PersonaMemoryDomain = "standard" | "local_only";
 export type PersonaMemorySourceKind = "direct" | "group";
@@ -28,7 +28,12 @@ export interface PersonaMemorySource {
   closed?: boolean;
 }
 
+export type PersonaMemoryPatch = { text?: string; excludeFromGroups?: boolean };
+
 export interface PersonaMemoryEntry {
+  entryId: string;
+  excludeFromGroups?: boolean;
+  userEdited?: boolean;
   source: string;
   refs: string[];
   batchRange: [string, string];
@@ -45,9 +50,15 @@ export interface PersonaMemoryDocument {
   revision: number;
   sources: PersonaMemorySource[];
   entries: PersonaMemoryEntry[];
+  revokedSourceRefs?: string[];
 }
 
 export interface PersonaMemoryViewEntry {
+  entryId: string;
+  source: string;
+  refs: string[];
+  excludeFromGroups: boolean;
+  userEdited: boolean;
   kind: PersonaMemoryEntryKind;
   sensitivity: PersonaMemorySensitivity;
   text: string;
@@ -70,7 +81,7 @@ export class PersonaMemoryCorruptError extends Error {
 }
 
 export class PersonaMemoryPreconditionError extends Error {
-  constructor(message = "Persona memory version changed; refresh before clearing.") {
+  constructor(message = "Persona memory version changed; refresh before changing.") {
     super(message);
     this.name = "PersonaMemoryPreconditionError";
   }
@@ -106,8 +117,8 @@ const ENTRY_KINDS = new Set<PersonaMemoryEntryKind>([
 const DISCREET_KINDS = new Set<PersonaMemoryEntryKind>(["preference", "casual_fact", "relationship_style"]);
 const SENSITIVITIES = new Set<PersonaMemorySensitivity>(["secret_only", "discreet_ok"]);
 const SOURCE_KEYS = new Set(["sessionId", "kind", "firstEligibleId", "cursorId", "bindingScope", "forgetFloorId", "closed"]);
-const ENTRY_KEYS = new Set(["source", "refs", "batchRange", "kind", "sensitivity", "text"]);
-const META_KEYS = new Set(["version", "personaId", "privacyMode", "generation", "revision", "sources"]);
+const ENTRY_KEYS = new Set(["entryId", "excludeFromGroups", "userEdited", "source", "refs", "batchRange", "kind", "sensitivity", "text"]);
+const META_KEYS = new Set(["version", "personaId", "privacyMode", "generation", "revision", "sources", "revokedSourceRefs"]);
 const TMP_FILE_RE = /^\.pm-tmp-[0-9a-f-]{36}$/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f\u2028\u2029]/;
 
@@ -167,7 +178,19 @@ function validateSource(raw: unknown): PersonaMemorySource {
   };
 }
 
-function validateEntry(raw: unknown): PersonaMemoryEntry {
+const MAX_REVOKED = 200;
+function fingerprint(...parts: unknown[]): string {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 24);
+}
+
+function revocationKeys(entry: PersonaMemoryEntry): string[] {
+  return [
+    ...entry.refs.map((id) => fingerprint("ref", entry.source, id)),
+    fingerprint("text", normalizeForDedup(entry.text) || entry.text),
+  ];
+}
+
+function validateEntry(raw: unknown, legacySeed?: string): PersonaMemoryEntry {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new PersonaMemoryCorruptError("Invalid memory entry.");
   const obj = raw as Record<string, unknown>;
   if (Object.keys(obj).some((k) => !ENTRY_KEYS.has(k))) throw new PersonaMemoryCorruptError("Unknown memory entry key.");
@@ -186,7 +209,16 @@ function validateEntry(raw: unknown): PersonaMemoryEntry {
     obj.sensitivity === "discreet_ok" && isDiscreetAllowedKind(kind) ? "discreet_ok" : "secret_only";
   if (typeof obj.text !== "string") throw new PersonaMemoryCorruptError("Invalid entry text.");
   const text = sanitizeEntryText(obj.text);
+  const entryId = obj.entryId === undefined ? "pme_" + fingerprint(legacySeed ?? randomUUID(), obj.source, obj.refs) : obj.entryId;
+  if (typeof entryId !== "string" || !/^pme_[a-f0-9]{12,32}$/.test(entryId)
+    || (obj.excludeFromGroups !== undefined && typeof obj.excludeFromGroups !== "boolean")
+    || (obj.userEdited !== undefined && typeof obj.userEdited !== "boolean")) {
+    throw new PersonaMemoryCorruptError("Invalid memory entry attributes.");
+  }
   return {
+    entryId,
+    ...(obj.excludeFromGroups ? { excludeFromGroups: true } : {}),
+    ...(obj.userEdited ? { userEdited: true } : {}),
     source: obj.source,
     refs: [...new Set(obj.refs)],
     batchRange: [obj.batchRange[0], obj.batchRange[1]],
@@ -232,6 +264,12 @@ export function parsePersonaMemoryMarkdown(
     sourceMap.set(src.sessionId, src);
   }
 
+  const revoked = meta.revokedSourceRefs;
+  if (revoked !== undefined && (!Array.isArray(revoked) || revoked.length > MAX_REVOKED
+    || !revoked.every((key) => typeof key === "string" && /^[a-f0-9]{24}$/.test(key)))) {
+    throw new PersonaMemoryCorruptError("Invalid revoked source references.");
+  }
+  const entryIds = new Set<string>();
   const parseSection = (sectionText: string, expectedKind: PersonaMemorySourceKind): PersonaMemoryEntry[] => {
     const out: PersonaMemoryEntry[] = [];
     for (const line of sectionText.split("\n")) {
@@ -241,7 +279,10 @@ export function parsePersonaMemoryMarkdown(
       let parsed: unknown;
       try { parsed = JSON.parse(trimmed.slice(2)); }
       catch { throw new PersonaMemoryCorruptError("Malformed memory entry JSON."); }
-      const entry = validateEntry(parsed);
+      const seed = [expectedDomain, expectedPersonaId, meta.generation, expectedKind, out.length].join(":");
+      const entry = validateEntry(parsed, seed);
+      if (entryIds.has(entry.entryId)) throw new PersonaMemoryCorruptError("Duplicate entry ID.");
+      entryIds.add(entry.entryId);
       const src = sourceMap.get(entry.source);
       if (!src || src.kind !== expectedKind) {
         throw new PersonaMemoryCorruptError("Memory entry source mismatch.");
@@ -266,6 +307,7 @@ export function parsePersonaMemoryMarkdown(
     version: 1,
     personaId: expectedPersonaId,
     privacyMode: expectedDomain,
+    ...(revoked ? { revokedSourceRefs: revoked } : {}),
     generation: meta.generation,
     revision: meta.revision,
     sources,
@@ -288,6 +330,7 @@ export function formatPersonaMemoryMarkdown(doc: PersonaMemoryDocument): string 
     generation: doc.generation,
     revision: doc.revision,
     sources: doc.sources,
+    revokedSourceRefs: doc.revokedSourceRefs,
   };
   const raw = [
     "# Persona Memory",
@@ -343,7 +386,10 @@ function enforceCaps(sources: PersonaMemorySource[], entries: PersonaMemoryEntry
       prev?.entry.sensitivity === "secret_only" || entry.sensitivity === "secret_only"
         ? "secret_only"
         : entry.sensitivity;
-    byKey.set(key, { entry: { ...entry, sensitivity: mergedSensitivity }, index: i });
+    const retained = prev?.entry.userEdited || prev?.entry.excludeFromGroups ? prev.entry : entry;
+    byKey.set(key, { entry: {
+      ...retained, entryId: prev?.entry.entryId ?? entry.entryId, sensitivity: mergedSensitivity,
+    }, index: i });
   }
   const kept = Array.from(byKey.values())
     .sort((a, b) => a.index - b.index)
@@ -352,10 +398,11 @@ function enforceCaps(sources: PersonaMemorySource[], entries: PersonaMemoryEntry
   const totalChars = () => kept.reduce((n, e) => n + Array.from(e.text).length, 0);
   while (kept.length > PERSONA_MEMORY_LIMITS.maxEntries || totalChars() > PERSONA_MEMORY_LIMITS.maxTotalTextChars) {
     // Evict lowest-priority oldest entry first.
+    const priority = (e: PersonaMemoryEntry) => e.userEdited || e.excludeFromGroups ? 4 : entryRetentionPriority(e.kind);
     let victimIdx = 0;
-    let lowestPrio = entryRetentionPriority(kept[0]!.kind);
+    let lowestPrio = priority(kept[0]!);
     for (let i = 1; i < kept.length; i += 1) {
-      const p = entryRetentionPriority(kept[i]!.kind);
+      const p = priority(kept[i]!);
       if (p < lowestPrio) {
         lowestPrio = p;
         victimIdx = i;
@@ -578,7 +625,7 @@ export class PersonaMemoryStore {
   }
 
   public computeVersionToken(domain: PersonaMemoryDomain, personaId: string, doc: PersonaMemoryDocument | null): string {
-    const basis = doc ? `${doc.generation}:${doc.revision}` : `empty:${domain}:${personaId}:0`;
+    const basis = doc ? `${domain}:${personaId}:${doc.generation}:${doc.revision}` : `empty:${domain}:${personaId}:0`;
     return createHash("sha256").update(basis).digest("hex").slice(0, 24);
   }
 
@@ -625,6 +672,10 @@ export class PersonaMemoryStore {
 
   public getView(domain: PersonaMemoryDomain, personaId: string): PersonaMemoryView {
     const doc = this.read(domain, personaId);
+    return this.viewFor(domain, personaId, doc);
+  }
+
+  private viewFor(domain: PersonaMemoryDomain, personaId: string, doc: PersonaMemoryDocument | null): PersonaMemoryView {
     const versionToken = this.computeVersionToken(domain, personaId, doc);
     if (!doc) {
       return { personaId, privacyMode: domain, revision: 0, versionToken, direct: [], groups: [] };
@@ -634,7 +685,10 @@ export class PersonaMemoryStore {
     const isSourceAlive = (sid: string): boolean => {
       const cached = liveSessionCache.get(sid);
       if (cached !== undefined) return cached;
-      const alive = Boolean(this.db.getSession(sid));
+      const session = this.db.getSession(sid);
+      const spec = session && parseSideChatSpec(session).spec;
+      const alive = spec?.privacyMode === domain
+        && (spec.personaId === personaId || spec.participantPersonaIds?.includes(personaId) === true);
       liveSessionCache.set(sid, alive);
       return alive;
     };
@@ -642,7 +696,8 @@ export class PersonaMemoryStore {
     const groups: PersonaMemoryViewEntry[] = [];
     for (const entry of doc.entries) {
       if (!isSourceAlive(entry.source)) continue;
-      const viewItem: PersonaMemoryViewEntry = { kind: entry.kind, sensitivity: entry.sensitivity, text: entry.text };
+      const { entryId, source, refs, kind, sensitivity, text, excludeFromGroups = false, userEdited = false } = entry;
+      const viewItem = { entryId, source, refs, kind, sensitivity, text, excludeFromGroups, userEdited };
       if (kindBySource.get(entry.source) === "group") groups.push(viewItem);
       else direct.push(viewItem);
     }
@@ -684,6 +739,7 @@ export class PersonaMemoryStore {
       version: 1,
       personaId,
       privacyMode: domain,
+      revokedSourceRefs: existing?.revokedSourceRefs,
       generation: scopeChanged ? randomUUID() : (existing?.generation ?? randomUUID()),
       revision: (existing?.revision ?? 0) + 1,
       sources: capped.sources,
@@ -701,7 +757,7 @@ export class PersonaMemoryStore {
     expectedCursorId: string | null;
     expectedBindingScope: string;
     nextCursorId: string;
-    newEntries: PersonaMemoryEntry[];
+    newEntries: Omit<PersonaMemoryEntry, "entryId" | "excludeFromGroups" | "userEdited">[];
     validateBeforeCommit?: () => boolean;
   }): { committed: boolean; reason?: string } {
     if (this.isRestoring()) return { committed: false, reason: "restoring" };
@@ -717,7 +773,11 @@ export class PersonaMemoryStore {
     if (src.bindingScope !== params.expectedBindingScope) return { committed: false, reason: "binding_scope_mismatch" };
     if (src.cursorId !== params.expectedCursorId) return { committed: false, reason: "cursor_mismatch" };
 
-    const validatedEntries = params.newEntries.map(validateEntry);
+    const revoked = new Set(doc.revokedSourceRefs);
+    const validatedEntries = params.newEntries.map((raw) => {
+      if (raw.source !== params.sessionId) throw new PersonaMemoryCorruptError("Unexpected distillation source.");
+      return validateEntry(raw);
+    }).filter((entry) => !revocationKeys(entry).some((key) => revoked.has(key)));
     const nextSources = doc.sources.map((s, idx) => idx === srcIdx ? { ...s, cursorId: params.nextCursorId } : s);
     const capped = enforceCaps(nextSources, [...doc.entries, ...validatedEntries]);
     const next: PersonaMemoryDocument = {
@@ -728,6 +788,47 @@ export class PersonaMemoryStore {
     };
     this.writeAtomic(next);
     return { committed: true };
+  }
+
+  public patchEntry(personaId: string, domain: PersonaMemoryDomain, entryId: string, patch: PersonaMemoryPatch, expectedVersionToken: string) {
+    return this.changeEntry(personaId, domain, entryId, patch, expectedVersionToken);
+  }
+
+  public deleteEntry(personaId: string, domain: PersonaMemoryDomain, entryId: string, expectedVersionToken: string) {
+    return this.changeEntry(personaId, domain, entryId, null, expectedVersionToken);
+  }
+
+  private changeEntry(personaId: string, domain: PersonaMemoryDomain, id: string, patch: PersonaMemoryPatch | null, token: string) {
+    const doc = this.read(domain, personaId);
+    if (!doc) return null;
+    if (this.computeVersionToken(domain, personaId, doc) !== token) throw new PersonaMemoryPreconditionError();
+    const entry = doc.entries.find((e) => e.entryId === id);
+    if (!entry) return null;
+    const revoked = new Set(doc.revokedSourceRefs);
+    if (!patch || patch.text !== undefined || patch.excludeFromGroups) {
+      for (const key of revocationKeys(entry)) {
+        revoked.delete(key);
+        revoked.add(key);
+      }
+    }
+    if (patch) {
+      if (patch.text !== undefined) {
+        try { entry.text = sanitizeEntryText(patch.text); }
+        catch { throw new RangeError("Invalid correction."); }
+        entry.userEdited = true;
+      }
+      if (patch.excludeFromGroups !== undefined) entry.excludeFromGroups = patch.excludeFromGroups;
+      if (doc.entries.reduce((n, e) => n + Array.from(e.text).length, 0) > PERSONA_MEMORY_LIMITS.maxTotalTextChars) {
+        throw new RangeError("Total text exceeds limit.");
+      }
+    } else {
+      doc.entries = doc.entries.filter((e) => e !== entry);
+    }
+    doc.revokedSourceRefs = [...revoked].slice(-MAX_REVOKED);
+    doc.generation = randomUUID();
+    doc.revision++;
+    this.writeAtomic(doc);
+    return this.viewFor(domain, personaId, doc);
   }
 
   public clearDomain(

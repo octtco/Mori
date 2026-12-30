@@ -12,29 +12,146 @@ const presets: Record<Style, { loras: [string, number][]; suffix: string }> = {
   wai_dramatic: { loras: [[light, 0.50], [detail, 0.55]], suffix: ", s1_dram" },
   wai_raw: { loras: [], suffix: "" },
 };
-const negative = "bad quality, worst quality, worst detail, sketch, censor, bad anatomy, bad hands, mutated hands, extra digits, fewer digits, signature, watermark, blurry, 3d, realistic, photorealistic, western art style, semi-realistic face";
+const negative = "bad quality, worst quality, worst detail, sketch, censored, mosaic censoring, bar censor, split screen, panel, multiple views, extra person, duplicate, bad anatomy, bad hands, mutated hands, extra digits, fewer digits, signature, watermark, text, english text, chinese text, japanese text, speech bubble, subtitle, dialogue, comic, logo, username, cropped, head out of frame, out of frame, blurry, 3d, realistic, photorealistic, western art style, semi-realistic face";
+const matureNegativeExtra = ", childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes";
 
 export function isImageStyle(value: unknown): value is LocalImageSettings["defaultStyle"] {
   return typeof value === "string" && (value === "auto" || Object.hasOwn(presets, value));
 }
 
-export const translationPrompt = `Convert the Chinese roleplay scene into a single JSON object:
-{"char_count": <int>, "framing": "portrait"|"landscape", "tags": "<global comma-separated English Danbooru tags>", "zones": []}
-Start tags with subject count. Never use solo for multiple characters.
-Translate only stated visual elements: pose, expression, outfit, material, lighting, setting and camera. Never invent weather, props, gender traits or locations.
-Use immutable traits only for present characters. Take outfit and action from the current scene.
-For 3 or 4 characters, tags describe shared scene, lighting, background and count. Put each character's individual tags, starting with 1girl or 1boy, in zones left to right, one string per character. Otherwise zones is empty.
-Output valid JSON only. No Chinese, markdown or commentary.`;
+export interface TranslationInput {
+  sceneZh: string;
+  mode: "chat_only" | "group_chat";
+  speaker?: { name: string; appearance?: string };
+  otherPersonas?: Array<{ name: string; appearance?: string }>;
+  previousScene?: string;
+  previousLocation?: string;
+  stillNude?: boolean;
+  strictEnglishRetry?: boolean;
+}
 
-export function sanitizeTags(raw: string, count: number) {
-  const parts = raw.replace(/[，、\n]/g, ",").replace(/[^\x20-\x7e]/g, " ").replace(/["`*#{}\[\]]/g, "")
-    .split(",").map(s => s.replace(/\s+/g, " ").replace(/^[ .;-]+|[ .;-]+$/g, "")).filter(Boolean);
+export interface DirectorTranslationInput extends TranslationInput {
+  userMessage?: string;
+  explicitDrawRequest?: boolean;
+}
+
+const slotTranslationRules = `Fill ONLY the fixed JSON slots for THIS TURN'S single frozen visual moment (tableau), NOT a sequence of past events.
+First-person "我" depicts Speaker. Focus strictly on the NEW action, posture and location in UserMessage and AssistantReply (or Scene).
+people_count is the integer number of visible people. Set male_presence="partial_pov" when the user's hands, arms, hips, or body are partially in frame during physical/sexual interaction (do NOT add an extra full person); use "none" for solo portraits; use "full_body" only if a second full person is explicitly visible.
+Fill each English tag slot concisely with comma-separated Danbooru tags using spaces between words (max 5 tags per slot, ZERO Chinese, ZERO repetition, ZERO category prefixes):
+- clothing: ONLY what Speaker is wearing right now (or nude/topless/undressed state).
+- action: ONLY THIS TURN'S single core pose/act (repeat 2-3 close Danbooru synonyms of that SAME single act; NEVER mix unrelated acts). For consenting adult explicit acts, be 100% literal and direct, never soften or euphemize.
+- expression: REQUIRED. Concrete Danbooru facial expression, gaze direction, eye state, mouth state, and blush/sweat/tears/saliva ONLY (avoid abstract words like glowing/intense).
+- background: REQUIRED. Exact room/location, furniture, water/tiles/bed/props, and lighting.
+framing: choose "close_up" (face/intimate focal point), "medium" (upper body + action), "full_body" (full posture/room), or "landscape" (wide multi-person).
+Never invent unstated clothes, props, weather, locations, or extra people. Output ONLY valid JSON, no markdown or commentary.`;
+
+const groupTranslationRules = `people_count is the integer number of people whose bodies are visible in frame. First-person "我" depicts Speaker.
+Start tags with the Danbooru count tag (1girl, 1boy, etc.). Never use solo when people_count > 1.
+Translate EVERY visual trait in SpeakerAppearance (always attaching colors directly to hair and eyes, keeping hair, eyes and face visible in frame) and EVERY concrete visual detail in the supplied text into concise comma-separated English Danbooru tags using spaces between words (never hyphen-joined slugs). Include OtherCharacters' appearances only for those visibly present.
+Only when people_count is 3 or 4, put count and shared details in tags and individual traits in zones, one comma-separated English Danbooru tag string per visible person from left to right, each starting with 1girl or 1boy. Otherwise zones MUST be [] and all details go in tags.
+Never write category labels or meta prefixes in tags. Skip non-visual dialogue. Never invent unstated clothes, props, weather or locations.
+Output ONLY valid JSON. Use pure ASCII English with ZERO Chinese characters in tag strings. No markdown or commentary.`;
+
+const directorRules = `Default to should_draw=false for ordinary Q&A, greetings and brief replies without concrete visual details.
+Set should_draw=true only if ExplicitDrawRequest is true, UserMessage asks to draw, see, change outfit or angle, or AssistantReply vividly describes physical posture, clothing, expression or surroundings.
+If UserMessage says not to draw, always decline to draw. When declining, output ONLY {"should_draw": false}.
+When drawing, write scene_zh (20-45 Chinese chars) summarizing ONLY THIS TURN'S NEW action, pose and location from UserMessage and AssistantReply.`;
+
+function systemPrompt(director: boolean, regional: boolean) {
+  const decision = director
+    ? '"should_draw": <bool>, "scene_zh": "<20-45 char Chinese summary of THIS turn only>", "style": "auto"|"day"|"night"|"glossy"|"dramatic", '
+    : "";
+  if (regional) {
+    return [
+      director ? directorRules : "Convert Scene into a single JSON object:",
+      `{${decision}"people_count": <int>, "framing": "portrait"|"landscape", "tags": "<comma-separated English Danbooru tags>", "zones": []}`,
+      groupTranslationRules,
+    ].join("\n");
+  }
+  const optionalSceneZh = director ? "" : '"scene_zh": "<20-45 char Chinese summary>", ';
+  return [
+    director ? directorRules : "Convert Scene into a single JSON object with fixed slots:",
+    `{${decision}${optionalSceneZh}"people_count": <int>, "framing": "close_up"|"medium"|"full_body"|"landscape", "male_presence": "none"|"partial_pov"|"full_body", "clothing": "<max 5 English tags>", "action": "<3-5 English tags>", "expression": "<3-5 English tags>", "background": "<3-5 English tags>"}`,
+    slotTranslationRules,
+  ].join("\n");
+}
+
+export const translationPrompt = systemPrompt(false, false);
+const groupTranslationPrompt = systemPrompt(false, true);
+
+type TranslationMessages = Array<{ role: "system" | "user"; content: string }>;
+
+function translationMessages(input: DirectorTranslationInput, director: boolean): TranslationMessages {
+  const { speaker, otherPersonas = [], sceneZh } = input;
+  const castSize = (speaker ? 1 : 0) + otherPersonas.length;
+  const regional = input.mode === "group_chat" && castSize >= 3;
+  let system = regional ? groupTranslationPrompt : translationPrompt;
+  if (director) system = systemPrompt(true, regional);
+  if (input.previousLocation?.trim() || input.stillNude) {
+    system += "\nUse PreviousLocation/StillNude ONLY if the current text does not specify a new location or putting clothes back on. Action, pose, expression and scene_zh MUST come 100% from THIS turn.";
+  }
+  if (input.strictEnglishRetry) {
+    system += "\nYour previous output contained Chinese or empty slots. Fill every slot (clothing, action, expression, background) with concise pure ASCII English tags.";
+  }
+  const others = otherPersonas.map(p => p.appearance ? `${p.name}(${p.appearance})` : p.name).join("; ");
+  const content = [
+    speaker && "Speaker: " + speaker.name,
+    speaker?.appearance && "SpeakerAppearance: " + speaker.appearance,
+    others && "OtherCharacters: " + others,
+    input.previousLocation?.trim() && "PreviousLocation: " + input.previousLocation.trim(),
+    input.stillNude && "StillNude: true",
+    director && input.explicitDrawRequest && "ExplicitDrawRequest: true",
+    input.userMessage?.trim() && "UserMessage: " + input.userMessage.trim(),
+    (director ? "AssistantReply: " : "Scene: ") + sceneZh,
+  ].filter(Boolean).join("\n");
+  return [{ role: "system", content: system }, { role: "user", content }];
+}
+
+export function buildTranslationMessages(input: TranslationInput): TranslationMessages {
+  return translationMessages(input, false);
+}
+
+export function buildDirectorTranslationMessages(input: DirectorTranslationInput): TranslationMessages {
+  return translationMessages(input, true);
+}
+
+export function containsCjk(text: string): boolean {
+  return /\p{Script=Han}/u.test(text);
+}
+
+const tagPrefix = /^(?:hair color|eye color|hairstyle|fabric|pose|expression|setting|lighting|body proportions|age|framing)\b[ :=-]*/i;
+
+const keepHyphen = /^(?:close-up|t-shirt|v-neck|off-shoulder|semi-realistic|cross-laced|wine-red|blue-green|blue-grey|red-brown)$/i;
+
+export function sanitizeTags(raw: string, count: number, sceneZh = "") {
+  const allowCamera = /(?:相机|照相机|摄影机|摄像机|单反|拍立得)/.test(sceneZh);
+  const parts = raw.replace(/[，、\n]/g, ",").replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[^\x20-\x7e]/g, " ").replace(/["`*#{}\[\]]/g, "")
+    .replace(/\b(\d+(?:girls?|boys?))\s+(?=\d+(?:girls?|boys?)\b)/gi, "$1,")
+    .split(",").map(s => {
+      const clean = s.replace(/\s+/g, " ").replace(/^[ .;-]+|[ .;-]+$/g, "").replace(tagPrefix, "");
+      if (!clean.includes("-") || keepHyphen.test(clean)) return clean;
+      if (!clean.includes(" ")) return clean.replace(/-/g, " ").replace(/\s+/g, " ").trim();
+      return clean.split(" ").map(w => w.split("-").length >= 3 && !keepHyphen.test(w) ? w.replace(/-/g, " ") : w).join(" ");
+    })
+    .filter(tag => tag && (allowCamera || !/\bcamera\b/i.test(tag)));
   const joined = parts.join(", ").toLowerCase().replaceAll("_", " ");
+  const closeExplicit = /\b(?:fellatio|oral|paizuri|handjob|titfuck|tongue|ahegao|blowjob|deepthroat|licking)\b/.test(joined);
+  const hasLowerBody = !closeExplicit
+    && /\b(?:long legs?|thin legs?|legs?|thighs?|bare ?feet|barefoot|kneeling|standing|full body|crossed legs|heels|shoes|floor)\b/.test(joined)
+    && !/(?:脸部特写|面部特写|眼神特写|唇部特写)/.test(sceneZh);
   const multi = count > 1 || /\b(?:[2-9]\d*\s*(?:girls?|boys?|people|persons?|women|men)|multiple (?:girls|boys|people)|crowd|couple|duo|group)\b/.test(joined)
     || (/\b\d*girls?\b/.test(joined) && /\b\d*boys?\b/.test(joined));
-  const seen = new Set(["masterpiece", "best quality", "amazing quality", "s1_dram"]);
+  const seen = new Set([
+    "masterpiece", "best quality", "amazing quality", "s1_dram",
+    "text", "english text", "chinese text", "japanese text", "speech bubble", "subtitle", "dialogue", "comic", "caption", "watermark",
+  ]);
   if (multi) for (const tag of ["solo", "alone", "1person"]) seen.add(tag);
-  return parts.filter(tag => {
+  const normalized = hasLowerBody
+    ? parts.map(tag => /^close[- ]?up$/i.test(tag) ? "cowboy shot" : tag)
+    : parts;
+  return normalized.filter(tag => {
     const key = tag.toLowerCase();
     if (seen.has(key)) return false;
     seen.add(key);
@@ -58,28 +175,507 @@ function canvas(count: number, wide: boolean, full: boolean) {
   return { width: 832, height: 1216, scale: 0 };
 }
 
-export function planImage(raw: string, sceneZh: string, hint: LocalImageSettings["defaultStyle"]) {
+function inferCount(source: string, fallback: number) {
+  if (/\b4(?:girls|boys)\b/i.test(source)) return 4;
+  if (/\b3(?:girls|boys)\b/i.test(source)) return 3;
+  const girl = /\b1girl\b/i.test(source);
+  const boy = /\b1boy\b/i.test(source);
+  if (/\b2(?:girls|boys)\b/i.test(source) || (girl && boy)) return 2;
+  return girl || boy ? 1 : fallback;
+}
+
+const subjectCount = /\b(?:[1-9]\d*\s*(?:girls?|boys?|people|persons?|women|men)|multiple\s+(?:girls|boys|people)|couple|duo|group)\b/i;
+
+interface PlanOptions {
+  expectedSolo?: boolean;
+  speakerAppearance?: string;
+  userMessage?: string;
+  sourceText?: string;
+  previousScene?: string;
+  previousLocation?: string;
+  stillNude?: boolean;
+  allowExplicitSkinMode?: boolean;
+}
+
+const hairColorAnchors: ReadonlyArray<{ cn: RegExp; tags: readonly string[]; match: RegExp; bare: RegExp }> = [
+  { cn: /(?:酒红|暗红|深红|绛红|勃艮第)/, tags: ["dark red hair", "red hair"], match: /\b(?:dark red|wine[- ]?red|burgundy|crimson|red)\s+hair\b/i, bare: /^(?:wine[- ]?red|burgundy|crimson|dark red|red)$/i },
+  { cn: /(?:绯红|朱红|赤红|火红|红)/, tags: ["red hair"], match: /\b(?:red|crimson|scarlet)\s+hair\b/i, bare: /^(?:crimson|scarlet|red)$/i },
+  { cn: /(?:银白|银)/, tags: ["silver hair"], match: /\b(?:silver|white)\s+hair\b/i, bare: /^silver$/i },
+  { cn: /(?:雪白|纯白|白)/, tags: ["white hair"], match: /\b(?:white|silver)\s+hair\b/i, bare: /^white$/i },
+  { cn: /(?:乌黑|墨黑|漆黑|黑)/, tags: ["black hair"], match: /\bblack\s+hair\b/i, bare: /^black$/i },
+  { cn: /(?:淡金|浅金|金黄|金)/, tags: ["blonde hair"], match: /\b(?:blonde|blond|golden)\s+hair\b/i, bare: /^(?:blonde|blond|golden|gold)$/i },
+  { cn: /(?:樱粉|桃粉|浅粉|粉红|粉)/, tags: ["pink hair"], match: /\bpink\s+hair\b/i, bare: /^pink$/i },
+  { cn: /(?:深蓝|冰蓝|浅蓝|湛蓝|宝蓝|蓝)/, tags: ["blue hair"], match: /\b(?:dark |light |pale )?blue\s+hair\b/i, bare: /^(?:dark |light )?blue$/i },
+  { cn: /(?:淡紫|深紫|浅紫|紫)/, tags: ["purple hair"], match: /\b(?:purple|violet|lavender)\s+hair\b/i, bare: /^(?:purple|violet|lavender)$/i },
+  { cn: /(?:深棕|浅棕|栗色|茶色|咖啡色|棕|褐)/, tags: ["brown hair"], match: /\b(?:brown|brunette|chestnut)\s+hair\b/i, bare: /^(?:brown|chestnut)$/i },
+  { cn: /(?:翠绿|墨绿|浅绿|深绿|绿)/, tags: ["green hair"], match: /\b(?:green|emerald)\s+hair\b/i, bare: /^(?:green|emerald)$/i },
+  { cn: /(?:银灰|浅灰|深灰|灰)/, tags: ["grey hair"], match: /\b(?:grey|gray)\s+hair\b/i, bare: /^(?:grey|gray)$/i },
+];
+
+const eyeColorAnchors: ReadonlyArray<{ cn: RegExp; tag: string; match: RegExp }> = [
+  { cn: /琥珀/, tag: "amber eyes", match: /\b(?:amber|golden|yellow)\s+eyes\b/i },
+  { cn: /(?:绯红|赤|血红|红)/, tag: "red eyes", match: /\b(?:red|crimson)\s+eyes\b/i },
+  { cn: /(?:宝石蓝|湛蓝|冰蓝|深蓝|浅蓝|蓝)/, tag: "blue eyes", match: /\b(?:blue|sapphire|aqua|cyan)\s+eyes\b/i },
+  { cn: /(?:翡翠|碧绿|翠绿|绿)/, tag: "green eyes", match: /\b(?:green|emerald)\s+eyes\b/i },
+  { cn: /(?:淡金|金)/, tag: "golden eyes", match: /\b(?:golden|gold|yellow|amber)\s+eyes\b/i },
+  { cn: /(?:淡紫|紫)/, tag: "purple eyes", match: /\b(?:purple|violet)\s+eyes\b/i },
+  { cn: /(?:乌黑|漆黑|黑)/, tag: "black eyes", match: /\bblack\s+eyes\b/i },
+  { cn: /(?:棕|褐|茶)/, tag: "brown eyes", match: /\bbrown\s+eyes\b/i },
+  { cn: /(?:灰|银)/, tag: "grey eyes", match: /\b(?:grey|gray|silver)\s+eyes\b/i },
+];
+
+function extractAppearanceAnchors(appearance: string) {
+  const clauses = appearance.split(/[，,、。；;\n]+/).map(c => c.trim()).filter(Boolean);
+  let hair: (typeof hairColorAnchors)[number] | undefined;
+  let eye: (typeof eyeColorAnchors)[number] | undefined;
+  for (const clause of clauses) {
+    if (!hair && /(?:发|马尾|丸子头|刘海|辫)/.test(clause)) {
+      hair = hairColorAnchors.find(rule => rule.cn.test(clause));
+    }
+    if (!eye && /(?:眼|瞳|眸)/.test(clause)) {
+      eye = eyeColorAnchors.find(rule => rule.cn.test(clause));
+    }
+  }
+  return { hair, eye };
+}
+
+function buildLockedAppearanceTags(appearance: string, maturePortrait: boolean): string[] {
+  const tags: string[] = [];
+  const add = (...items: string[]) => {
+    for (const item of items) if (!tags.includes(item)) tags.push(item);
+  };
+  if (maturePortrait) add("mature female", "tall adult woman", "refined mature face");
+  else if (/成年/.test(appearance)) add("mature female");
+  const { hair, eye } = extractAppearanceAnchors(appearance);
+  if (hair) add(...hair.tags);
+  if (/松散低盘发|低盘发/.test(appearance)) add("long hair", "loose low bun");
+  else if (/波波头/.test(appearance)) add("short hair", "bob cut");
+  else if (/高马尾/.test(appearance)) add("high ponytail");
+  else if (/低马尾/.test(appearance)) add("low ponytail");
+  else if (/双马尾/.test(appearance)) add("twintails");
+  else if (/马尾/.test(appearance)) add("ponytail");
+  else if (/丸子头/.test(appearance)) add("hair bun");
+  else if (/黑长直|长直发/.test(appearance)) add("long straight hair");
+  else if (/卷发/.test(appearance)) add("wavy hair");
+  else if (/长发/.test(appearance)) add("long hair");
+  else if (/短发/.test(appearance)) add("short hair");
+  if (/刘海/.test(appearance)) add("bangs");
+  if (eye) add(eye.tag);
+  if (/眼下小?痣|泪痣/.test(appearance)) add("mole under eye");
+  if (/红山茶花发夹/.test(appearance)) add("red camellia hairclip");
+  if (/巨乳|丰满|爆乳/.test(appearance)) add("large breasts");
+  else if (/平胸/.test(appearance)) add("flat chest");
+  if (/细腰|纤腰/.test(appearance)) add("narrow waist");
+  if (/细长腿|长腿/.test(appearance)) add("long slender legs");
+  if (/高挑/.test(appearance)) add("tall", "slender");
+  return tags;
+}
+
+interface ExplicitActRule {
+  id: string;
+  pattern: RegExp;
+  tags: readonly string[];
+  conflicts: RegExp;
+}
+
+const primaryExplicitActs: readonly ExplicitActRule[] = [
+  {
+    id: "cowgirl",
+    pattern: /(?:骑乘|女上位|跨坐.{0,14}(?:插|进|套弄|起伏|动))/,
+    tags: ["cowgirl position", "straddling", "sex", "vaginal", "vaginal penetration", "penis inserted", "thrusting"],
+    conflicts: /\b(?:fellatio|oral|deepthroat|sucking|paizuri|titfuck|handjob|footjob|doggystyle)\b/i,
+  },
+  {
+    id: "doggystyle",
+    pattern: /(?:后入|从背后.{0,14}(?:插|进|操|顶|撞)|趴着.{0,14}(?:插|进|操))/,
+    tags: ["doggystyle", "from behind", "sex", "vaginal", "vaginal penetration", "penis inserted", "thrusting"],
+    conflicts: /\b(?:fellatio|oral|deepthroat|sucking|paizuri|titfuck|handjob|footjob|cowgirl position)\b/i,
+  },
+  {
+    id: "vaginal",
+    pattern: /(?:按在|压在|抬起.{0,8}腿|分开.{0,8}腿|狠狠地?|用力).{0,18}(?:插进|操进|干进|顶进|挺进|填满)|(?:插进去|插进来|操进来|抽插|贯入|贯穿|被你填满)/,
+    tags: ["sex", "vaginal", "vaginal penetration", "penis inserted", "thrusting"],
+    conflicts: /\b(?:fellatio|oral|deepthroat|sucking|paizuri|titfuck|handjob|footjob|cowgirl position|doggystyle)\b/i,
+  },
+  {
+    id: "fellatio",
+    pattern: /(?:口交|深喉|口活|整根.{0,6}吃|用嘴.{0,8}(?:帮|吃|含|吸|伺候)|含住(?:你的)?(?:肉棒|阴茎|下身|分身|顶端|那里)|塞进.{0,4}口中|一口咬住.{0,8}顶端)/,
+    tags: ["fellatio", "oral", "deepthroat", "penis in mouth", "sucking"],
+    conflicts: /\b(?:vaginal|vaginal penetration|cowgirl position|doggystyle|paizuri|titfuck|handjob|footjob)\b/i,
+  },
+  {
+    id: "paizuri",
+    pattern: /(?:乳交|胸推|用胸夹)/,
+    tags: ["paizuri", "titfuck", "penis between breasts"],
+    conflicts: /\b(?:fellatio|oral|vaginal|vaginal penetration|cowgirl position|doggystyle|handjob|footjob)\b/i,
+  },
+  {
+    id: "handjob",
+    pattern: /(?:手交|打飞机|撸动|握住(?:你的)?(?:肉棒|阴茎|分身))/,
+    tags: ["handjob", "holding penis", "stroking penis"],
+    conflicts: /\b(?:fellatio|oral|vaginal|vaginal penetration|cowgirl position|doggystyle|paizuri|footjob)\b/i,
+  },
+  {
+    id: "footjob",
+    pattern: /(?:足交|用脚(?:夹|踩).{0,8}(?:肉棒|阴茎|下身))/,
+    tags: ["footjob", "feet on penis"],
+    conflicts: /\b(?:fellatio|oral|vaginal|vaginal penetration|cowgirl position|doggystyle|paizuri|handjob)\b/i,
+  },
+];
+
+const secondaryExplicitModifiers: ReadonlyArray<[RegExp, readonly string[]]> = [
+  [/(?:全裸|赤裸|脱光|一丝不挂|光着身子|扯下.{0,12}(?:睡袍|睡衣|家居服|裙子|衣服))/, ["nude", "nipples"]],
+  [/(?:精液|射出来|颜射|口爆|内射)/, ["cum"]],
+  [/(?:按住|摁住|扣住).{0,8}(?:头|后脑)/, ["head grab"]],
+  [/(?:掌印|巴掌印|红印)/, ["slap mark", "red mark"]],
+  [/(?:项圈|链子)/, ["collar", "leash"]],
+];
+
+const expressionRules: ReadonlyArray<{ cn: RegExp; tags: readonly string[]; match: RegExp }> = [
+  { cn: /(?:眼神迷离|迷离|失神|涣散|朦胧)/, tags: ["half-closed eyes", "hazy eyes", "bedroom eyes"], match: /\b(?:half-closed eyes|hazy eyes|bedroom eyes)\b/i },
+  { cn: /(?:狂热|渴望|贪婪|占有欲|淫荡|情欲|痴迷)/, tags: ["aroused", "lustful", "bedroom eyes"], match: /\b(?:aroused|lustful|bedroom eyes)\b/i },
+  { cn: /(?:挑衅|坏笑|冷笑|魅笑|妖冶|勾唇|淫邪的笑)/, tags: ["seductive smile", "smirk"], match: /\b(?:seductive smile|smirk)\b/i },
+  { cn: /(?:满足的笑|满足又.{0,3}笑|微笑|浅笑)/, tags: ["seductive smile"], match: /\b(?:smile|smirk)\b/i },
+  { cn: /(?:轻舔|舔过|舔着).{0,6}(?:嘴唇|下唇|唇)|吐.{0,3}舌/, tags: ["licking lips", "tongue out"], match: /\b(?:licking lips|tongue out)\b/i },
+  { cn: /(?:张开嘴|微张|呻吟|娇喘|喘息|呼吸急促|滚烫)/, tags: ["open mouth", "parted lips", "heavy breathing"], match: /\b(?:open mouth|parted lips)\b/i },
+  { cn: /(?:咬唇|咬着.{0,4}唇)/, tags: ["biting lip"], match: /\bbiting lip\b/i },
+  { cn: /(?:脸红|红晕|潮红|泛红)/, tags: ["blush", "heavy blush", "flushed face"], match: /\b(?:blush|heavy blush|flushed)\b/i },
+  { cn: /(?:眼泪|泪光|泪水|湿润的眼|眼眶湿润|哭)/, tags: ["tears", "watery eyes"], match: /\b(?:tears|watery eyes)\b/i },
+  { cn: /(?:仰起头|仰着头|仰头|抬头)/, tags: ["head tilted back", "looking up"], match: /\b(?:head tilted back|looking up)\b/i },
+  { cn: /(?:死死盯着你|盯着你|看着你|注视着你|仰望着你|望着你)/, tags: ["looking at viewer"], match: /\blooking at viewer\b/i },
+  { cn: /(?:高潮|失控|翻白眼|脑子空白)/, tags: ["ahegao", "rolling eyes", "open mouth", "saliva", "heavy blush"], match: /\bahegao\b/i },
+  { cn: /(?:汗水|汗珠|香汗|出汗)/, tags: ["sweat"], match: /\bsweat\b/i },
+  { cn: /(?:口水|津液|唾液)/, tags: ["saliva"], match: /\bsaliva\b/i },
+];
+
+const abstractExpressionNoise = /^(?:glowing|intense|breathy|eager|desperate|glancing|expressive|sensual|erotic|sexual|intimate|dynamic)$/i;
+const phantomClothingWhenNude = /\b(?:dress|gown|robe|bathrobe|bathing suit|swimsuit|bikini|lingerie|underwear|panties|bra|shirt|sweater|skirt|uniform|jacket|coat|suit|jeans|pants|shorts|apron|home wear|sleepwear|pajamas|high waist|tight fit|smooth silk|silk)\b|^(?:red|wine[- ]?red|blue|black|white|open|loose)$/i;
+
+function extractExpressionTags(text: string, existing: readonly string[]): string[] {
+  const joined = existing.join(", ");
+  const out: string[] = [];
+  const seen = new Set(existing.map(t => t.toLowerCase()));
+  for (const rule of expressionRules) {
+    if (!rule.cn.test(text) || rule.match.test(joined)) continue;
+    for (const tag of rule.tags) {
+      const key = tag.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
+const locationRules: ReadonlyArray<{ cn: RegExp; tags: readonly string[]; match: RegExp }> = [
+  { cn: /浴缸/, tags: ["bathtub", "warm bath water", "wet ceramic tiles", "steam", "bathroom"], match: /\bbathroom\b/i },
+  { cn: /浴室|淋浴/, tags: ["bathroom", "wet ceramic tiles", "steam"], match: /\bbathroom\b/i },
+  { cn: /床上|大床|被窝|床单|卧室/, tags: ["bedroom", "bed", "rumpled sheets"], match: /\b(?:bed|bedroom|sheets)\b/i },
+  { cn: /沙发/, tags: ["sofa", "living room"], match: /\b(?:sofa|couch)\b/i },
+  { cn: /落地窗/, tags: ["floor to ceiling window"], match: /\bwindow\b/i },
+  { cn: /瑜伽垫/, tags: ["yoga mat", "indoor floor"], match: /\byoga mat\b/i },
+  { cn: /雨夜|细雨|窗外.{0,6}雨/, tags: ["rainy window", "night"], match: /\b(?:rain|rainy window)\b/i },
+];
+
+export function extractLocationHint(text: string): string | undefined {
+  if (/浴缸/.test(text)) return "浴室浴缸";
+  if (/浴室|淋浴/.test(text)) return "浴室";
+  if (/床上|大床|卧室|床单/.test(text)) return "卧室床边";
+  if (/沙发/.test(text)) return "客厅沙发";
+  if (/阳台|露台/.test(text)) return "露台";
+  if (/瑜伽垫/.test(text)) return "室内瑜伽垫";
+  return undefined;
+}
+
+export const dressedCueRe = /(?:穿上|换上|披上|套上|穿着|身着|连衣裙|长裙|睡袍|睡裙|毛衣|衬衫|礼服|家居服|制服)/;
+export const undressedCueRe = /(?:全裸|赤裸|脱光|一丝不挂|光着身子|扯下.{0,12}(?:睡袍|睡衣|家居服|裙子|衣服)|\bnude\b|\bundressed\b)/i;
+
+function readSlotString(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.every(v => typeof v === "string")) return value.join(", ");
+  return "";
+}
+
+function dropRepetitivePrefixSpam(parts: string[]): string[] {
+  const prefixCounts = new Map<string, number>();
+  return parts.filter(tag => {
+    const first = tag.toLowerCase().split(" ")[0] ?? "";
+    if (!first || tag.indexOf(" ") < 0 || /^(?:1girl|1boy|dark|light|long|short|large|small|wet|warm|soft)$/.test(first)) return true;
+    const count = (prefixCounts.get(first) ?? 0) + 1;
+    prefixCounts.set(first, count);
+    return count <= 2;
+  });
+}
+
+function cleanSlotTags(raw: string, count: number, sceneZh: string, maxItems: number): string[] {
+  if (!raw.trim()) return [];
+  const cleaned = sanitizeTags(raw, count, sceneZh);
+  if (!cleaned) return [];
+  return dropRepetitivePrefixSpam(cleaned.split(", ")).slice(0, maxItems);
+}
+
+function parseTranslation(raw: string): Record<string, unknown> {
   const json = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").match(/\{[\s\S]*\}/)?.[0];
   if (!json) throw new Error("Missing translation.");
-  const { char_count: count, tags: source, framing, zones: regions } = JSON.parse(json);
-  if (!Number.isSafeInteger(count) || count < 0 || typeof source !== "string") throw new Error("Invalid translation.");
-  const tags = sanitizeTags(source, count);
-  if (!tags) throw new Error("Empty translation.");
+  return JSON.parse(json);
+}
+
+export function planDirectorImage(raw: string, fallbackSceneZh: string, defaultStyle: LocalImageSettings["defaultStyle"],
+  options?: PlanOptions & { explicitDrawRequest?: boolean }) {
+  const parsed = parseTranslation(raw);
+  if (parsed.should_draw === false && !options?.explicitDrawRequest) return { shouldDraw: false as const };
+  const sceneZh = (typeof parsed.scene_zh === "string" && parsed.scene_zh.trim()) || fallbackSceneZh.slice(0, 120);
+  const style = typeof parsed.style === "string" && /^(day|night|glossy|dramatic|raw)$/.test(parsed.style)
+    ? "wai_" + parsed.style : parsed.style;
+  const hint = isImageStyle(style) && style !== "auto" ? style : defaultStyle;
+  return {
+    shouldDraw: true as const, sceneZh,
+    ...planTranslation(parsed, sceneZh, hint, { ...options, sourceText: fallbackSceneZh, allowExplicitSkinMode: defaultStyle === "auto" }),
+  };
+}
+
+export function planImage(raw: string, sceneZh: string, hint: LocalImageSettings["defaultStyle"], options?: PlanOptions) {
+  const parsed = parseTranslation(raw);
+  const resolvedSceneZh = (typeof parsed.scene_zh === "string" && parsed.scene_zh.trim()) || sceneZh;
+  const plan = planTranslation(parsed, resolvedSceneZh, hint, options);
+  if (!plan.tags && !plan.hadCjkLeakage) throw new Error("Empty translation.");
+  return { ...plan, parsedSceneZh: typeof parsed.scene_zh === "string" && parsed.scene_zh.trim() ? parsed.scene_zh.trim() : undefined };
+}
+
+function joinUniqueTags(...groups: string[][]): string {
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const group of groups) {
+    for (const tag of group) {
+      const key = tag.toLowerCase();
+      if (!tag || seen.has(key)) continue;
+      seen.add(key);
+      tags.push(tag);
+    }
+  }
+  return tags.join(", ");
+}
+
+function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint: LocalImageSettings["defaultStyle"],
+  options?: PlanOptions) {
+  const rawCount = parsed.people_count ?? parsed.char_count;
+  const { tags: rawTags, framing, zones: regions, male_presence: rawMalePresence } = parsed;
+  const slotClothing = readSlotString(parsed.clothing);
+  const slotAction = readSlotString(parsed.action);
+  const slotExpression = readSlotString(parsed.expression);
+  const slotBackground = readSlotString(parsed.background);
+  const isSlotFormat = rawTags === undefined && Boolean(slotClothing || slotAction || slotExpression || slotBackground);
+  const flatSource = Array.isArray(rawTags) && rawTags.every(t => typeof t === "string") ? rawTags.join(", ") : rawTags;
+  if (typeof rawCount !== "number" || !Number.isSafeInteger(rawCount) || rawCount < 0
+    || (!isSlotFormat && typeof flatSource !== "string")) {
+    throw new Error("Invalid translation.");
+  }
+  const combinedRawSource = isSlotFormat
+    ? [slotClothing, slotAction, slotExpression, slotBackground].filter(Boolean).join(", ")
+    : (flatSource as string);
+  let count = rawCount > 6 ? inferCount(combinedRawSource, options?.expectedSolo ? 1 : Math.min(rawCount, 4)) : rawCount;
+  const hadCjkLeakage = containsCjk(combinedRawSource) || (Array.isArray(regions) && regions.some(z => typeof z === "string" && containsCjk(z)));
+  const turnText = [options?.userMessage, options?.sourceText].filter(Boolean).join(" ") || sceneZh;
+  const context = [turnText, sceneZh].filter(Boolean).join(" ");
+  const appearanceText = (options?.speakerAppearance ?? "") + " " + sceneZh;
+  const maturePortrait = /(?:成熟|御姐|熟女|人妻)/.test(appearanceText) && !/(?:少女|萝莉|幼女|小女孩|儿童)/.test(appearanceText);
+  const framingNorm = typeof framing === "string" ? framing.toLowerCase().replace("-", "_") : "";
+  const malePresence = typeof rawMalePresence === "string" ? rawMalePresence.toLowerCase() : "";
+
+  // Match AT MOST ONE primary explicit act strictly from THIS turn (UserMessage takes priority over AssistantReply).
+  const matchedPrimaryAct = primaryExplicitActs.find(rule => options?.userMessage && rule.pattern.test(options.userMessage))
+    ?? primaryExplicitActs.find(rule => rule.pattern.test(turnText));
+  const isPartialMale = malePresence === "partial_pov" || Boolean(matchedPrimaryAct && options?.expectedSolo);
+  const carryNude = (options?.stillNude || Boolean(options?.previousScene && undressedCueRe.test(options.previousScene)) || undressedCueRe.test(turnText))
+    && !dressedCueRe.test(turnText);
+
+  let tags = "";
+  let rawTagCount = 0;
+  let faceExpressionTags: string[] = [];
+  let lockedFaceTraits: string[] = [];
+
+  if (isSlotFormat) {
+    let clothingParts = cleanSlotTags(slotClothing, count, sceneZh, 5);
+    if (carryNude) clothingParts = clothingParts.filter(t => !phantomClothingWhenNude.test(t));
+    const actionParts = cleanSlotTags(slotAction, count, sceneZh, 6);
+    const rawExprParts = cleanSlotTags(slotExpression, count, sceneZh, 6);
+    const backgroundParts = cleanSlotTags(slotBackground, count, sceneZh, 6);
+    rawTagCount = clothingParts.length + actionParts.length + rawExprParts.length + backgroundParts.length;
+    const cleanedExprParts = rawExprParts.filter(t => !abstractExpressionNoise.test(t));
+    const anchoredExprParts = extractExpressionTags(turnText, cleanedExprParts);
+    faceExpressionTags = [...cleanedExprParts, ...anchoredExprParts].slice(0, 8);
+    const lockedAppearance = options?.speakerAppearance && (count <= 1 || isPartialMale)
+      ? buildLockedAppearanceTags(options.speakerAppearance, maturePortrait)
+      : (maturePortrait ? ["mature female", "tall adult woman", "refined mature face"] : []);
+    lockedFaceTraits = lockedAppearance.filter(t => !/\b(?:breasts|chest|waist|legs)\b/i.test(t));
+    const subjectTags = isPartialMale ? ["1girl", "1boy"] : (count <= 1 ? ["1girl"] : [`${count}people`]);
+    const framingTag = framingNorm === "close_up" ? ["close-up"]
+      : framingNorm === "medium" ? ["cowboy shot"]
+      : framingNorm === "full_body" ? ["full body"]
+      : framingNorm === "landscape" ? ["wide shot"]
+      : [];
+    // Keep facial expression next to character identity for CLIP and FaceDetailer.
+    tags = joinUniqueTags(subjectTags, lockedAppearance, faceExpressionTags, clothingParts, actionParts, backgroundParts, framingTag);
+  } else {
+    tags = sanitizeTags(flatSource as string, count, sceneZh);
+    if (tags) tags = dropRepetitivePrefixSpam(tags.split(", ")).join(", ");
+    rawTagCount = tags ? tags.split(",").filter(Boolean).length : 0;
+  }
+
+  if (tags) {
+    let parts = tags.split(", ");
+    let matchedExplicit = false;
+    if (matchedPrimaryAct) {
+      matchedExplicit = true;
+      parts = parts.filter(tag => !matchedPrimaryAct.conflicts.test(tag)
+        && !(/^kissing$/i.test(tag) && !/(?:亲吻|接吻|吻住)/.test(turnText)));
+      const lower = new Set(parts.map(p => p.toLowerCase()));
+      for (const add of matchedPrimaryAct.tags) {
+        if (!lower.has(add)) { parts.push(add); lower.add(add); }
+      }
+      if (options?.expectedSolo && !lower.has("1boy")) {
+        parts.splice(parts[0] && /^1girl$/i.test(parts[0]) ? 1 : 0, 0, "1boy");
+        lower.add("1boy");
+      }
+      for (const add of ["penis", "pov", "partial male presence", "faceless male"]) {
+        if (!lower.has(add)) { parts.push(add); lower.add(add); }
+      }
+    }
+    const lower = new Set(parts.map(p => p.toLowerCase()));
+    for (const [pattern, additions] of secondaryExplicitModifiers) {
+      if (!pattern.test(turnText)) continue;
+      matchedExplicit = true;
+      for (const add of additions) {
+        if (!lower.has(add)) { parts.push(add); lower.add(add); }
+      }
+    }
+    if (carryNude) {
+      matchedExplicit = true;
+      for (const add of ["nude", "nipples"]) {
+        if (!lower.has(add)) { parts.push(add); lower.add(add); }
+      }
+    }
+    // Deterministic background fallback from THIS turn's concrete location (or previousLocation if omitted).
+    const locSource = extractLocationHint(turnText) ? turnText : (options?.previousLocation ?? "");
+    if (locSource) {
+      const joinedNow = parts.join(", ");
+      for (const loc of locationRules) {
+        if (loc.cn.test(locSource) && !loc.match.test(joinedNow)) {
+          for (const add of loc.tags) {
+            if (!lower.has(add)) { parts.push(add); lower.add(add); }
+          }
+        }
+      }
+    }
+    if (matchedExplicit || /\b(?:nude|completely nude|naked|topless|bottomless|nipples|pussy|penis|fellatio|paizuri|handjob|footjob|sex|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob)\b/i.test(parts.join(", "))) {
+      if ((options?.expectedSolo || isPartialMale)
+        && /\b(?:penis|fellatio|paizuri|handjob|footjob|sex|vaginal|anal|cowgirl|doggystyle|missionary|blowjob)\b/i.test(parts.join(", "))
+        && !/\b(?:male face|boy face|handsome man|short hair boy|beard|mustache)\b/i.test(parts.join(", "))) {
+        for (const add of ["partial male presence", "faceless male"]) {
+          if (!lower.has(add)) { parts.push(add); lower.add(add); }
+        }
+      }
+      for (const req of ["nsfw", "explicit", "uncensored"]) {
+        if (!lower.has(req)) { parts.push(req); lower.add(req); }
+      }
+    }
+    tags = parts.join(", ");
+  }
+
+  const traits = tags.replaceAll("_", " ");
+  const explicitAct = /\b(?:explicit|nsfw|nude|completely nude|naked|topless|bottomless|nipples|pussy|sex|fellatio|oral|paizuri|handjob|footjob|penis|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob)\b/i.test(traits)
+    || /(?:用嘴|口交|含住|舔|骑乘|后入|插进|高潮|精液|全裸|赤裸|脱掉|脱光)/.test(turnText);
+  const offscreenViewer = options?.expectedSolo === true
+    && !explicitAct
+    && !isPartialMale
+    && (count === 2 || (/\b1girl\b/i.test(traits) && /\b1boy\b/i.test(traits)))
+    && !/(?:两人|二人|情侣|拥抱|抱住|跨坐|亲吻|吻着|按在|压在|牵手|并肩|一起坐|面对面|男人|男子|少年|男性|他把|他伸手|他站|他坐)/.test(context)
+    && /\b(?:1girl|mature female|adult woman|breasts?|bust|cleavage|dress|gown|skirt)\b/i.test(traits)
+    && !/\b(?:boy|beard|mustache|moustache|man|male focus|2girls|2boys)\b/i.test(traits);
+  if (offscreenViewer) {
+    count = 1;
+    tags = tags.split(", ").filter(tag => !/^1boy$/i.test(tag)).join(", ");
+  }
+  if (!isSlotFormat && tags && /(?:成熟|成年|御姐|熟女|人妻)/.test(appearanceText)) {
+    const parts = tags.split(", ").filter(tag => {
+      if (/^(?:loli|child)$/i.test(tag)) return false;
+      if (maturePortrait && /^(?:adult|female|mature|woman)$/i.test(tag)) return false;
+      return true;
+    });
+    const lower = new Set(parts.map(p => p.toLowerCase()));
+    const insertAt = subjectCount.test(parts[0] ?? "") ? 1 : 0;
+    const toInsert: string[] = [];
+    if (!/\b(?:mature female|milf|adult woman)\b/i.test(parts.join(", "))) toInsert.push("mature female");
+    if (maturePortrait) {
+      if (!lower.has("tall adult woman") && !lower.has("adult woman")) toInsert.push("tall adult woman");
+      if (!lower.has("refined mature face") && !lower.has("mature face")) toInsert.push("refined mature face");
+    }
+    if (toInsert.length) parts.splice(insertAt, 0, ...toInsert);
+    tags = parts.join(", ");
+  }
+  const traitsForPov = tags.replaceAll("_", " ");
+  const povPortrait = (options?.expectedSolo === true && (explicitAct || isPartialMale) && framingNorm !== "landscape" && /\bpov\b/i.test(traitsForPov));
+  const isSoloOrPov = count <= 1 || povPortrait || isPartialMale;
+  if (!isSlotFormat && tags && options?.speakerAppearance && isSoloOrPov) {
+    const { hair, eye } = extractAppearanceAnchors(options.speakerAppearance);
+    let parts = tags.split(", ");
+    if (hair && !hair.match.test(tags)) {
+      parts = parts.filter(tag => !hair.bare.test(tag) && !/^(?:(?:dark|light|pale|deep|bright|wine[- ]?)\s*)?(?:red|crimson|scarlet|burgundy|silver|white|black|blonde|blond|golden|pink|blue|purple|violet|lavender|brown|brunette|chestnut|green|emerald|grey|gray|orange)\s+hair$/i.test(tag));
+      const existingLower = new Set(parts.map(p => p.toLowerCase()));
+      const additions = hair.tags.filter(t => !existingLower.has(t));
+      if (additions.length) {
+        const hairIdx = parts.findIndex(p => /\bhair\b|\bponytail\b|\bbun\b|\bbraid\b/i.test(p));
+        const insertAt = hairIdx >= 0 ? hairIdx : (subjectCount.test(parts[0] ?? "") ? 1 : 0);
+        parts.splice(insertAt, 0, ...additions);
+      }
+    }
+    if (eye && !eye.match.test(parts.join(", "))) {
+      parts = parts.filter(tag => !/^(?:(?:dark|light|pale|deep|bright)\s*)?(?:amber|golden|gold|yellow|red|crimson|blue|sapphire|aqua|cyan|green|emerald|purple|violet|black|brown|grey|gray|silver|pink)\s+eyes$/i.test(tag));
+      const insertAt = subjectCount.test(parts[0] ?? "") ? 1 : 0;
+      parts.splice(insertAt, 0, eye.tag);
+    }
+    tags = parts.join(", ");
+  }
+  if (count === 1 && !subjectCount.test(tags) && /\b(?:mature female|breasts?|bust|cleavage|dress|gown|skirt)\b/i.test(tags)
+    && !/\b(?:1boy|boy|man|men|male focus)\b/i.test(tags)) {
+    tags = "1girl, " + tags;
+  }
   const zones = (count === 3 || count === 4) && Array.isArray(regions) && regions.length === count
-    ? regions.map((z: unknown) => typeof z === "string" ? sanitizeTags(z, count) : "") : [];
+    ? regions.map((z: unknown) => typeof z === "string" ? sanitizeTags(z, count, sceneZh) : "") : [];
   const text = (sceneZh + " " + tags).toLowerCase().replaceAll("_", " ");
   const style = hint === "auto" ? autoStyle(text, count) : hint;
-  const wide = framing === "landscape" || text.includes("wide shot");
-  const full = style === "wai_day" || /全身|full body|head to toe|standing/.test(text);
-  return { style, tags, zones: zones.every(Boolean) ? zones : [], count, ...canvas(count, wide, full) };
+  const wide = framingNorm === "landscape" || text.includes("wide shot");
+  const full = framingNorm === "full_body" || (framingNorm !== "close_up" && (style === "wai_day" || /全身|full body|head to toe|standing/.test(text)));
+  const layoutCount = povPortrait || isPartialMale ? 1 : count;
+  const allowSkinMode = options?.allowExplicitSkinMode ?? (hint === "auto");
+  const explicitSkinMode = allowSkinMode && /\b(?:explicit|nude|completely nude|naked|topless|bottomless|nipples|pussy|penis|fellatio|paizuri|handjob|footjob|sex|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob)\b/i.test(tags);
+  const facePrompt = (count <= 1 || isPartialMale) && (lockedFaceTraits.length || faceExpressionTags.length)
+    ? joinUniqueTags(["1girl"], lockedFaceTraits, faceExpressionTags, explicitSkinMode ? ["nsfw"] : [])
+    : undefined;
+  return { style, tags, rawTagCount, zones: zones.every(Boolean) ? zones : [], count, hadCjkLeakage, explicitSkinMode, maturePortrait, facePrompt, ...canvas(layoutCount, !offscreenViewer && !povPortrait && !isPartialMale && wide, !offscreenViewer && !povPortrait && !isPartialMale && full) };
 }
 
 const align = (n: number) => Math.floor(n / 8) * 8;
 type Node = { class_type: string; inputs: Record<string, unknown> };
 
-export function buildImageWorkflow(plan: ReturnType<typeof planImage>, seed: number) {
-  const { width, height, scale, style, zones, tags, count } = plan;
+export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, seed: number) {
+  const { width, height, scale, style, zones, tags, count, explicitSkinMode, maturePortrait, facePrompt } = plan;
   const preset = presets[style];
+  let loras: [string, number][];
+  let suffix: string;
+  if (explicitSkinMode) {
+    const useLight = style === "wai_night" || style === "wai_dramatic" || maturePortrait;
+    loras = useLight ? [[light, maturePortrait ? 0.28 : 0.25], [detail, 0.50]] : [[detail, 0.50]];
+    suffix = useLight ? ", s1_dram" : "";
+  } else if (maturePortrait && style !== "wai_raw") {
+    loras = preset.loras.map(([name, strength]) => [name, name === gothic ? Math.min(strength, 0.25) : strength]);
+    if (!loras.some(([name]) => name === light)) loras.splice(loras.length - 1, 0, [light, 0.30]);
+    suffix = preset.suffix.includes("s1_dram") ? preset.suffix : preset.suffix + ", s1_dram";
+  } else {
+    loras = preset.loras;
+    suffix = preset.suffix;
+  }
+  const negativeText = maturePortrait ? negative + matureNegativeExtra : negative;
   const workflow: Record<string, Node> = {};
   const add = (id: number, class_type: string, inputs: Node["inputs"]) => {
     workflow[id] = { class_type, inputs };
@@ -87,12 +683,12 @@ export function buildImageWorkflow(plan: ReturnType<typeof planImage>, seed: num
   };
   let model = add(4, "CheckpointLoaderSimple", { ckpt_name: "waiNSFWIllustrious_v140.safetensors" });
   let clip = ["4", 1];
-  for (const [i, [lora_name, strength]] of preset.loras.entries()) {
+  for (const [i, [lora_name, strength]] of loras.entries()) {
     model = add(50 + i, "LoraLoader", { model, clip, lora_name, strength_model: strength, strength_clip: strength });
     clip = [model[0], 1];
   }
   const encode = (id: number, text: string) => add(id, "CLIPTextEncode", {
-    clip, text: "masterpiece, best quality, amazing quality, " + text + preset.suffix,
+    clip, text: "masterpiece, best quality, amazing quality, " + text + suffix,
   });
   const global = encode(6, tags);
   let positive = global;
@@ -111,7 +707,7 @@ export function buildImageWorkflow(plan: ReturnType<typeof planImage>, seed: num
   }
   const vae = ["4", 2];
   const sampler = { model, cfg: 5, sampler_name: "euler_ancestral", scheduler: "normal",
-    positive: global, negative: add(7, "CLIPTextEncode", { text: negative, clip }) };
+    positive: global, negative: add(7, "CLIPTextEncode", { text: negativeText, clip }) };
   const latent = add(5, "EmptyLatentImage", { width, height, batch_size: 1 });
   const samples = add(3, "KSampler", { ...sampler, seed, positive, steps: scale ? 18 : 20, denoise: 1, latent_image: latent });
   let image = add(8, "VAEDecode", { samples, vae });
@@ -125,8 +721,9 @@ export function buildImageWorkflow(plan: ReturnType<typeof planImage>, seed: num
     image = add(33, "VAEDecode", { samples: refined, vae });
   } else {
     const bbox_detector = add(20, "UltralyticsDetectorProvider", { model_name: "bbox/face_yolov8m.pt" });
+    const facePositive = facePrompt ? encode(22, facePrompt) : global;
     image = add(21, "FaceDetailer", {
-      ...sampler, image, clip, vae, bbox_detector, guide_size: 384, guide_size_for: true, max_size: 768,
+      ...sampler, positive: facePositive, image, clip, vae, bbox_detector, guide_size: 384, guide_size_for: true, max_size: 768,
       seed: seed + 1, steps: 10, denoise: 0.42, feather: 12, noise_mask: true, force_inpaint: true,
       bbox_threshold: 0.4, bbox_dilation: 16, bbox_crop_factor: 2, sam_detection_hint: "center-1",
       sam_dilation: 0, sam_threshold: 0.93, sam_bbox_expansion: 0, sam_mask_hint_threshold: 0.7,

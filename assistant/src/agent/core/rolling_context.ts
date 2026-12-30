@@ -1,5 +1,5 @@
 import { BindingError, streamBoundModel } from "../execution/side_chat_model.ts";
-import type { KernelDatabase, SessionCompaction } from "../../kernel/db.ts";
+import { SESSION_COMPACTION_SECURITY_VERSION, type KernelDatabase, type SessionCompaction } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import type { ModelConversationItem, ModelInputMessage, ModelProviderRequest, ModelStreamRequest, StoredDataClass } from "../../types.ts";
 
@@ -348,7 +348,17 @@ export async function compactConversation(input: {
   const nextItems = [checkpointItem(summary, dataClass), ...keptItems];
   const tokensAfter = estimateTokens(nextItems);
   const persisted = !inCurrentTurnOnly && input.canPersist(cutoffMessageId);
-  const nextCheckpoint = { sessionId: request.sessionId, summaryText: summary, cutoffMessageId, dataClass, tokensBefore, tokensAfter, updatedAt: new Date().toISOString() };
+  const nextCheckpoint: SessionCompaction = {
+    projectionIdentity: request.projectionIdentity,
+    sessionId: request.sessionId,
+    summaryText: summary,
+    cutoffMessageId,
+    dataClass,
+    tokensBefore,
+    tokensAfter,
+    securityVersion: SESSION_COMPACTION_SECURITY_VERSION,
+    updatedAt: new Date().toISOString(),
+  };
   const event: CompactionEvent = { trigger, tokensBefore, tokensAfter, compactedItems: historyToCompact.length, cutoffMessageId, persisted, source };
   input.db.raw.transaction(() => {
     if (persisted) input.db.upsertSessionCompaction(nextCheckpoint);

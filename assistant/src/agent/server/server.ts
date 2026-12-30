@@ -48,7 +48,8 @@ export function isAuthorized(req: Request, url: URL, expectedToken?: string, add
   const direct = !!address && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address)
     && !Array.from(req.headers.keys()).some(h => /^(forwarded$|x-forwarded-|x-real-ip$|cf-connecting-ip$)/i.test(h));
   const token = expectedToken?.trim();
-  if (direct && req.method === "GET" && url.pathname === "/api/health") return true;
+  if (req.method === "GET" && url.pathname === "/api/health") return true;
+  if (req.method === "POST" && url.pathname === "/api/pairing/mobile/redeem") return true;
   if (!token) return direct;
   const auth = req.headers.get("Authorization")?.trim() ?? "";
   return (auth.startsWith("Bearer ") && auth.slice(7).trim() === token) || url.searchParams.get("token")?.trim() === token;
@@ -172,10 +173,12 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
           return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
         }
         if (!isAuthorized(req, url, options.apiToken, bunServer.requestIP(req)?.address)) return Response.json({ error: "Unauthorized" }, { status: 401 });
-        if (req.method === "GET" && url.pathname === "/api/health") return Response.json({ ok: true });
+        if (req.method === "GET" && url.pathname === "/api/health") {
+          return Response.json({ ok: true, instanceId: options.deps.db.getLocalDeviceIdentity().deviceId });
+        }
         // Approval waits for the browser command (up to 60s), not just for an inbox update.
         if (req.method === "POST" && /^\/api\/inbox\/[^/]+\/approve$/.test(url.pathname)) bunServer.timeout(req, 80);
-        const res = await handleApiRequest(req, url, options.deps);
+        const res = await handleApiRequest(req, url, options.deps, bunServer.requestIP(req)?.address);
         return maybeCompressResponse(req, res);
       }
       return new Response("Not Found", { status: 404 });

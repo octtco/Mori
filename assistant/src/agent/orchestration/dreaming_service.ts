@@ -1764,7 +1764,10 @@ export class DreamingService {
     }
 
     const isGenuineUserMessage = (m: ParsedMsg): boolean =>
-      m.role === "user" && m.metadata.systemContinuation !== true && m.metadata.userAuthored !== false;
+      m.role === "user"
+      && m.metadata.systemContinuation !== true
+      && m.metadata.systemDiagnostic !== true
+      && m.metadata.userAuthored !== false;
 
     const assistantByUserMsgId = new Map<string, ParsedMsg>();
     const userBeforeAssistantId = new Map<string, ParsedMsg>();

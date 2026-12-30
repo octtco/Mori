@@ -793,8 +793,11 @@ export class VaultMemoryModule implements MemoryModule {
 
           // If an exact query yielded 0 hits, include a strictly visibility/revocation-filtered directory
           // of active confirmed Wiki entities so Companion can rewrite its query or read by domain.
-          const activeDirectory = combined.length === 0
-            ? this.cognitiveIndex.listVisibleActiveEpisodes({ projectId, sideChatId, allowRestricted, limit: 10 }).map((e) => ({
+          const activeDirectoryRaw = combined.length === 0
+            ? this.cognitiveIndex.listVisibleActiveEpisodes({ projectId, sideChatId, allowRestricted, limit: 10 })
+            : [];
+          const activeDirectory = activeDirectoryRaw.length > 0
+            ? activeDirectoryRaw.map((e) => ({
                 id: e.itemId,
                 title: e.title || e.itemId,
                 domain: e.scope.domain ?? null,
@@ -802,7 +805,9 @@ export class VaultMemoryModule implements MemoryModule {
               }))
             : undefined;
 
-          const dataClass = combined.some((m) => m.dataClass === "restricted") ? ("restricted" as const) : ("personal" as const);
+          const dataClass = (combined.some((m) => m.dataClass === "restricted") || activeDirectoryRaw.some((e) => e.classification === "restricted"))
+            ? ("restricted" as const)
+            : ("personal" as const);
           return {
             output: {
               count: combined.length,

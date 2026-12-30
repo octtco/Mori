@@ -277,7 +277,7 @@ export class MultiDeviceSyncService {
     pushed: boolean;
     mergeReport: SyncMergeReport | null;
   }> {
-    if (!adapter) throw new Error("No SyncTransportAdapter configured on this Mori node.");
+    if (!adapter) throw new Error("No SyncTransportAdapter configured on this Alcor node.");
     const cursor = this.db.getSyncCursor(peerDeviceId) ?? {
       peerDeviceId,
       lastSyncedClock: null,

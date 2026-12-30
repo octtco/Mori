@@ -37,12 +37,9 @@ function projectSources(history: MessageRecord[], members: PersonaCard[], speake
     if (!visible || msg.metadata.superseded || !["user", "assistant"].includes(msg.role)) continue;
     const author = msg.metadata.groupRelay?.speakerPersonaId;
     const self = msg.role === "assistant" && (!group || author === speaker);
-    let content = msg.content;
-    if (msg.role === "assistant") {
-      for (const image of msg.metadata.generatedImages ?? []) {
-        if (image.status !== "error") content += `\n[已配插图：${image.sceneZh}]`;
-      }
-    }
+    let content = msg.role === "assistant"
+      ? msg.content.replace(/\n*[\[【]\s*已配插图\s*[:：][^\n\]】]{0,400}[\]】]\s*/g, "").trimEnd()
+      : msg.content;
     if (author && !self) {
       const name = msg.metadata.speakerName ?? members.find(p => p.id === author)?.name ?? author;
       content = "[" + name + "]: " + content;
@@ -118,6 +115,7 @@ export function windowHistory(rows: Projection[], instructions: string, window: 
 export interface Scene {
   session: SessionRecord; spec: SideChatSpec; members: PersonaCard[]; history: MessageRecord[];
   triggerId?: string; allowRestricted?: boolean;
+  directorReservations?: number;
 }
 
 export interface PersonaMemoryBudgetRequest {
@@ -138,28 +136,34 @@ export type BatonContext =
       readMemory?: (budget: PersonaMemoryBudgetRequest) => string;
     };
 
+export const DRAW_INTENT_RE = /(?:画|插图|配图|生图|特写|换衣服|换装|换角度|重绘|给我看|看看你|继续画|恢复配图|再来一张)/;
+export const DRAW_PAUSE_RE = /(?:别|不要|不用|暂停|停止|先别|勿)(?:再)?(?:画图|配图|生图|插图|画了|画啦|画吧|画(?=[，。！？、\s]|$))/;
+
+export function hasExplicitDrawIntent(text: string): boolean {
+  return DRAW_INTENT_RE.test(text) && !DRAW_PAUSE_RE.test(text);
+}
+
 export function illustrationBudget(scene: Scene, baton: GroupRelayMetadata | undefined, maxPerTurn: number) {
   if (scene.spec.illustrationMode !== "model" || !maxPerTurn) return 0;
-  const latest = scene.history.findLast(m => m.role === "user")?.content ?? "";
-  if (/(?:别|不要|不用|暂停|停止|先别|勿)(?:再)?(?:画图?|配图|生图|插图)/.test(latest)) return 0;
+  let latest: string | undefined;
+  for (let i = scene.history.length - 1; i >= 0; i--) {
+    const message = scene.history[i]!;
+    if (message.role !== "user") continue;
+    latest ??= message.content;
+    if (DRAW_PAUSE_RE.test(message.content)) return 0;
+    if (hasExplicitDrawIntent(message.content)) break;
+  }
   if (scene.spec.mode === "chat_only") return maxPerTurn;
-  if (!baton) return 0;
-  if (!baton.isBudgetLastBaton && !/画|插图|配图|特写|换衣服|换装|换角度|重绘|生图/.test(latest)) return 0;
+  if (!baton || (!baton.isBudgetLastBaton && !hasExplicitDrawIntent(latest ?? ""))) return 0;
+  // Relay history holds commit-time snapshots, before director jobs publish their images.
   const used = scene.history.reduce((n, m) => m.metadata.groupRelay?.relayId === baton.relayId
-    ? n + (m.metadata.generatedImages?.length ?? 0) : n, 0);
+    ? n + (m.metadata.generatedImages?.length ?? 0) : n, scene.directorReservations ?? 0);
   return Math.max(0, maxPerTurn - used);
 }
 
-const illustrationRule = `【后台自动配图指令（系统会自动隐藏该标记并为你生成插图）】
-1. 先正常写完本轮角色回复正文，不要在正文中提及或解释此标记。
-2. 当用户要求画图/看画面/换装/换角度，或剧情进入极具画面感的新场景/高潮瞬间时，必须在回复末尾另起一行严格输出：
-[[IMG: 用30-60字中文描写此刻画面（在场人物、表情动作、服装材质、光影与镜头） | style=auto]]
-其中 style 可选 auto/day/night/glossy/dramatic。
-3. 普通闲聊或无需配图时，绝对不要输出该标记。`;
-
 export function buildBatonRequest(
   scene: Scene,
-  context: { workspaceDir: string; output: number; window?: number; batonContext: BatonContext; illustrationBudget?: number },
+  context: { workspaceDir: string; output: number; window?: number; batonContext: BatonContext },
   signal: AbortSignal,
   traceId: string,
 ): ModelStreamRequest {
@@ -197,11 +201,9 @@ export function buildBatonRequest(
     group && !director && "群聊成员：" + members.map(m => m.name).join("、"),
     profileText,
   ].filter(Boolean);
-  const hasIllustrationRule = !director && spec.illustrationMode === "model" && !!context.illustrationBudget;
   const tailParts = [
     !director && baton?.isBudgetLastBaton && "这是本轮最后一棒，请自然收尾，不再邀请他人接话。",
-    hasIllustrationRule && illustrationRule,
-    hasIllustrationRule ? "不调用外部工具。" : "仅输出文本，不调用工具。",
+    "仅输出文本，不调用工具。",
   ].filter(Boolean);
 
   let memoryText = "";
@@ -237,7 +239,7 @@ export function buildBatonRequest(
   const messages = attachImages(retained, history, context.workspaceDir, local);
   return {
     sessionId: session.id, taskKind: "side_chat", traceId, signal, instructions, maxOutputTokens, messages,
-    roleSlot: local ? "companion" : binding.slot, allowRestrictedModelEgress: !local && scene.allowRestricted,
+    roleSlot: binding.kind === "cloud_slot" ? binding.slot : "companion", allowRestrictedModelEgress: !local && scene.allowRestricted,
     contextDataClasses: [session.dataClass, "personal"], tools: [], queryPreview: "",
     metadata: { cacheLane: `${group ? "group" : "chat"}:${speaker ?? "alcor"}` },
   };
@@ -315,7 +317,7 @@ export class GroupChatOrchestrator {
     const user = this.db.insertMessage({
       sessionId: id, role: "user", status: "committed", content, dataClass,
       metadata: { traceId, userAuthored: true, learningEligible: false, originDevice: input.originDevice,
-        clientMutationId: input.clientMutationId, revisedFromMessageId: input.revisedFromMessageId, ...(images.length && { images }) },
+        clientMutationId: input.clientMutationId, clientPayloadDigest: input.clientPayloadDigest, revisedFromMessageId: input.revisedFromMessageId, ...(images.length && { images }) },
     });
     scene.triggerId = user.id;
     return this.start(scene, traceId, user, mentionedSpeakers(content, scene.members));

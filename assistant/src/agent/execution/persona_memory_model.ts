@@ -14,20 +14,22 @@ import {
   type PersonaMemorySensitivity,
 } from "./persona_memory_store.ts";
 
+type ExtractedEntry = Omit<PersonaMemoryEntry, "entryId" | "userEdited" | "excludeFromGroups">;
+
 export interface DistillationTurn {
   userMessage: MessageRecord;
   assistantMessages: MessageRecord[];
 }
 
 export interface DirectDistillationResult {
-  entries: PersonaMemoryEntry[];
+  entries: ExtractedEntry[];
   consumedMessages: MessageRecord[];
   skippedOversized?: boolean;
 }
 
 export interface GroupDistillationResult {
-  shared: PersonaMemoryEntry[];
-  personalByPersona: Map<string, PersonaMemoryEntry[]>;
+  shared: ExtractedEntry[];
+  personalByPersona: Map<string, ExtractedEntry[]>;
   consumedMessages: MessageRecord[];
   skippedOversized?: boolean;
 }
@@ -295,7 +297,7 @@ export async function extractDirectPersonaMemory(params: {
   if (root.entries.length > MAX_DIRECT_BATCH_ENTRIES) return null;
 
   const batchRange: [string, string] = [consumedMessages[0]!.id, consumedMessages.at(-1)!.id];
-  const entries: PersonaMemoryEntry[] = [];
+  const entries: ExtractedEntry[] = [];
   for (const item of root.entries) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return null;
     const obj = item as Record<string, unknown>;
@@ -429,8 +431,8 @@ export async function extractGroupPersonaMemory(params: {
   if (root.shared.length + root.personal.length > MAX_GROUP_BATCH_ENTRIES) return null;
 
   const batchRange: [string, string] = [consumedMessages[0]!.id, consumedMessages.at(-1)!.id];
-  const shared: PersonaMemoryEntry[] = [];
-  const personalByPersona = new Map<string, PersonaMemoryEntry[]>();
+  const shared: ExtractedEntry[] = [];
+  const personalByPersona = new Map<string, ExtractedEntry[]>();
 
   for (const item of root.shared) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return null;

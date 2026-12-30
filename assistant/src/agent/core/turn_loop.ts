@@ -1,16 +1,17 @@
+import type { MemoryReference, MemoryUpdate } from "../../types.ts";
 import type { EventVisibility, GroupRelayMetadata, SideChatSpec } from "../../types.ts";
 import {
-  buildBatonRequest, GroupChatOrchestrator, illustrationBudget,
+  buildBatonRequest, GroupChatOrchestrator, hasExplicitDrawIntent, illustrationBudget,
   type BatonContext, type BatonResult, type PersonaMemoryBudgetRequest, type Scene,
 } from "../execution/group_chat_orchestrator.ts";
 import { createInlineImageTagFilter } from "../execution/inline_image_tag.ts";
 import type { LocalImageService } from "../execution/local_image_service.ts";
 import { checkBinding, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
 import { resolveSideChatCapabilities, validateSideChatSpec } from "../cognition/side_chat_policy.ts";
-import { chatOptions, type ChatOptions } from "./chat_controls.ts";
+import { chatOptions, ModelBindingConflictError, type ChatOptions } from "./chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import type { KernelDatabase } from "../../kernel/db.ts";
+import { SESSION_COMPACTION_SECURITY_VERSION, type KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, detectInlineSecretPattern, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type {
@@ -28,9 +29,10 @@ import { freezeOpenCardsInSession, initInlineCardRecords } from "../cards/inline
 import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/identity_store.ts";
 import { stepDownReasoningEffort } from "../providers/reasoning_capability.ts";
 import {
-  buildContextManifest, buildConversationItems, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
+  buildContextManifest, buildConversationItems, sameProjection, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
   formatContextBudgetHint, getCachedToolSchemaMeta, isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS,
   readWorkspaceImage, selectContextHistoryWithDiagnostics, toolAllowedInSession,
+  TURN_CONTEXT_SNAPSHOT_SECURITY_VERSION,
   type ContextMessage, type PersistedTurnContextSnapshot,
 } from "./context_builder.ts";
 import {
@@ -141,7 +143,12 @@ export interface PersonaMemoryRuntimeHooks {
   onMessagesSupersededSync?: (sessionId: string, supersededIds: readonly string[]) => void;
 }
 
+function projectionOf({ endpointFingerprint, model, protocol, trustRevision }: import("../../types.ts").ModelProjection) {
+  return { endpointFingerprint, model, protocol, trustRevision };
+}
+
 export interface RuntimeOptions {
+  resolveMemoryReference?: (id: string) => (MemoryReference & { sourceRefs: string[] }) | null;
   localImageService?: LocalImageService;
   readGlobalMemory?: (session: SessionRecord, query: string, allowRestricted: boolean) => string;
   readPersonaMemory?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
@@ -166,9 +173,9 @@ export interface SendMessageInput {
   transientWorkContext?: () => string;
   chat?: ChatOptions;
   sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string; untrustedToolResult?: boolean;
-  systemContinuation?: boolean; userAuthored?: boolean;
+  systemContinuation?: boolean; userAuthored?: boolean; systemDiagnostic?: boolean;
   dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
-  originDevice?: DeviceContext; clientMutationId?: string;
+  originDevice?: DeviceContext; clientMutationId?: string; clientPayloadDigest?: string;
   traceId?: string; clientRequestId?: string;
   linkFrom?: { traceId: string; spanId?: string | null; relation: TraceLinkRelation };
   skipFreezeOpenCards?: boolean;
@@ -181,6 +188,13 @@ export interface TurnResult {
   traceId?: string;
 }
 type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; traceId: string; completion?: never };
+interface TurnInit {
+  traceId: string;
+  turnSpanId: string;
+  clientRequestId?: string;
+  transientWorkContext?: () => string;
+  persistUserContext?: boolean;
+}
 interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[]; allowRestrictedModelEgress?: boolean; }
 type EventListener = (event: RuntimeEvent) => void;
 type TransportListener = (event: RuntimeEvent, visibility: EventVisibility) => void;
@@ -370,7 +384,8 @@ function isReasoningRejection(err: unknown): boolean {
     || /\b(?:none|minimal|low|medium|high|xhigh|max)\b.{0,24}\b(?:not supported|unsupported|invalid)\b/i.test(text);
 }
 function isSystemSyntheticMessage(msg: Pick<MessageRecord, "content" | "metadata">): boolean {
-  if (msg.metadata.systemContinuation === true) return true;
+  if (msg.metadata.systemContinuation === true || msg.metadata.systemDiagnostic === true) return true;
+  if (msg.metadata.userAuthored === false) return true;
   if (msg.metadata.userAuthored === true) return false;
   return msg.content.trim().startsWith("[系统通知：");
 }
@@ -611,37 +626,44 @@ export class AssistantRuntime {
     if (!this.acceptingTurns) throw new Error("Runtime is temporarily paused for maintenance/restore.");
   }
 
-  private rebindStandardCloudSideChatIfNeeded(session: SessionRecord, chat: ChatOptions | undefined): SessionRecord {
-    const policy = resolveSideChatCapabilities(session);
-    if (!chat?.slot
-      || !policy.spec
-      || policy.spec.mode !== "standard"
-      || policy.spec.privacyMode !== "standard"
-      || policy.spec.modelBinding.kind !== "cloud_slot"
-      || policy.spec.modelBinding.slot === chat.slot) {
-      return session;
+  onSideBindingChanged?: (sessionId: string) => void;
+  private readonly activePresets = new Map<string, ReturnType<typeof LiveSlotDescriptorRegistry.resolve>>();
+
+  public invalidateRevokedModels() {
+    for (const [sessionId, { snapshot }] of this.activePresets) {
+      try {
+        const live = LiveSlotDescriptorRegistry.resolve(this.gateway, snapshot.presetId);
+        if (sameProjection(snapshot, live.snapshot)) continue;
+      } catch { /* Missing preset or credential invalidates the active turn. */ }
+      this.activeControllers.get(sessionId)?.abort(new Error("Model authorization revoked."));
     }
-    const binding = LiveSlotDescriptorRegistry.snapshot(this.gateway, session.id, chat.slot);
-    const nextSpec = validateSideChatSpec({ ...policy.spec, modelBinding: binding });
-    this.db.raw.transaction(() => {
-      this.db.updateSessionTaskSpec(session.id, JSON.stringify({ sideChat: nextSpec }));
-      this.db.lockSessionModel(session.id, binding.slot, binding.provider, binding.model, { forceRebind: true });
-    }).immediate();
-    return this.db.getSession(session.id) ?? session;
+  }
+
+  private commitBinding(session: SessionRecord, chat: ChatOptions | undefined) {
+    const { spec } = resolveSideChatCapabilities(session);
+    const current = spec?.modelBinding;
+    if (!spec || spec.mode !== "standard" || !current || (current.kind !== "cloud_slot" && current.kind !== "cloud_preset")) return session;
+    const revision = current.bindingRevision ?? 0;
+    if (chat?.expectedBindingRevision !== undefined && chat.expectedBindingRevision !== revision) throw new ModelBindingConflictError();
+    let binding: typeof current;
+    if (chat?.presetId && (current.kind !== "cloud_preset" || current.presetId !== chat.presetId)) {
+      binding = LiveSlotDescriptorRegistry.resolve(this.gateway, chat.presetId, revision + 1).binding;
+    } else if (chat?.slot && (current.kind !== "cloud_slot" || current.slot !== chat.slot)) {
+      binding = { ...LiveSlotDescriptorRegistry.snapshot(this.gateway, session.id, chat.slot), bindingRevision: revision + 1 };
+    } else return session;
+    const next = validateSideChatSpec({ ...spec, modelBinding: binding });
+    this.db.updateSessionTaskSpec(session.id, JSON.stringify({ sideChat: next }));
+    return this.db.lockSessionModel(session.id, binding.kind === "cloud_slot" ? binding.slot : "companion",
+      binding.provider, binding.model, { forceRebind: true });
   }
 
   public prepareMessage(input: SendMessageInput) {
     this.assertSessionAdmission(input.sessionId);
     let session = this.db.getSession(input.sessionId);
     if (!session) throw new Error("Session not found.");
-    let policy = resolveSideChatCapabilities(session);
+    const policy = resolveSideChatCapabilities(session);
     if (policy.corrupt || (!policy.allowAttachments && input.images?.length)) throw new Error("Invalid side chat request.");
-    if (policy.spec) {
-      const chat = chatOptions(input.chat, session, this.gateway);
-      session = this.rebindStandardCloudSideChatIfNeeded(session, chat);
-      policy = resolveSideChatCapabilities(session);
-      if (policy.spec) checkBinding(this.db, this.gateway, session.id, policy.spec);
-    }
+    const chat = chatOptions(input.chat, session, this.gateway);
     const images = (input.images ?? []).map(({ workspacePath }) => readWorkspaceImage(this.workspaceDir, workspacePath, false).attachment);
     const trimmed = input.content.trim() || (images.length ? "请查看我发送的图片。" : "");
     if (!trimmed) throw new Error("Message content cannot be empty.");
@@ -653,14 +675,20 @@ export class AssistantRuntime {
     }
     const scan = classifyLocalSensitivity([trimmed, ...images.map(({ basename }) => basename)].join("\n"));
     if (scan.level === "secret") throw new EgressBlockedError("Message contains sensitive secret patterns and was rejected before storage.", "secret");
-    const dataClass = policy.forcedDataClass ?? input.dataClass ?? session.dataClass;
+    const dataClass = policy.forcedDataClass ?? (scan.level === "restricted" ? "restricted" : input.dataClass ?? session.dataClass);
+    if (policy.spec) checkBinding(this.db, this.gateway, session.id, policy.spec);
+    const projection = chat?.presetId && !policy.spec
+      ? projectionOf(LiveSlotDescriptorRegistry.resolve(this.gateway, chat.presetId).snapshot) : undefined;
     const members = policy.spec ? referencedPersonas(this.db, policy.spec) : [];
-    return { session, images, content: trimmed, dataClass, policy, members };
+    return { session, images, content: trimmed, dataClass, policy, members, chat, projection };
   }
 
   public steerSession(input: SendMessageInput): SteerHandle {
     if (!this.isSessionActive(input.sessionId) || resolveSideChatCapabilities(this.db.getSession(input.sessionId)).isIsolated) return { mode: "started", ...this.sendMessage(input) };
     const { session, images, content, dataClass } = this.prepareMessage(input);
+    if (input.chat?.presetId || this.activePresets.has(session.id) || input.chat?.slot || input.chat?.expectedBindingRevision !== undefined) {
+      return { mode: "started", ...this.sendMessage(input) };
+    }
     const localNode = this.db.getLocalDeviceIdentity();
     const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
     const activeTraceId = this.activeTraceIds.get(session.id)
@@ -673,7 +701,8 @@ export class AssistantRuntime {
       syncClock: this.db.tickSyncClock(),
       traceId: activeTraceId,
       _trace: steerCarrier,
-      ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
+      ...(input.clientMutationId ? { clientMutationId: input.clientMutationId, clientPayloadDigest: input.clientPayloadDigest } : {}),
+      allowRestrictedModelEgress: input.allowRestrictedModelEgress === true,
       ...(input.chat && { chat: input.chat }),
       ...(images.length ? { images } : {}),
       ...(input.systemContinuation && { systemContinuation: true }),
@@ -714,7 +743,10 @@ export class AssistantRuntime {
   }
 
   public sendMessage(input: SendMessageInput): TurnHandle {
-    const { session, images, content, dataClass, policy } = this.prepareMessage(input);
+    const prepared = this.prepareMessage(input);
+    const { images, content, dataClass, policy } = prepared;
+    let { session, chat } = prepared;
+    const originalSpec = session.taskSpecJson;
     if (policy.spec?.mode === "group_chat") throw new Error("Group chat requires a relay.");
     if (!policy.isIsolated && session.title === "新对话" && this.db.listMessages(session.id).length === 0) {
       const nextTitle = deriveSafeTitle(content, session.id, dataClass === "restricted" || session.dataClass === "restricted");
@@ -734,26 +766,41 @@ export class AssistantRuntime {
       syncClock: this.db.tickSyncClock(),
       traceId,
       _trace: carrier,
-      ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
+      ...(input.clientMutationId ? { clientMutationId: input.clientMutationId, clientPayloadDigest: input.clientPayloadDigest } : {}),
       ...(images.length ? { images } : {}),
+      allowRestrictedModelEgress: input.allowRestrictedModelEgress === true,
       ...(input.chat && { chat: input.chat }),
       ...(input.untrustedToolResult && { untrustedToolResult: true }),
       ...(input.systemContinuation && { systemContinuation: true }),
-      ...(input.userAuthored && { userAuthored: true }),
+      ...(input.systemDiagnostic && { systemDiagnostic: true }),
+      ...(input.userAuthored !== undefined ? { userAuthored: input.userAuthored } : {}),
       ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
       ...(input.cardSubmission ? { cardSubmission: input.cardSubmission } : {}),
     };
     if (session.kind === "bot") {
-      precomputedMeta.learningEligible = policy.allowLearning && this.db.getState("auto_learning_enabled") !== "false"
+      precomputedMeta.learningEligible = !input.systemDiagnostic
+        && policy.allowLearning
+        && this.db.getState("auto_learning_enabled") !== "false"
         && isMessageStructurallyEligibleForLearning({ role: "user", content, dataClass, metadata: precomputedMeta });
     }
-    if (session.kind === "bot" && resolveSideChatCapabilities(session).allowInlineCards && !input.systemContinuation && !input.skipFreezeOpenCards) {
+    const userMessage = this.db.raw.transaction(() => {
+      session = this.commitBinding(this.db.getSession(session.id)!, chat);
+      const binding = resolveSideChatCapabilities(session).spec?.modelBinding;
+      if (binding?.kind === "cloud_preset" || binding?.kind === "cloud_slot") {
+        chat = { ...chat, expectedBindingRevision: binding.bindingRevision ?? 0 };
+        if (binding.kind === "cloud_preset") chat.presetId = binding.presetId;
+      }
+      if (chat) precomputedMeta.chat = chat;
+      if (binding?.kind === "cloud_preset") precomputedMeta.modelProjection = projectionOf(binding);
+      else if (prepared.projection) precomputedMeta.modelProjection = prepared.projection;
+      return this.db.insertMessage({
+        sessionId: session.id, role: "user", content, status: "committed", dataClass, metadata: precomputedMeta,
+      });
+    }).immediate();
+    if (policy.spec && session.taskSpecJson !== originalSpec) this.onSideBindingChanged?.(session.id);
+    if (session.kind === "bot" && resolveSideChatCapabilities(session).allowInlineCards && !input.systemContinuation && !input.systemDiagnostic && !input.skipFreezeOpenCards) {
       freezeOpenCardsInSession(this.db, session.id, "用户已发送新消息", (ev) => this.emit(ev));
     }
-    const userMessage = this.db.insertMessage({
-      sessionId: session.id, role: "user", content, status: "committed", dataClass,
-      metadata: precomputedMeta,
-    });
     if (this.opts.traceStore) {
       this.opts.traceStore.startRun({
         traceId,
@@ -779,7 +826,9 @@ export class AssistantRuntime {
       session,
       userMessage,
       traceId,
-      completion: this.queueTurn(session, userMessage, policy.allowCloudEgress && input.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: input.clientRequestId, transientWorkContext: input.transientWorkContext }),
+      completion: this.queueTurn(session, userMessage, policy.allowCloudEgress && input.allowRestrictedModelEgress, {
+        traceId, turnSpanId, clientRequestId: input.clientRequestId, transientWorkContext: input.transientWorkContext, persistUserContext: true,
+      }),
     };
   }
 
@@ -849,7 +898,7 @@ export class AssistantRuntime {
     }
   }
 
-  public batonRequest(scene: Scene, signal: AbortSignal, traceId: string, baton?: GroupRelayMetadata | "director", imageBudget = 0) {
+  public batonRequest(scene: Scene, signal: AbortSignal, traceId: string, baton?: GroupRelayMetadata | "director") {
     const { spec, session } = scene;
     const director = baton === "director";
     const alcor = !director && spec.mode !== "group_chat" && !spec.personaId;
@@ -868,7 +917,10 @@ export class AssistantRuntime {
     } else {
       const relayMeta = baton;
       const speakerId = relayMeta?.speakerPersonaId ?? spec.personaId ?? "";
-      const profile = spec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
+      // Always re-read latest side-chat spec from DB so mid-relay privacy/memory toggles apply to the very next baton.
+      const liveSession = this.db.getSession(session.id) ?? session;
+      const liveSpec = resolveSideChatCapabilities(liveSession).spec ?? spec;
+      const profile = liveSpec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
       const readPersonaMemory = this.opts.readPersonaMemory;
       batonContext = {
         kind: "persona",
@@ -876,7 +928,7 @@ export class AssistantRuntime {
         profile,
         baton: relayMeta,
         readMemory: speakerId && readPersonaMemory
-          ? (budget: PersonaMemoryBudgetRequest) => readPersonaMemory({ personaId: speakerId, session, spec, ...budget })
+          ? (budget: PersonaMemoryBudgetRequest) => readPersonaMemory({ personaId: speakerId, session: liveSession, spec: liveSpec, ...budget })
           : undefined,
       };
     }
@@ -885,7 +937,6 @@ export class AssistantRuntime {
     }
     return buildBatonRequest(scene, {
       batonContext,
-      illustrationBudget: imageBudget,
       output: this.opts.maxOutputTokens ?? 4096,
       window: this.opts.contextWindowTokens,
       workspaceDir: this.workspaceDir,
@@ -910,7 +961,7 @@ export class AssistantRuntime {
         const settings = images.getSettings();
         if (settings.enabled) budget = illustrationBudget(scene, groupRelay, settings.maxPerTurn);
       }
-      const req = this.batonRequest(scene, signal, traceId, groupRelay, budget);
+      const req = this.batonRequest(scene, signal, traceId, groupRelay);
       const dataClass = resolveSideChatCapabilities(scene.session).forcedDataClass
         ?? resolveEffectiveDataClass([...req.contextDataClasses!, ...req.messages.map(m => m.dataClass)]) as StoredDataClass;
       const speaker = card && {
@@ -961,11 +1012,21 @@ export class AssistantRuntime {
         metadata: { finishReason, truncated: isTruncatedFinishReason(finishReason) } });
       this.emit({ type: "message.completed", sessionId, message, usage });
       if (images && budget && !signal.aborted) {
-        for (const directive of result.directives.slice(0, budget)) {
+        const target = { sessionId, messageId: message.id, personas: scene.members, speakerPersonaId: speakerId ?? undefined, automatic: true };
+        if (result.directives.length) {
+          for (const directive of result.directives.slice(0, budget)) {
+            try {
+              message = images.scheduleIllustration({ ...target, ...directive });
+            } catch {
+              console.warn("Side chat illustration request rejected.");
+            }
+          }
+        } else {
+          const userMessage = scene.history.findLast(m => m.role === "user")?.content ?? "";
           try {
-            message = images.scheduleIllustration({ sessionId, messageId: message.id, ...directive, personas: scene.members, automatic: true });
+            images.evaluateAndIllustrate({ ...target, userMessage, assistantReply: content, explicitDrawRequest: hasExplicitDrawIntent(userMessage) });
+            if (groupRelay) scene.directorReservations = (scene.directorReservations ?? 0) + 1;
           } catch {
-            // Reject unsafe directives without publishing their contents or failing committed dialogue.
             console.warn("Side chat illustration request rejected.");
           }
         }
@@ -988,7 +1049,7 @@ export class AssistantRuntime {
     session: SessionRecord,
     userMessage: MessageRecord,
     allowRestrictedModelEgress?: boolean,
-    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string; transientWorkContext?: () => string },
+    traceInit?: TurnInit,
   ): Promise<TurnResult> {
     return this.concurrency
       .runInSession(session.id, session.kind === "bot" ? "foreground" : "background", () => this.executeTurn(session, userMessage, allowRestrictedModelEgress, traceInit))
@@ -999,22 +1060,22 @@ export class AssistantRuntime {
     session: SessionRecord,
     userMessage: MessageRecord,
     initialRestrictedOptIn?: boolean,
-    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string; transientWorkContext?: () => string },
+    traceInit?: TurnInit,
   ): Promise<TurnResult> {
-    const traceId = traceInit?.traceId
-      ?? (typeof userMessage.metadata.traceId === "string" && isValidTraceId(userMessage.metadata.traceId) ? userMessage.metadata.traceId : newTraceId());
-    const turnSpanId = traceInit?.turnSpanId ?? newSpanId();
-    const ctx = { traceId, spanId: turnSpanId, rootKind: "user_turn" as const, clientRequestId: traceInit?.clientRequestId };
-    return runWithTraceContext(ctx, () => this.executeTurnWithTrace(session, userMessage, initialRestrictedOptIn, traceId, turnSpanId, traceInit?.transientWorkContext));
+    const priorTraceId = userMessage.metadata.traceId;
+    const turn: TurnInit = traceInit ?? {
+      traceId: typeof priorTraceId === "string" && isValidTraceId(priorTraceId) ? priorTraceId : newTraceId(),
+      turnSpanId: newSpanId(),
+    };
+    const ctx = { traceId: turn.traceId, spanId: turn.turnSpanId, rootKind: "user_turn" as const, clientRequestId: turn.clientRequestId };
+    return runWithTraceContext(ctx, () => this.executeTurnWithTrace(session, userMessage, initialRestrictedOptIn, turn));
   }
 
   private async executeTurnWithTrace(
     session: SessionRecord,
     userMessage: MessageRecord,
     initialRestrictedOptIn: boolean | undefined,
-    traceId: string,
-    turnSpanId: string,
-    transientWorkContext?: () => string,
+    { traceId, turnSpanId, transientWorkContext, persistUserContext }: TurnInit,
   ): Promise<TurnResult> {
     // Project only at the model boundary, after snapshots, compaction and trace manifests.
     const withWorkContext = (request: ModelStreamRequest): ModelStreamRequest => {
@@ -1066,11 +1127,17 @@ export class AssistantRuntime {
       summary: { taskKind, userMessageId: userMessage.id, channel: session.channel },
     });
     const chat = chatOptions(userMessage.metadata.chat, session, this.gateway);
-    const effectiveSession = this.rebindStandardCloudSideChatIfNeeded(session, chat);
-    const effectivePolicy = resolveSideChatCapabilities(effectiveSession);
-    const lockedSlot = effectivePolicy.spec?.modelBinding.kind === "cloud_slot" ? effectivePolicy.spec.modelBinding.slot : undefined;
-    const roleSlot = effectiveSession.kind === "work" ? "worker" : (!effectivePolicy.isIsolated && chat?.slot ? chat.slot : lockedSlot ?? chat?.slot ?? "companion");
-    const scope = this.gateway.getChannelDataScope(roleSlot);
+    const binding = policy.spec?.modelBinding;
+    if ((binding?.kind === "cloud_preset" || binding?.kind === "cloud_slot") && chat?.expectedBindingRevision !== undefined
+      && chat.expectedBindingRevision !== (binding.bindingRevision ?? 0)) throw new ModelBindingConflictError();
+    const resolvedModel = binding?.kind === "cloud_preset" ? checkBinding(this.db, this.gateway, session.id, policy.spec!)
+      : chat?.presetId ? LiveSlotDescriptorRegistry.resolve(this.gateway, chat.presetId) : undefined;
+    if (resolvedModel && !sameProjection(userMessage.metadata.modelProjection, resolvedModel.snapshot)) throw new ModelBindingConflictError();
+    const allowCrossProviderRestricted = chat?.allowCrossProviderRestricted === true;
+    if (resolvedModel?.isCrossProvider && !allowCrossProviderRestricted) initialRestrictedOptIn = false;
+    const lockedSlot = binding?.kind === "cloud_slot" ? binding.slot : undefined;
+    const roleSlot = session.kind === "work" ? "worker" : lockedSlot ?? chat?.slot ?? "companion";
+    const scope = resolvedModel ? "full_trust" : this.gateway.getChannelDataScope(roleSlot);
     const maxOutputTokens = opts.maxOutputTokens ?? 4096;
     const maxContextMessages = opts.maxContextMessages ?? 200;
     const compactionReserveTokens = Math.max(0, opts.compactionReserveTokens ?? 16_384);
@@ -1103,13 +1170,19 @@ export class AssistantRuntime {
       toolsTokens,
     };
 
-    const providerInfo = this.gateway.getSessionProviderInfo(session.id, roleSlot);
-    const contextWindow = opts.contextWindowTokens ?? resolveContextWindow(providerInfo.model);
+    const providerInfo = resolvedModel ? { name: resolvedModel.name, model: resolvedModel.model, isMock: false, reasoningEffort: chat?.effort }
+      : this.gateway.getSessionProviderInfo(session.id, roleSlot);
+    const projectionIdentity = resolvedModel ? projectionOf(resolvedModel.snapshot)
+      : LiveSlotDescriptorRegistry.settings.get(this.gateway)?.projectionForSlot(roleSlot)
+        ?? { endpointFingerprint: providerInfo.name, model: providerInfo.model, protocol: providerInfo.name, trustRevision: 0 };
+    const contextWindow = opts.contextWindowTokens ?? resolvedModel?.snapshot.contextWindow ?? resolveContextWindow(providerInfo.model);
 
     // 3A Anchored Hysteresis Window (20 -> 60 pure append, coarse batch advance + pre-compaction flush, O(window) DB read):
     // Advance anchor BEFORE collecting dynamic turn context so retired-session history recall sees the new boundary immediately on the rollover turn (UX1).
     const canCompact = this.gateway.retainsModelHistory(session.id, roleSlot);
-    const storedCp = canCompact ? this.db.getSessionCompaction(session.id) : null;
+    const rawStoredCp = canCompact ? this.db.getSessionCompaction(session.id) : null;
+    // Phase 1 P1-B: Never replay pre-security-version SessionCompaction summaries that may have been built before strict dataClass propagation.
+    const storedCp = rawStoredCp && sameProjection(rawStoredCp.projectionIdentity, projectionIdentity) && rawStoredCp.securityVersion === SESSION_COMPACTION_SECURITY_VERSION ? rawStoredCp : null;
     const hysteresisMin = Math.max(4, opts.hysteresisWindow?.minMessages ?? 20);
     const hysteresisMax = Math.max(hysteresisMin + 4, opts.hysteresisWindow?.maxMessages ?? 60);
     const initialAnchorId = session.windowAnchorMessageId ?? storedCp?.cutoffMessageId ?? null;
@@ -1182,6 +1255,7 @@ export class AssistantRuntime {
       buildLiveWorkMap: opts.buildLiveWorkMap, contextContributors: opts.contextContributors ?? [], contextAugmenter: opts.contextAugmenter,
     });
     const contextDataClasses = dynamic.dataClasses;
+    const receiptIds = new Set<string>();
 
     const { history, excludedMessageCount, excludedReasons } = selectContextHistoryWithDiagnostics(
       allMessages, userMessage.id, scope, includedStart, maxContextMessages, initialRestrictedOptIn === true,
@@ -1219,7 +1293,9 @@ export class AssistantRuntime {
     const replayedWindowBlockHashes: Record<string, string> = {};
     const rawItems = buildConversationItems({
       db: this.db, toolGateway: opts.toolGateway, session, history: effectiveHistory, scope,
-      availableTools: replayableTools, itemMessageIds,
+      availableTools: replayableTools, itemMessageIds, projectionIdentity,
+      allowLegacySameSlot: !resolvedModel && roleSlot === "companion",
+      allowRestricted: initialRestrictedOptIn === true,
       currentUserMessageId: userMessage.id,
       replayedWindowBlockHashes,
     });
@@ -1290,6 +1366,9 @@ export class AssistantRuntime {
       for (const entry of allDynamicEntries) {
         if (entry.deduplicatable) nextWindowBlockHashes[entry.name] = entry.contentHash;
       }
+      for (const entry of emittedEntries) {
+        if ("receiptIds" in entry) for (const id of entry.receiptIds ?? []) receiptIds.add(id);
+      }
       const emittedContextText = emittedEntries.map((e) => e.text).join("\n\n");
       if (emittedContextText) {
         currentItem.content = withTurnContext(currentItem.content, emittedContextText, {
@@ -1299,7 +1378,7 @@ export class AssistantRuntime {
         const emittedDataClass = resolveEffectiveDataClass(emittedEntries.map((e) => e.dataClass));
         const renderedEnvelope = extractTurnContextEnvelope(currentItem.content);
         const canPersistSnapshot = Boolean(
-          renderedEnvelope
+          persistUserContext && renderedEnvelope
           && session.kind === "bot"
           && renderedEnvelope.length <= MAX_PERSISTED_TURN_CONTEXT_CHARS
           && emittedDataClass !== "restricted"
@@ -1318,23 +1397,22 @@ export class AssistantRuntime {
             else cognitiveIdSet.add(c.id);
           }
           for (const r of dynamic.rules) {
-            if (r.decision === "applied" || r.decision === "candidate") cognitiveIdSet.add(r.id);
+            if (r.decision === "applied" || r.decision === "candidate" || r.decision === "conflict") cognitiveIdSet.add(r.id);
           }
           for (const ref of dynamic.sourceRefs) {
             if (ref.sourceKind === "message") sourceRefSet.add(`message:${ref.sourceId}`);
             else if (ref.sourceKind === "cognitive_doc") cognitiveIdSet.add(ref.sourceId);
           }
           const turnContextSnapshot: PersistedTurnContextSnapshot = {
+            securityVersion: TURN_CONTEXT_SNAPSHOT_SECURITY_VERSION,
             envelope: renderedEnvelope,
             dataClass: emittedDataClass === "public" ? "public" : "personal",
             blockHashes: nextWindowBlockHashes,
             ...(sourceRefSet.size > 0 ? { sourceRefs: Array.from(sourceRefSet) } : {}),
             ...(cognitiveIdSet.size > 0 ? { cognitiveIds: Array.from(cognitiveIdSet) } : {}),
           };
-          userMessage = this.db.updateMessage(userMessage.id, { metadata: { turnContextSnapshot } });
+          userMessage = this.db.updateMessage(userMessage.id, { metadata: { modelProjection: projectionIdentity, turnContextSnapshot } });
         }
-      } else if (userMessage.metadata.turnContextSnapshot !== undefined) {
-        userMessage = this.db.updateMessage(userMessage.id, { metadata: { turnContextSnapshot: null } });
       }
       currentItem.dataClass = resolveEffectiveDataClass([currentItem.dataClass, ...contextDataClasses]);
     }
@@ -1352,6 +1430,8 @@ export class AssistantRuntime {
     let assistantMessage = this.db.insertMessage({
       sessionId: session.id, role: "assistant", content: "", status: "streaming", dataClass: responseDataClass,
       metadata: {
+        userMessageId: userMessage.id, modelProjection: projectionIdentity,
+        chat, allowRestrictedModelEgress: initialRestrictedOptIn === true,
         provider: providerInfo.name, model: providerInfo.model, isMock: providerInfo.isMock, taskKind,
         traceId, _trace: turnCarrier,
         originDevice: { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label },
@@ -1365,6 +1445,7 @@ export class AssistantRuntime {
     const controller = new AbortController();
     const snapshot: ActiveTurnSnapshot = { messageId: assistantMessage.id, tools: [], reasoningSummary: "", pendingSteerCount: 0 };
     this.activeControllers.set(session.id, controller);
+    if (resolvedModel) this.activePresets.set(session.id, resolvedModel);
     this.activeTraceIds.set(session.id, traceId);
     this.activeSnapshots.set(session.id, snapshot);
     this.emit({ type: "message.created", sessionId: session.id, message: assistantMessage });
@@ -1492,6 +1573,7 @@ export class AssistantRuntime {
         let stepText = "", pendingCalls: ModelToolCall[] = [];
         lastFinishReason = undefined;
         const request: ModelStreamRequest = {
+          resolvedModel, projectionIdentity, allowCrossProviderRestricted,
           sessionId: session.id, messageId: assistantMessage.id, traceId, spanId: turnSpanId, identityHashes, roleSlot, taskKind, stepIndex: step + 1,
           recalledMemoryIds: dynamic.recalledMemoryIds, contextDataClasses, instructions, messages: [], queryPreview: userMessage.content,
           items, tools: enabledTools.length > 0 ? enabledTools : undefined, maxOutputTokens, allowRestrictedModelEgress,
@@ -1798,7 +1880,7 @@ export class AssistantRuntime {
             identityHashes,
             roleSlot,
             taskKind,
-            stepIndex: effectiveMaxSteps + 1,
+            stepIndex: effectiveMaxSteps + 1, resolvedModel, projectionIdentity, allowCrossProviderRestricted,
             recalledMemoryIds: dynamic.recalledMemoryIds,
             contextDataClasses,
             instructions,
@@ -1901,6 +1983,29 @@ export class AssistantRuntime {
         : "这几步操作已经跑完了。";
       const untrustedTurn = Boolean(opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id));
       const finalAssistantContent = accumulated || toolSummary;
+      const memoryRefs: MemoryReference[] = [];
+      const memoryUpdates = new Map<string, MemoryUpdate>();
+      if (session.kind === "bot" && session.isPrimary && session.channel !== "web_sidechat" && opts.resolveMemoryReference) {
+        for (const id of receiptIds) {
+          const ref = opts.resolveMemoryReference(id);
+          if (ref) memoryRefs.push({ itemId: id, kind: ref.kind, version: ref.version });
+        }
+        for (const tool of executedTools) {
+          if (tool.status !== "completed" || tool.dataClass === "restricted" || userMessage.dataClass === "restricted") continue;
+          const result = tool.result as { memory?: { id?: string }; ruleId?: string; unchanged?: boolean; syncPending?: boolean; version?: number } | null;
+          const id = tool.toolName === "memory_write" ? result?.memory?.id : tool.toolName === "rule_write" ? result?.ruleId : null;
+          if (!id || result?.unchanged || result?.syncPending) continue;
+          const ref = opts.resolveMemoryReference(id);
+          if (!ref || !ref.sourceRefs.includes("message:" + assistantMessage.id)) continue;
+          if (result?.version !== undefined && String(result.version) !== ref.version) continue;
+          const version = Number(ref.version);
+          memoryUpdates.set(id, {
+            itemId: id, kind: ref.kind, version: ref.version, sourceMessageId: userMessage.id,
+            operation: version > 1 ? "updated" : "created",
+            ...(version > 1 ? { previousVersion: String(version - 1) } : {}),
+          });
+        }
+      }
       const cardRecords = session.kind === "bot"
         ? initInlineCardRecords(assistantMessage.id, finalAssistantContent, lastFinishReason)
         : undefined;
@@ -1909,9 +2014,12 @@ export class AssistantRuntime {
         status: "committed",
         metadata: {
           traceId, _trace: turnCarrier,
+          ...(memoryRefs.length ? { memoryRefs } : {}),
+          ...(memoryUpdates.size ? { memoryUpdates: [...memoryUpdates.values()] } : {}),
           ...(exhaustedSteps ? { stepLimitReached: true } : {}),
           ...(truncated ? { truncated: true, finishReason: lastFinishReason } : {}),
           ...(untrustedTurn ? { untrustedTurn: true } : {}),
+          ...(userMessage.metadata.systemDiagnostic === true ? { systemDiagnostic: true, learningEligible: false } : {}),
           ...(cardRecords ? { cardRecords } : {}),
           usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null,
           toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals,
@@ -2004,7 +2112,7 @@ export class AssistantRuntime {
       if (isAbort) {
         assistantMessage = this.db.updateMessage(assistantMessage.id, {
           content: accumulated, status: "interrupted",
-          metadata: { traceId, _trace: turnCarrier, interruptedReason: "user_aborted", partialChars: accumulated.length, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
+          metadata: { traceId, _trace: turnCarrier, interruptedReason: controller.signal.reason?.message === "Model authorization revoked." ? "model_authorization_revoked" : "user_aborted", partialChars: accumulated.length, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
         });
         this.emit({ type: "message.interrupted", sessionId: session.id, message: assistantMessage, reason: "user_aborted" });
         opts.traceStore?.finishSpan({ spanId: turnSpanId, traceId, status: "aborted", errorCode: "user_aborted", summaryPatch: { assistantMessageId: assistantMessage.id, partialChars: accumulated.length } });
@@ -2040,6 +2148,7 @@ export class AssistantRuntime {
       opts.toolGateway?.clearTurn(session.id, assistantMessage.id);
       if (assistantMessage.status !== "committed") opts.toolGateway?.clearTurn(session.id);
       if (this.activeControllers.get(session.id) === controller) {
+        this.activePresets.delete(session.id);
         this.activeControllers.delete(session.id); this.activeTraceIds.delete(session.id); this.activeSnapshots.delete(session.id);
         const lateSteers = this.pendingSteers.get(session.id);
         this.pendingSteers.delete(session.id);

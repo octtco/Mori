@@ -4,11 +4,12 @@ type Session = Pick<SessionRecord, "channel" | "taskSpecJson" | "lockedProvider"
   Partial<Pick<SessionRecord, "lockedSlot" | "lockedModel">>;
 export const validSideId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id);
 const specFields = new Set([
-  "version", "mode", "privacyMode", "modelBinding", "personaId", "participantPersonaIds",
+  "includeAnchorNeighbors", "anchorExcerpt", "version", "mode", "privacyMode", "modelBinding", "personaId", "participantPersonaIds",
   "includeUserProfile", "scenePrompt", "maxAutoReplies", "directorMode", "illustrationMode",
+  "allowCrossSessionPersonaMemory",
 ]);
 const cloudFields = new Set([
-  "kind", "slot", "provider", "model", "protocol", "normalizedBaseUrl", "channelDataScope", "companionProvider",
+  "bindingRevision", "kind", "slot", "provider", "model", "protocol", "normalizedBaseUrl", "channelDataScope", "companionProvider",
 ]);
 const localFields = new Set([
   "kind", "presetId", "label", "runtime", "baseUrl", "resolvedHost", "port", "model", "contextWindowTokens",
@@ -27,14 +28,27 @@ export function validLocalPreset(p: LocalModelPreset): boolean {
   return p.baseUrl === `http://${host}:${p.port}/v1`;
 }
 
-function validateBinding({ privacyMode, modelBinding: binding }: SideChatSpec) {
+const presetFields = new Set(["kind", "presetId", "providerId", "provider", "model", "protocol",
+  "normalizedBaseUrl", "endpointFingerprint", "trustRevision", "bindingRevision", "channelDataScope"]);
+
+function validateBinding({ mode, privacyMode, modelBinding: binding }: SideChatSpec) {
   if (privacyMode === "local_only") {
     if (binding?.kind !== "local_preset" || !validLocalPreset(binding)) {
       throw new Error("Invalid local model binding.");
     }
     return;
   }
-  if (binding?.kind !== "cloud_slot" || Object.keys(binding).some(key => !cloudFields.has(key))) {
+  if (binding?.kind === "cloud_preset") {
+    if (mode !== "standard" || Object.keys(binding).some(k => !presetFields.has(k))
+      || ![binding.presetId, binding.providerId, binding.provider, binding.model, binding.endpointFingerprint].every(text)
+      || !integer(binding.trustRevision, 0, Number.MAX_SAFE_INTEGER) || !integer(binding.bindingRevision, 0, Number.MAX_SAFE_INTEGER)
+      || !["openai_responses", "anthropic", "chat_completions"].includes(binding.protocol)
+      || !/^https?:\/\/[^@\s?#]+$/.test(binding.normalizedBaseUrl) || binding.channelDataScope !== "full_trust") {
+      throw new Error("Invalid trusted preset binding.");
+    }
+    return;
+  }
+  if (binding?.kind !== "cloud_slot" || (binding.bindingRevision !== undefined && !integer(binding.bindingRevision, 0, Number.MAX_SAFE_INTEGER)) || Object.keys(binding).some(key => !cloudFields.has(key))) {
     throw new Error("Invalid cloud model binding.");
   }
   const { slot, model, provider, companionProvider, protocol, normalizedBaseUrl, channelDataScope } = binding;
@@ -50,7 +64,7 @@ function validateBinding({ privacyMode, modelBinding: binding }: SideChatSpec) {
   }
 }
 
-function validateParticipants({ mode, participantPersonaIds: ids, directorMode, maxAutoReplies, personaId, includeUserProfile }: SideChatSpec) {
+function validateParticipants({ mode, participantPersonaIds: ids, directorMode, maxAutoReplies, allowCrossSessionPersonaMemory, personaId, includeUserProfile }: SideChatSpec) {
   if (mode === "group_chat") {
     if (!Array.isArray(ids) || !integer(ids.length, 2, 4) || new Set(ids).size !== ids.length || !ids.every(validSideId)) {
       throw new Error("Invalid group participants.");
@@ -61,7 +75,10 @@ function validateParticipants({ mode, participantPersonaIds: ids, directorMode, 
     if (maxAutoReplies !== undefined && !integer(maxAutoReplies, 2, 6)) {
       throw new Error("Invalid reply budget.");
     }
-  } else if (ids !== undefined || directorMode !== undefined || maxAutoReplies !== undefined) {
+    if (allowCrossSessionPersonaMemory !== undefined && typeof allowCrossSessionPersonaMemory !== "boolean") {
+      throw new Error("Invalid cross-session persona memory option.");
+    }
+  } else if (ids !== undefined || directorMode !== undefined || maxAutoReplies !== undefined || allowCrossSessionPersonaMemory !== undefined) {
     throw new Error("Group settings require group_chat.");
   }
   if (personaId !== undefined && (mode !== "chat_only" || (personaId !== null && !validSideId(personaId)))) {
@@ -78,6 +95,11 @@ export function validateSideChatSpec(spec: SideChatSpec): SideChatSpec {
   }
   if (!["standard", "chat_only", "group_chat"].includes(spec.mode) || !["standard", "local_only"].includes(spec.privacyMode)) {
     throw new Error("Invalid side chat mode.");
+  }
+  if ((spec.includeAnchorNeighbors !== undefined && typeof spec.includeAnchorNeighbors !== "boolean")
+    || (spec.anchorExcerpt !== undefined && (typeof spec.anchorExcerpt !== "string" || !spec.anchorExcerpt.trim() || Array.from(spec.anchorExcerpt).length > 2000))
+    || ((spec.includeAnchorNeighbors !== undefined || spec.anchorExcerpt !== undefined) && (spec.mode !== "standard" || spec.privacyMode !== "standard"))) {
+    throw new Error("Invalid side chat anchor.");
   }
   if (spec.scenePrompt != null && (typeof spec.scenePrompt !== "string" || spec.scenePrompt.length > 4000)) {
     throw new Error("Invalid scene prompt.");
@@ -105,7 +127,7 @@ export function parseSideChatSpec(session: Session) {
     const spec = validateSideChatSpec(payload.sideChat);
     const binding = spec.modelBinding;
     if (binding.kind === "default_slot") throw new Error("Missing model lock.");
-    const provider = binding.kind === "cloud_slot" ? binding.provider : "local_preset";
+    const provider = binding.kind === "local_preset" ? "local_preset" : binding.provider;
     const slot = binding.kind === "cloud_slot" ? binding.slot : "companion";
     if (session.lockedProvider !== provider
       || (session.lockedModel !== undefined && session.lockedModel !== binding.model)

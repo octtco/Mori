@@ -42,7 +42,10 @@ const SHORT_REF_RE = /^m(\d+)$/i;
 
 // --- Exported Contracts ---
 
+export const COMPRESSION_BLOCK_SECURITY_VERSION = 2;
+
 export interface ContextCompressionBlock {
+  securityVersion?: number;
   blockId: string;
   sessionId: string;
   startMessageId: string;
@@ -896,6 +899,7 @@ export class SegmentedContextStore {
       });
 
       const block: ContextCompressionBlock = {
+        securityVersion: COMPRESSION_BLOCK_SECURITY_VERSION,
         blockId,
         sessionId,
         startMessageId: item.coveredMessages[0]!.id,
@@ -988,6 +992,7 @@ export class SegmentedContextStore {
     const overlappingActiveBlocks = envelope.blocks.filter(
       (block) =>
         block.active
+        && block.securityVersion === COMPRESSION_BLOCK_SECURITY_VERSION
         && !((sessionRestricted || block.dataClass === "restricted") && !allowRestricted)
         && block.coveredMessageIds.some((id) => inputIds.has(id)),
     );

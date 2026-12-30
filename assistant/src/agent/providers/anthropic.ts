@@ -149,7 +149,7 @@ export class AnthropicMessagesProvider implements ModelProvider {
     }
 
     const res = await this.fetchImpl(`${this.baseUrl}/v1/messages`, {
-      method: "POST", body: JSON.stringify(payload), signal: request.signal,
+      method: "POST", body: JSON.stringify(payload), signal: request.signal, redirect: "error",
       headers: { "x-api-key": this.options.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
     });
     if (!res.ok) throw await readProviderHttpError(this.name, res);

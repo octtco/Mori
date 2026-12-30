@@ -12,14 +12,16 @@ import { handleApiRequest, type ApiRouterDeps } from "../src/agent/server/routes
 import { resolveSideChatCapabilities } from "../src/agent/cognition/side_chat_policy.ts";
 import { createInlineImageTagFilter } from "../src/agent/execution/inline_image_tag.ts";
 import { validateLanEndpointUrl, type ImageFetch } from "../src/agent/execution/local_image_service.ts";
-import { buildImageWorkflow, planImage, sanitizeTags } from "../src/agent/execution/local_image_workflow.ts";
+import {
+  buildDirectorTranslationMessages, buildImageWorkflow, buildTranslationMessages, planDirectorImage, planImage, sanitizeTags,
+} from "../src/agent/execution/local_image_workflow.ts";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
 const secret = "sk-" + "z".repeat(28);
 const translation = {
-  char_count: 3, framing: "landscape", tags: "3girls, solo, ALONE, **smile**, 微笑, SMILE, masterpiece",
+  char_count: 3, framing: "landscape", tags: "3girls, solo, ALONE, **smile**, SMILE, masterpiece, window, waving, indoors, side light",
   zones: ["1girl, red hair", "1girl, blue hair", "1girl, black hair"],
 };
 const scene = "三人在窗前挥手";
@@ -112,9 +114,226 @@ describe("inline image protocol", () => {
       expect(filter.finish().cleanContent).toBe("甲[[微笑]乙");
     }
   });
+
+  test("recovers Markdown-mutated 9B tags, comma styles and echoed meta lines without touching ordinary links", () => {
+    const leaked = "哥哥，你叫我来了？\n\n[![酒红色真丝睡裙在昏暗灯光下泛着光泽，她半跪在床边](style=night,dramatic)\n\n（系统会自动隐藏该标记并生成插图）";
+    const filter = createInlineImageTagFilter();
+    const streamed = [...leaked].map(c => filter.push(c)).join("");
+    expect(streamed).not.toContain("style=night");
+    expect(streamed).not.toContain("[![");
+    expect(filter.finish(leaked)).toEqual({
+      cleanContent: "哥哥，你叫我来了？",
+      directives: [{ sceneZh: "酒红色真丝睡裙在昏暗灯光下泛着光泽，她半跪在床边", styleHint: "night" }],
+    });
+
+    const singleBracket = createInlineImageTagFilter();
+    singleBracket.push("正文\n[IMG: 雨夜霓虹街角 | style=wai_dramatic,night]");
+    expect(singleBracket.finish()).toEqual({
+      cleanContent: "正文",
+      directives: [{ sceneZh: "雨夜霓虹街角", styleHint: "wai_dramatic" }],
+    });
+
+    const fullWidth = createInlineImageTagFilter();
+    fullWidth.push("正文\n【IMG：窗边晨光｜style=day】");
+    expect(fullWidth.finish()).toEqual({
+      cleanContent: "正文",
+      directives: [{ sceneZh: "窗边晨光", styleHint: "day" }],
+    });
+
+    const normalMarkdown = createInlineImageTagFilter();
+    normalMarkdown.push("看这张图 ![封面](https://example.com/a.png)、![网站标志](/assets/day)、![夜景图标](images/night) 和 [链接](url)");
+    expect(normalMarkdown.finish()).toEqual({
+      cleanContent: "看这张图 ![封面](https://example.com/a.png)、![网站标志](/assets/day)、![夜景图标](images/night) 和 [链接](url)",
+      directives: [],
+    });
+
+    const explicitUnknownStyle = createInlineImageTagFilter();
+    explicitUnknownStyle.push("正文\n![月色下靠窗站立的少女](style=cinematic)");
+    expect(explicitUnknownStyle.finish()).toEqual({
+      cleanContent: "正文",
+      directives: [{ sceneZh: "月色下靠窗站立的少女" }],
+    });
+
+    const echoedCaption = "正文回复。\n[已配插图：浴室里赤足站立。]";
+    const captionFilter = createInlineImageTagFilter();
+    const captionStreamed = [...echoedCaption].map(c => captionFilter.push(c)).join("");
+    expect(captionStreamed).not.toContain("已配插图");
+    expect(captionFilter.finish(echoedCaption)).toEqual({
+      cleanContent: "正文回复。",
+      directives: [],
+    });
+  });
 });
 
 describe("local image boundaries", () => {
+  test("only group casts of three or more get regional instructions", () => {
+    const speaker = { name: "星", appearance: "银发蓝眼" };
+    const others = [{ name: "辰", appearance: "短发" }, { name: "月", appearance: "长发" }];
+    const messages = (mode: "chat_only" | "group_chat", otherPersonas = others) =>
+      buildTranslationMessages({ mode, speaker, otherPersonas, sceneZh: scene });
+    for (const small of [messages("chat_only"), messages("group_chat", others.slice(0, 1))]) {
+      expect(small[0]!.content).not.toMatch(/zones|3 or 4|red dress|rain|handsome|masculine/i);
+    }
+    const group = messages("group_chat");
+    expect(group[0]!.content).toContain('"zones": []');
+    expect(group[1]!.content).toBe("Speaker: 星\nSpeakerAppearance: 银发蓝眼\nOtherCharacters: 辰(短发); 月(长发)\nScene: " + scene);
+  });
+
+  test("manual and director prompts avoid visual examples and reserve zones for large groups", () => {
+    const speaker = { name: "星", appearance: "银发蓝眼" };
+    const others = [{ name: "月" }, { name: "辰", appearance: "短发" }];
+    for (const build of [buildTranslationMessages, buildDirectorTranslationMessages]) {
+      for (const mode of ["group_chat", "chat_only"] as const) {
+        for (const otherPersonas of [others, others.slice(0, 1)]) {
+          const [system] = build({ mode, speaker, sceneZh: scene, otherPersonas, strictEnglishRetry: true });
+          expect(system!.content).not.toMatch(/camera|wine-red hair|red dress|rain|handsome|hair color|eye color|paizuri|cowgirl position|doggystyle|missionary/i);
+          expect(system!.content.includes('"zones": []')).toBe(mode === "group_chat" && otherPersonas.length === 2);
+        }
+      }
+    }
+    const [, user] = buildDirectorTranslationMessages({ mode: "group_chat", speaker, otherPersonas: others,
+      sceneZh: scene, explicitDrawRequest: true, userMessage: "画出来" });
+    expect(user!.content).toBe("Speaker: 星\nSpeakerAppearance: 银发蓝眼\nOtherCharacters: 月; 辰(短发)\nExplicitDrawRequest: true\nUserMessage: 画出来\nAssistantReply: " + scene);
+  });
+
+  test("removes live category prefixes, normalizes counts and filters unrequested equipment", () => {
+    const raw = "1girl 1boy, hair color wine red, eye color amber, hairstyle loose low bun, fabric silk, pose kneeling, "
+      + "expression smiling, setting indoor carpet, lighting warm, body proportions large bust, age mature adult, camera angle front-on, DSLR CAMERA";
+    expect(sanitizeTags(raw, 2)).toBe("1girl, 1boy, wine red, amber, loose low bun, silk, kneeling, smiling, indoor carpet, warm, large bust, mature adult");
+    expect(sanitizeTags("camera angle front-on, wine‑red hair", 1, "她拿着相机")).toBe("camera angle front-on, wine-red hair");
+    expect(sanitizeTags("1girl, long legs, close up, floor, speech bubble, text", 1)).toBe("1girl, long legs, cowboy shot, floor");
+    expect(sanitizeTags("1girl, amber eyes, close-up, smiling", 1)).toBe("1girl, amber eyes, close-up, smiling");
+  });
+
+  test("off-screen address stays portrait while visible interaction and male traits preserve two bodies", () => {
+    const plan = (sceneZh: string, userMessage = "", tags = "1girl 1boy, dress") =>
+      planImage(JSON.stringify({ people_count: 2, framing: "landscape", tags }), sceneZh, "auto", { expectedSolo: true, userMessage });
+    expect(plan("哥哥，我坐在窗边。")).toMatchObject({ count: 1, tags: "1girl, dress", width: 832, height: 1216 });
+    expect(plan("她跨坐在他腿上拥抱")).toMatchObject({ count: 2, tags: "1girl, 1boy, dress", width: 1024, height: 704 });
+    expect(plan("窗边", "两人并肩")).toMatchObject({ count: 2 });
+    expect(planImage(
+      JSON.stringify({ people_count: 2, framing: "portrait", tags: "1girl, 1boy, pov, explicit, nsfw, fellatio, kneeling, long legs, close up" }),
+      "她跪在浴缸边用嘴服侍", "auto", { expectedSolo: true },
+    )).toMatchObject({ count: 2, width: 832, height: 1216 });
+    expect(planImage(
+      JSON.stringify({ people_count: 1, framing: "portrait", tags: ["1girl", "nude", "nipples", "bathroom"] }),
+      "浴室里赤裸站立", "auto", { expectedSolo: true },
+    ).tags).toBe("1girl, nude, nipples, bathroom, nsfw, explicit, uncensored");
+    const explicitPlan = planDirectorImage(
+      JSON.stringify({ should_draw: true, scene_zh: "她跪地仰头", style: "glossy", people_count: 1, framing: "portrait", tags: "1girl, kneeling, looking up" }),
+      "我直接跪下来用嘴含住你的下身，湿漉漉的眼眸仰望着你", "auto", { expectedSolo: true, userMessage: "用嘴" },
+    );
+    expect(explicitPlan).toMatchObject({
+      shouldDraw: true, width: 832, height: 1216, explicitSkinMode: true,
+      tags: "1girl, 1boy, kneeling, looking up, fellatio, oral, deepthroat, penis in mouth, sucking, penis, pov, partial male presence, faceless male, nsfw, explicit, uncensored",
+    });
+    if (explicitPlan.shouldDraw) {
+      const explicitGraph = buildImageWorkflow(explicitPlan, 7);
+      const loraNames = Object.values(explicitGraph).filter(n => n.class_type === "LoraLoader").map(n => n.inputs.lora_name);
+      expect(loraNames).toEqual(["illustrious_detailer.safetensors"]);
+      expect(String(explicitGraph[7]!.inputs.text)).toContain("split screen, panel, multiple views, extra person, duplicate");
+    }
+
+    const slotPenetration = planDirectorImage(
+      JSON.stringify({
+        should_draw: true, scene_zh: "柳软软靠在浴缸边被按住进入，长发散开在水面", style: "glossy",
+        people_count: 1, framing: "medium", male_presence: "partial_pov",
+        clothing: "bathing suit, red dress, wet skin", action: "pressed against bathtub wall, fellatio, body curve, body angle, body shape, body detail",
+        expression: "glowing, intense, blushing", background: "warm dim lighting",
+      }),
+      "我直接转过身，用身体顶住浴缸边缘，主动抬起腿陷进温热的水里，张开嘴，舌尖轻舔过下唇，眼神迷离而渴望，仰起头呻吟，狠狠地插进来", "auto",
+      { expectedSolo: true, speakerAppearance: "成年成熟御姐，酒红松散低盘发、琥珀眼、眼下小痣，巨乳细腰细长腿", userMessage: "把你按在浴缸里，狠狠的插进去", stillNude: true },
+    );
+    expect(slotPenetration).toMatchObject({ shouldDraw: true, width: 832, height: 1216, explicitSkinMode: true, maturePortrait: true });
+    if (slotPenetration.shouldDraw) {
+      expect(slotPenetration.tags).toContain("mature female, tall adult woman, refined mature face, dark red hair, red hair, long hair, loose low bun, amber eyes, mole under eye, large breasts, narrow waist, long slender legs, blushing, half-closed eyes, hazy eyes, bedroom eyes, aroused, lustful, licking lips, tongue out");
+      expect(slotPenetration.tags).toContain("sex, vaginal, vaginal penetration, penis inserted, thrusting");
+      expect(slotPenetration.tags).toContain("bathtub, warm bath water, wet ceramic tiles, steam, bathroom");
+      expect(slotPenetration.tags).toContain("partial male presence, faceless male");
+      expect(slotPenetration.tags).not.toMatch(/\bfellatio\b|body shape|body detail|bathing suit|red dress|\bglowing\b|\bintense\b/);
+      const slotGraph = buildImageWorkflow(slotPenetration, 99);
+      expect(String(slotGraph[22]!.inputs.text)).toContain("refined mature face, dark red hair, red hair, long hair, loose low bun, amber eyes, mole under eye, blushing, half-closed eyes");
+      expect(String(slotGraph[22]!.inputs.text)).not.toContain("bathtub");
+      expect(slotGraph[21]!.inputs.positive).toEqual(["22", 0]);
+    }
+    expect(planDirectorImage(
+      JSON.stringify({ should_draw: true, scene_zh: "咖啡馆窗边微笑", style: "day", people_count: 1, framing: "portrait", tags: "1girl, white sweater, latte, smiling" }),
+      "午后阳光下我穿着白色毛衣在咖啡馆对你微笑", "auto", { expectedSolo: true, userMessage: "看看你在咖啡馆干嘛" },
+    )).toMatchObject({ shouldDraw: true, explicitSkinMode: false, tags: "1girl, white sweater, latte, smiling" });
+    for (const trait of ["short hair boy", "beard", "mustache", "suit man", "male focus"]) {
+      expect(plan("窗边", "", "1girl, 1boy, " + trait).count).toBe(2);
+    }
+  });
+
+  test("director parses decisions, normalizes styles and uses the bounded fallback scene", () => {
+    expect(planDirectorImage('<think>{}</think>{"should_draw":false}', scene, "auto")).toEqual({ shouldDraw: false });
+    for (const style of ["day", "night", "glossy", "dramatic", "raw", "auto", "invalid"]) {
+      const raw = JSON.stringify({ should_draw: false, scene_zh: " ", style, people_count: 1, tags: "1girl" });
+      expect(planDirectorImage(raw, "光".repeat(130), "wai", { explicitDrawRequest: true })).toMatchObject({
+        shouldDraw: true, sceneZh: "光".repeat(120), style: ["auto", "invalid"].includes(style) ? "wai" : "wai_" + style,
+      });
+    }
+  });
+
+  test("count precedence, legacy counts, Han leakage and explicit maturity anchors", () => {
+    const plan = (tags: string, speakerAppearance?: string) =>
+      planImage(JSON.stringify({ people_count: 23, char_count: 4, tags }), "我在窗边", "auto", { expectedSolo: true, speakerAppearance });
+    expect(plan("wine‑red hair, dress, 侧光")).toMatchObject({ count: 1, tags: "1girl, wine-red hair, dress", hadCjkLeakage: true });
+    expect(plan("1girl, loli, child, smile", "成熟")).toMatchObject({
+      tags: "1girl, mature female, tall adult woman, refined mature face, smile", hadCjkLeakage: false, maturePortrait: true,
+    });
+    expect(plan("smile", "御姐").tags).toBe("1girl, mature female, tall adult woman, refined mature face, smile");
+    expect(plan("1girl, adult woman", "成年")).toMatchObject({ tags: "1girl, adult woman", maturePortrait: false });
+
+    const hairAnchorPlan = plan(
+      "1girl, adult, female, mature, long hair, low ponytail, small eye mole, large breasts, red, nude",
+      "成年成熟御姐，酒红松散低盘发、琥珀眼、眼下小痣",
+    );
+    expect(hairAnchorPlan).toMatchObject({
+      maturePortrait: true,
+      tags: "1girl, amber eyes, mature female, tall adult woman, refined mature face, dark red hair, red hair, long hair, low ponytail, small eye mole, large breasts, nude, nsfw, explicit, uncensored",
+    });
+    const matureGraph = buildImageWorkflow(
+      planImage(JSON.stringify({ people_count: 1, framing: "portrait", tags: "1girl, silk robe, wine-red hair, amber eyes" }), "室内丝绸家居服", "wai_glossy", {
+        expectedSolo: true, speakerAppearance: "成年成熟御姐，酒红松散低盘发、琥珀眼",
+      }),
+      42,
+    );
+    expect(String(matureGraph[7]!.inputs.text)).toContain("childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes");
+    const matureLoras = Object.values(matureGraph).filter(n => n.class_type === "LoraLoader").map(n => [n.inputs.lora_name, n.inputs.strength_model]);
+    expect(matureLoras).toEqual([
+      ["moriimee_gothic_niji_il.safetensors", 0.25],
+      ["s1_dramatic_lighting_il.safetensors", 0.3],
+      ["illustrious_detailer.safetensors", 0.5],
+    ]);
+
+    const cutePlan = plan("1girl, twin tails, smile", "可爱少女，银发蓝眼");
+    expect(cutePlan).toMatchObject({ maturePortrait: false, tags: "1girl, blue eyes, silver hair, twin tails, smile" });
+    const cuteGraph = buildImageWorkflow(cutePlan, 42);
+    expect(String(cuteGraph[7]!.inputs.text)).not.toContain("oversized moe eyes");
+    expect(plan("male focus, skirt").tags).toBe("male focus, skirt");
+    expect(plan("1girl, 1boy, solo")).toMatchObject({ count: 1, tags: "1girl" });
+    expect(plan("3boys, alone").count).toBe(3);
+    expect(plan("4girls").count).toBe(4);
+    expect(planImage(JSON.stringify({ char_count: 1, tags: "1girl, smile" }), "她已成年", "auto"))
+      .toMatchObject({ count: 1, tags: "1girl, mature female, smile" });
+    expect(planImage(JSON.stringify({ ...translation, zones: ["1girl, 蓝眼", "1girl", "1girl"] }), scene, "auto"))
+      .toMatchObject({ count: 3, hadCjkLeakage: true });
+    for (const people_count of [-1, 1.5, "1"]) {
+      expect(() => planImage(JSON.stringify({ people_count, tags: "1girl" }), scene, "auto")).toThrow();
+    }
+  });
+
+  test("cold mDNS probes recover once while a failed IP probe is never repeated", async () => {
+    const { app, calls } = fixture(async (url, init) => {
+      if (calls.filter(c => c.path === new URL(url).pathname).length === 1) throw new Error("cold probe");
+      return success(url, init);
+    });
+    app.localImageService.updateSettings({ comfyUrl: "http://studio.local:8188", promptLlmUrl: "http://127.0.0.1:8081" });
+    expect(await app.localImageService.checkHealth()).toMatchObject({ comfy: { ok: true }, promptLlm: { ok: false } });
+    expect(calls.map(c => c.path)).toEqual(["/api/system_stats", "/health", "/api/system_stats"]);
+  });
+
   test("appearance frontmatter, old sessions, patch and pull-group validation", () => {
     const { app, member, direct } = fixture();
     const store = app.sideChats.personas;
@@ -206,7 +425,273 @@ describe("local image boundaries", () => {
   });
 });
 
+const prose = "我靠在窗边，抬起手，银色长发在灯光下微微晃动。";
+const draw = { should_draw: true, scene_zh: "星倚窗抬手", style: "night", people_count: 1,
+  framing: "portrait", tags: "1girl, silver hair, blue eyes, window, waving, indoors" };
+const decision = (value: unknown) => Response.json({ choices: [{ message: { content: JSON.stringify(value) } }] });
+const directorFetch: ImageFetch = async (url, init) => url.endsWith("/v1/chat/completions") ? decision(draw) : success(url, init);
+
+describe("post-turn visual director", () => {
+  test("pure prose commits before the decision, then pending → ready → text projection", async () => {
+    const { app, calls, create, events } = fixture(directorFetch);
+    const llm = model([prose]);
+    const sessionId = create();
+    const send = (content: string) => app.runtime.sendMessage({ sessionId, content }).completion;
+    const { assistantMessage } = await send("继续讲讲");
+    expect(assistantMessage.content).toBe(prose);
+    expect(assistantMessage.metadata.generatedImages).toBeUndefined();
+    await app.localImageService.whenIdle();
+    expect(llm[0]).not.toMatch(/自动配图格式|\[\[IMG:/);
+    expect(calls.map(c => c.path)).toEqual(["/v1/chat/completions", "/api/prompt", "/api/history/job", "/api/view"]);
+    const request = JSON.parse(calls[0]!.body);
+    expect(request).toMatchObject({ temperature: 0.15, max_tokens: 380, stream: false });
+    expect(request.messages[0].content).toContain("should_draw");
+    expect(request.messages[1].content).toBe("Speaker: 星\nSpeakerAppearance: 银发蓝眼\nUserMessage: 继续讲讲\nAssistantReply: " + prose);
+    expect(events.filter(e => e.type === "message.completed" || e.type === "message.updated")
+      .map(e => e.message.metadata.generatedImages?.[0]?.status)).toEqual([undefined, "pending", "ready"]);
+    const image = app.db.getMessage(assistantMessage.id)!.metadata.generatedImages![0]!;
+    expect(image).toMatchObject({ status: "ready", sceneZh: draw.scene_zh, style: "wai_night" });
+    expect(app.localImageService.readSessionImage(sessionId, image.id)).toEqual(png);
+    app.sideChats.patchSideChat(sessionId, { illustrationMode: "off" });
+    await send("然后呢");
+    expect(llm[1]).not.toContain("[已配插图：");
+    app.sideChats.patchSideChat(sessionId, { illustrationMode: "model" });
+    await send("接着看看");
+    await app.localImageService.whenIdle();
+    const secondEval = calls.filter(c => c.path === "/v1/chat/completions").at(-1)!;
+    expect(JSON.parse(secondEval.body).messages[1].content).not.toContain("PreviousScene:");
+    expect(JSON.parse(secondEval.body).messages[1].content).not.toContain(draw.scene_zh);
+  });
+
+  test("a pending director render is not projected into the next turn", async () => {
+    const rendering = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<Response>();
+    const { app, create } = fixture(async (url, init) => {
+      if (!url.endsWith("/api/prompt")) return directorFetch(url, init);
+      rendering.resolve();
+      return held.promise;
+    });
+    const sessionId = create();
+    const llm = model([prose]);
+    const send = (content: string) => app.runtime.sendMessage({ sessionId, content }).completion;
+    const { assistantMessage } = await send("继续讲讲");
+    await rendering.promise;
+    expect(app.db.getMessage(assistantMessage.id)?.metadata.generatedImages?.[0]?.status).toBe("pending");
+    await send("先别画图了");
+    expect(llm[1]).not.toContain("[已配插图：");
+    held.resolve(Response.json({ prompt_id: "job" }));
+    await app.localImageService.whenIdle();
+  });
+
+  test.each([["你好", 0], [prose, 1]] as const)("no card or render on skipped reply %s", async (reply, expectedCalls) => {
+    const { app, calls, events, create } = fixture(async () => decision({ should_draw: false }));
+    model([reply]);
+    const { assistantMessage } = await app.runtime.sendMessage({ sessionId: create(), content: "继续讲讲" }).completion;
+    await app.localImageService.whenIdle();
+    expect(calls.map(c => c.path)).toEqual(Array(expectedCalls).fill("/v1/chat/completions"));
+    expect(app.db.getMessage(assistantMessage.id)?.metadata.generatedImages).toBeUndefined();
+    expect(events.filter(e => e.type === "message.updated")).toHaveLength(0);
+  });
+
+  test("pause persists across neutral turns until the latest explicit request", async () => {
+    const { app, create, calls } = fixture(directorFetch);
+    model([prose]);
+    const sessionId = create();
+    for (const content of ["先别画图了", "继续讲讲", "画出来看看"]) {
+      await app.runtime.sendMessage({ sessionId, content }).completion;
+      await app.localImageService.whenIdle();
+      if (content !== "画出来看看") expect(calls).toHaveLength(0);
+    }
+    expect(calls[0]!.body).toContain("ExplicitDrawRequest: true");
+    expect(calls.filter(c => c.path === "/api/prompt")).toHaveLength(1);
+  });
+
+  test("offline director only reports an error for an explicit request", async () => {
+    const { app, create, calls, events } = fixture(async () => { throw new Error("offline"); });
+    model([prose]);
+    const sessionId = create();
+    for (const content of ["继续讲讲", "画出来看看"]) {
+      const { assistantMessage } = await app.runtime.sendMessage({ sessionId, content }).completion;
+      await app.localImageService.whenIdle();
+      const msg = app.db.getMessage(assistantMessage.id)!;
+      expect(msg.status).toBe("committed");
+      if (content === "继续讲讲") expect(msg.metadata.generatedImages).toBeUndefined();
+      else expect(msg.metadata.generatedImages?.[0]).toMatchObject({ status: "error", error: "配图评估失败" });
+    }
+    expect(events.filter(e => e.type === "message.updated")).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+  });
+
+  test.each(["1girl, 侧光", "camera angle front-on"])("director retries a weak translation only once for %s", async tags => {
+    const { app, create, calls } = fixture(async (url, init) => calls.length === 1
+      ? decision({ ...draw, tags }) : directorFetch(url, init));
+    model(["好"]);
+    await app.runtime.sendMessage({ sessionId: create(), content: "画出来看看" }).completion;
+    await app.localImageService.whenIdle();
+    expect(calls.map(c => c.path)).toEqual(["/v1/chat/completions", "/v1/chat/completions", "/api/prompt", "/api/history/job", "/api/view"]);
+    expect(JSON.parse(calls[1]!.body).temperature).toBe(0.1);
+    expect(calls[1]!.body).toContain("previous output");
+    expect(calls[2]!.body).toContain(draw.tags);
+  });
+
+  test("rejects sensitive director inputs and output without publishing metadata", async () => {
+    const { app, calls, events, create, member } = fixture(async () => decision({ ...draw, scene_zh: secret }));
+    const sessionId = create();
+    const msg = app.db.insertMessage({ sessionId, role: "assistant", content: prose, status: "committed" });
+    const input = { sessionId, messageId: msg.id, explicitDrawRequest: true, userMessage: "画出来", assistantReply: prose, personas: [member] };
+    for (const patch of [{ userMessage: secret }, { assistantReply: secret }, { personas: [{ ...member, appearance: secret }] }]) {
+      expect(() => app.localImageService.evaluateAndIllustrate({ ...input, ...patch })).toThrow();
+    }
+    expect(calls).toHaveLength(0);
+    app.localImageService.evaluateAndIllustrate(input);
+    await app.localImageService.whenIdle();
+    expect(calls).toHaveLength(1);
+    expect(events.filter(e => e.type === "message.updated")).toHaveLength(0);
+    expect(app.db.getMessage(msg.id)?.metadata.generatedImages).toBeUndefined();
+  });
+
+  test.each(["cancel", "delete", "forget", "supersede"])("%s during evaluation cannot publish or write a late image", async action => {
+    const held = Promise.withResolvers<Response>();
+    const entered = Promise.withResolvers<AbortSignal>();
+    const { app, dir, events, calls, create } = fixture(async (_, init) => { entered.resolve(init.signal!); return held.promise; });
+    model([prose]);
+    const sessionId = create();
+    const { assistantMessage } = await app.runtime.sendMessage({ sessionId, content: "画出来" }).completion;
+    const signal = await entered.promise;
+    if (action === "cancel") app.localImageService.cancelSession(sessionId);
+    if (action === "delete") await app.sideChats.deleteSideChat(sessionId);
+    if (action === "forget") app.forgetAndBackup.forget({ sourceRef: "message:" + assistantMessage.id });
+    if (action === "supersede") app.runtime.notifyMessagesSupersededSync(sessionId, [assistantMessage.id]);
+    held.resolve(decision(draw));
+    await app.localImageService.whenIdle();
+    expect(signal.aborted).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(events.filter(e => e.type === "message.updated")).toHaveLength(0);
+    expect(app.db.getMessage(assistantMessage.id)?.metadata.generatedImages).toBeUndefined();
+    expect(fs.existsSync(path.join(dir, "side_chat_images", sessionId))).toBe(false);
+  });
+
+  test("group relay reserves the explicit draw budget while the director is still evaluating", async () => {
+    const held = Promise.withResolvers<Response>();
+    const { app, calls, direct, member } = fixture(async (url, init) => url.endsWith("/v1/chat/completions") ? held.promise : success(url, init));
+    const llm = model([prose]);
+    const peer = app.sideChats.personas.save({ name: "辰", content: "Y" });
+    app.localImageService.updateSettings({ enabled: true, maxPerTurn: 1 });
+    const { sessionId } = app.sideChats.createSideChat({ privacyMode: direct.privacyMode, presetId: direct.presetId,
+      mode: "group_chat", illustrationMode: "model", participantPersonaIds: [member.id, peer.id],
+      directorMode: "deterministic", maxAutoReplies: 3 });
+    const relay = app.runtime.groups.submitUserTurn({ sessionId, content: "画出来看看" });
+    if ("deduplicated" in relay) throw new Error("Unexpected replay.");
+    const result = await relay.completion;
+    expect(result.assistantMessages).toHaveLength(3);
+    for (const body of llm) expect(body).not.toMatch(/自动配图格式|\[\[IMG:/);
+    held.resolve(decision(draw));
+    await app.localImageService.whenIdle();
+    expect(calls.filter(c => c.path === "/v1/chat/completions")).toHaveLength(1);
+    expect(calls.filter(c => c.path === "/api/prompt")).toHaveLength(1);
+  });
+});
+
 describe("local_only image pipeline", () => {
+  test("automatic and manual first-person scenes bind the speaker without leaking templates or persona body", async () => {
+    const { app, api, create, calls } = fixture();
+    const dialogue = "你终于来了，我正站在窗边。";
+    const llm = model([dialogue, "\n[[IMG: 我站在窗边 | style=auto]]"]);
+    const sessionId = create();
+    const { assistantMessage } = await app.runtime.sendMessage({ sessionId, content: "画我看到的画面" }).completion;
+    await app.localImageService.whenIdle();
+    expect(llm[0]).not.toMatch(/在场人物外貌|自动配图格式|\[\[IMG:/);
+    expect(llm[0]).toContain("仅输出文本，不调用工具。");
+    expect(llm[0]).not.toMatch(/酒红|琥珀/);
+    expect(JSON.parse(llm[0]!)).toMatchObject({
+      temperature: 0.92, top_p: 0.95, min_p: 0.06, presence_penalty: 0.55, presence_context_size: 900,
+      xtc_probability: 0.25, xtc_threshold: 0.15,
+    });
+    const msg = app.db.insertMessage({ sessionId, role: "assistant", content: dialogue, status: "committed" });
+    expect((await api(`/api/side-chats/${sessionId}/messages/${msg.id}/illustrate`, {})).status).toBe(202);
+    await app.localImageService.whenIdle();
+    expect(assistantMessage.metadata.generatedImages).toHaveLength(1);
+    const requests = calls.filter(c => c.path === "/v1/chat/completions").map(c => JSON.parse(c.body));
+    expect(requests).toHaveLength(2);
+    for (const [i, request] of requests.entries()) {
+      expect(request).toMatchObject({ temperature: 0.2, top_p: 0.9, frequency_penalty: 0.4, presence_penalty: 0.25, max_tokens: 360, stream: false });
+      const [system, user] = request.messages;
+      expect(system.content).toContain("people_count");
+      expect(system.content).not.toMatch(/zones|3 or 4|char_count/);
+      expect(user.content).toBe("Speaker: 星\nSpeakerAppearance: 银发蓝眼\nScene: " + (i ? dialogue : "我站在窗边"));
+    }
+  });
+
+  test("manual group redraw uses the recorded relay speaker and only the other cards' appearances", async () => {
+    const { app, api, member, direct, calls } = fixture();
+    const peer = app.sideChats.personas.save({ name: "辰", content: "PRIVATE_BODY", appearance: "短发" });
+    const third = app.sideChats.personas.save({ name: "月", content: "OTHER_BODY", appearance: "长发" });
+    const { sessionId } = app.sideChats.createSideChat({
+      privacyMode: direct.privacyMode, presetId: direct.presetId, mode: "group_chat",
+      participantPersonaIds: [member.id, peer.id, third.id], directorMode: "deterministic",
+    });
+    app.localImageService.updateSettings({ enabled: true });
+    const groupRelay = { relayId: "relay", speakerPersonaId: peer.id, batonIndex: 0, maxBatons: 1, isBudgetLastBaton: true };
+    const msg = app.db.insertMessage({ sessionId, role: "assistant", content: scene, status: "committed", metadata: { groupRelay } });
+    expect((await api(`/api/side-chats/${sessionId}/messages/${msg.id}/illustrate`, {})).status).toBe(202);
+    await app.localImageService.whenIdle();
+    const [system, user] = JSON.parse(calls[0]!.body).messages;
+    expect(system.content).toContain('"zones": []');
+    expect(user.content).toBe("Speaker: 辰\nSpeakerAppearance: 短发\nOtherCharacters: 星(银发蓝眼); 月(长发)\nScene: " + scene);
+  });
+
+  test.each([
+    "1girl, longhair, red dress, silk, lace,跪, 地毯, 室内, 暖光, 侧光, 中景",
+    "1girl, longhair, red dress, silk, lace",
+    "1girl, longhair, red dress, silk, lace, indoors, 侧光",
+    "室内，侧光",
+  ])("retries exactly once and renders the corrected speaker traits for %s", async first => {
+    const clean = "1girl, silver hair, blue eyes, kneeling, carpet, indoors, side light";
+    let attempts = 0;
+    const { app, calls, create } = fixture(async (url, init) => {
+      if (!url.endsWith("/v1/chat/completions")) return success(url, init);
+      const tags = ++attempts === 1 ? first : clean;
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ people_count: 1, tags }) } }] });
+    });
+    model(["正文\n[[IMG: 我跪在地毯上 | style=auto]]"]);
+    const sessionId = create();
+    await app.runtime.sendMessage({ sessionId, content: "请画" }).completion;
+    await app.localImageService.whenIdle();
+    expect(attempts).toBe(2);
+    const retry = JSON.parse(calls[1]!.body);
+    expect(retry.temperature).toBe(0.1);
+    expect(retry.messages[0].content).toContain("previous output");
+    expect(retry.messages[1]).toEqual(JSON.parse(calls[0]!.body).messages[1]);
+    expect(calls.filter(c => c.path === "/api/prompt")).toHaveLength(1);
+    const positive = JSON.parse(calls[2]!.body).prompt["6"].inputs.text;
+    expect(positive).toContain(clean);
+    expect(positive).not.toMatch(/red dress|\p{Script=Han}/u);
+  });
+
+  test("failed or poorer refinements preserve the first valid translation", async () => {
+    const original = "1girl, silver hair, blue eyes";
+    const replies = [original, secret, original, "1girl", original, "1girl, silver hair, blue eyes, smile, 侧光", "室内", "侧光"];
+    const { app, api, calls, create } = fixture(async (url, init) => {
+      if (!url.endsWith("/v1/chat/completions")) return success(url, init);
+      const content = JSON.stringify({ people_count: 1, tags: replies.shift() });
+      return Response.json({ choices: [{ message: { content } }] });
+    });
+    const sessionId = create();
+    const msg = app.db.insertMessage({ sessionId, role: "assistant", content: "我在窗边", status: "committed" });
+    for (let i = 0; i < 4; i++) {
+      expect((await api(`/api/side-chats/${sessionId}/messages/${msg.id}/illustrate`, {})).status).toBe(202);
+      await app.localImageService.whenIdle();
+    }
+    expect(replies).toHaveLength(0);
+    expect(app.db.getMessage(msg.id)?.metadata.generatedImages?.map(img => img.status)).toEqual(["ready", "ready", "ready", "error"]);
+    const renders = calls.filter(c => c.path === "/api/prompt");
+    expect(renders).toHaveLength(3);
+    for (const render of renders) {
+      expect(render.body).toContain(original);
+      expect(render.body).not.toContain(secret);
+    }
+  });
+
   test("9B streaming → pending → zoned 4B/Comfy → ready → protected PNG → text-only memory → redraw → delete", async () => {
     const { app, events, calls, dir, api, create } = fixture();
     const llm = model();
@@ -225,7 +710,7 @@ describe("local_only image pipeline", () => {
     const message = app.db.getMessage(assistantMessage.id)!;
     const image = message.metadata.generatedImages![0]!;
     expect(message.metadata.images).toBeUndefined();
-    expect(image).toMatchObject({ status: "ready", style: "wai_night", sceneZh: scene, tags: "3girls, smile",
+    expect(image).toMatchObject({ status: "ready", style: "wai_night", sceneZh: scene, tags: "3girls, smile, window, waving, indoors, side light",
       zones: translation.zones, sizeBytes: png.length, mimeType: "image/png", width: 1, height: 1 });
     expect(calls.map(c => c.path)).toEqual(["/v1/chat/completions", "/api/prompt", "/api/history/job", "/api/view"]);
     expect(calls[0]!.body).toContain("银发蓝眼");
@@ -253,9 +738,9 @@ describe("local_only image pipeline", () => {
     expect(() => app.localImageService.readSessionImage(sessionId, "link")).toThrow();
     app.sideChats.patchSideChat(sessionId, { illustrationMode: "off" });
     await send("换个角度");
-    expect(llm[0]).toContain("[[IMG:");
+    expect(llm[0]).not.toContain("[[IMG:");
     expect(llm[1]).not.toContain("[[IMG:");
-    expect(llm[1]).toContain("[已配插图：" + scene + "]");
+    expect(llm[1]).not.toContain("[已配插图：");
     expect(llm[1]).not.toContain("base64");
     expect(llm[1]).not.toContain("image_url");
     expect(calls).toHaveLength(4);
@@ -270,7 +755,7 @@ describe("local_only image pipeline", () => {
   test("only last baton or explicit intent enables a relay, hard budget survives unsolicited tags", async () => {
     const { app, direct, member, calls } = fixture();
     const llm = model(["正文", directive]);
-    const peer = app.sideChats.personas.save({ name: "辰", content: "Y" });
+    const peer = app.sideChats.personas.save({ name: "辰", content: "Y", appearance: "短发" });
     const { sessionId } = app.sideChats.createSideChat({
       privacyMode: direct.privacyMode, presetId: direct.presetId, mode: "group_chat", illustrationMode: "model",
       participantPersonaIds: [member.id, peer.id], directorMode: "deterministic", maxAutoReplies: 3,
@@ -284,9 +769,15 @@ describe("local_only image pipeline", () => {
       const result = await relay.completion;
       await app.localImageService.whenIdle();
       expect(result.relayStatus).toBe("completed");
-      expect(llm.splice(0).map(body => body.includes("[[IMG:"))).toEqual([...permitted]);
+      expect(llm).toHaveLength(3);
+      for (const body of llm.splice(0)) expect(body).not.toMatch(/自动配图格式|\[\[IMG:/);
       expect(result.assistantMessages.map(m => !!m.metadata.generatedImages)).toEqual([...permitted]);
       expect(result.assistantMessages.every(m => m.content === "正文")).toBe(true);
+      const speakers = result.assistantMessages.filter(m => m.metadata.generatedImages).map(m => m.metadata.speakerPersonaId);
+      const prompts = calls.filter(c => c.path === "/v1/chat/completions").map(c => JSON.parse(c.body).messages[1].content);
+      expect(prompts).toEqual(speakers.map(id => (id === member.id
+        ? "Speaker: 星\nSpeakerAppearance: 银发蓝眼\nOtherCharacters: 辰(短发)"
+        : "Speaker: 辰\nSpeakerAppearance: 短发\nOtherCharacters: 星(银发蓝眼)") + "\nScene: " + scene));
       expect(calls.splice(0).filter(c => c.path === "/api/prompt")).toHaveLength(limit);
     }
   });

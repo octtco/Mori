@@ -388,7 +388,7 @@ test("Shadow 迟到不能覆盖新 attempt，正常回写只修改 shadowReview"
   const id = workSession.id;
   const first = app.detail(id).spec.lastAcceptance;
   expect(first?.status).toBe("passed");
-  app.workSessions.controlWorkSession(id, "resume");
+  app.workSessions.controlWorkSession(id, "resume", undefined, { allowCompletedFollowUp: true });
   while (app.workSessions.isRunning(id)) await Bun.sleep(1);
   await Bun.sleep(5);
   const before = app.detail(id).spec;

@@ -416,7 +416,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
       expect(prompt1.promptText).not.toContain("SIDE_CHAT_SECRET_NEVER_TO_ACP");
 
       // 6. Warm session pool reuse on immediate follow-up (same child PID, zero cold start!)
-      app.workSessions.controlWorkSession(detail.session.id, "resume", "Add unit tests too");
+      app.workSessions.controlWorkSession(detail.session.id, "resume", "Add unit tests too", { allowCompletedFollowUp: true });
       await waitFor(() => {
         const s = app.db.getSession(detail.session.id);
         const prompts = readLogEntries(logFile).filter((e) => e.event === "session/prompt");
@@ -427,7 +427,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
 
       // 7. Evict warm process (simulates TTL/restart), resume again -> fresh PID restores via `session/load`!
       await app.acpExecutor.dispose();
-      app.workSessions.controlWorkSession(detail.session.id, "resume", "Verify after restart");
+      app.workSessions.controlWorkSession(detail.session.id, "resume", "Verify after restart", { allowCompletedFollowUp: true });
       await waitFor(() => {
         const s = app.db.getSession(detail.session.id);
         const loads = readLogEntries(logFile).filter((e) => e.event === "session/load");
@@ -767,7 +767,7 @@ test("V06.1 ACP dispatch, live steer and resume revalidate the bound turn withou
     app.db.updateMessage(first.id, { metadata: { superseded: true } });
     const resume = message("resume-body");
     app.workSessions.controlWorkSession(workSession.id, "resume", "Follow up", {
-      callerScope: "full_trust", sourceMessageIds: [resume.id],
+      callerScope: "full_trust", sourceMessageIds: [resume.id], allowCompletedFollowUp: true,
     });
     const resumed = await waitFor(() => prompts()[2]);
     expect(resumed).toContain("resume-body");

@@ -147,7 +147,7 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     if (compat.includeUsage) payload.stream_options = { include_usage: true };
 
     const send = () => this.fetchImpl(`${this.baseUrl}/chat/completions`, {
-      method: "POST", body: JSON.stringify(payload), signal: request.signal,
+      method: "POST", body: JSON.stringify(payload), signal: request.signal, redirect: "error",
       headers: {
         ...(this.options.apiKey?.trim() && { Authorization: `Bearer ${this.options.apiKey}` }),
         "Content-Type": "application/json",

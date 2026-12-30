@@ -163,7 +163,8 @@ test("shared provider keeps independent worker depth across edits, pinned reques
 test("PUT /api/workspace/file saves text in-place with reversible snapshot and rejects invalid writes", async () => {
   const { put, post, get, workspace } = setup();
   workspace.writeFile("notes/walk.md", "# 散步\n第一版内容");
-  const updated = await put("/api/workspace/file", { path: "notes/walk.md", content: "# 散步\n第二版内容" });
+  const initial = await (await get("/api/workspace/file?path=notes/walk.md")).json() as { contentHash: string };
+  const updated = await put("/api/workspace/file", { path: "notes/walk.md", content: "# 散步\n第二版内容", expectedHash: initial.contentHash });
   expect(updated.status).toBe(200);
   const detail = await updated.json() as { content: string; snapshotsCount: number };
   expect(detail.content).toBe("# 散步\n第二版内容");

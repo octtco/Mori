@@ -534,10 +534,40 @@ export type SideChatMode = "standard" | "chat_only" | "group_chat";
 export type SideChatPrivacyMode = "standard" | "local_only";
 export type GroupDirectorMode = "auto" | "deterministic";
 
+export interface ModelProjection {
+  endpointFingerprint: string;
+  model: string;
+  protocol: string;
+  trustRevision: number;
+}
+
+export type ResolvedModelSnapshot = Readonly<ModelProjection & {
+  presetId: string;
+  providerId: string;
+  providerName: string;
+  vendor: string;
+  normalizedBaseUrl: string;
+  bindingRevision: number;
+  effectiveScope: "full_trust";
+  supportedEfforts: readonly ReasoningEffort[];
+  contextWindow: number;
+  isCrossProvider: boolean;
+}>;
+
 export type SideChatModelBinding =
+  | (ModelProjection & {
+      kind: "cloud_preset";
+      presetId: string;
+      providerId: string;
+      provider: string;
+      normalizedBaseUrl: string;
+      bindingRevision: number;
+      channelDataScope: "full_trust";
+    })
   | { kind: "default_slot" } // 仅用于无 spec 且无模型锁的旧旁聊兼容
   | {
       kind: "cloud_slot";
+      bindingRevision?: number;
       slot: "companion" | "worker" | "utility";
       provider: string;
       model: string;
@@ -566,10 +596,13 @@ export interface SideChatSpec {
   personaId?: string | null;           // 仅 chat_only（null = Alcor）
   participantPersonaIds?: string[];    // 仅 group_chat（2..4 个去重 ID）
   includeUserProfile?: boolean;        // 仅定制人设 chat_only / group_chat，默认 false
+  includeAnchorNeighbors?: boolean;
+  anchorExcerpt?: string;
   scenePrompt?: string | null;         // 置顶背景/剧情设定（≤ 4000 字符）
   maxAutoReplies?: number;             // 仅 group_chat（默认 4，范围 2..6）
   illustrationMode?: "off" | "model";
   directorMode?: GroupDirectorMode;    // 仅 group_chat（默认 "auto"）
+  allowCrossSessionPersonaMemory?: boolean; // 仅 group_chat（默认 true，关闭后不参考其他会话角色记忆）
 }
 
 export type LocalModelPreset = Omit<Extract<SideChatModelBinding, { kind: "local_preset" }>, "kind">;
@@ -607,10 +640,13 @@ export interface SideChatRecord {
   personaId?: string | null;
   participantPersonaIds?: string[];
   includeUserProfile?: boolean;
+  includeAnchorNeighbors?: boolean;
+  anchorExcerpt?: string;
   scenePrompt?: string | null;
   maxAutoReplies?: number;
   illustrationMode?: "off" | "model";
   directorMode?: GroupDirectorMode;
+  allowCrossSessionPersonaMemory?: boolean;
   participants?: Array<Pick<PersonaCard, "id" | "name" | "avatar" | "color" | "tagline">>;
   sessionId: string;
   parentSessionId: string;
@@ -685,6 +721,18 @@ export interface LocalImageSettings {
   maxPerTurn: number;
 }
 
+export interface MemoryReference {
+  itemId: string;
+  kind: "memory" | "wiki";
+  version?: string;
+}
+
+export interface MemoryUpdate extends MemoryReference {
+  operation: "created" | "updated" | "candidate";
+  previousVersion?: string;
+  sourceMessageId?: string;
+}
+
 export interface MessageRecord {
   id: string;
   sessionId: string;
@@ -693,6 +741,8 @@ export interface MessageRecord {
   status: MessageStatus;
   dataClass: StoredDataClass;
   metadata: Record<string, unknown> & {
+    memoryRefs?: MemoryReference[];
+    memoryUpdates?: MemoryUpdate[];
     inlineApprovals?: ApprovalRequestRecord[];
     toolTrace?: PersistedToolTraceEntry[];
     images?: MessageImageAttachment[];
@@ -1189,6 +1239,9 @@ export type ModelConversationItem =
 export interface ModelUsage { inputTokens: number; cachedTokens: number; outputTokens: number; estimatedCostUsd: number; }
 
 export interface ModelStreamRequest {
+  resolvedModel?: { provider: ModelProvider; name: string; model: string; protocol: string; isCrossProvider: boolean; endpointFingerprint: string };
+  allowCrossProviderRestricted?: boolean;
+  projectionIdentity?: ModelProjection;
   sessionId: string; parallelToolCalls?: boolean; reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean;
   omitReasoningParameters?: boolean; messageId?: string; roleSlot?: ModelRoleSlot; pool?: BudgetPool;
   taskKind?: TelemetryTaskKind; traceId?: string; spanId?: string; stepIndex?: number; identityHashes?: Record<string, string>;

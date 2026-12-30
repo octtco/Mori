@@ -777,7 +777,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
       expect(digestMsg!.metadata.traceId).toBe(digestMeta.handoffTraceId ?? undefined);
 
       // Verify follow-up resume pass uses task_followup and links to work_handoff!
-      app.workSessions.controlWorkSession(okSpawn.workSession.id, "resume", "再复核一次边界条件");
+      app.workSessions.controlWorkSession(okSpawn.workSession.id, "resume", "再复核一次边界条件", { allowCompletedFollowUp: true });
       for (let i = 0; i < 60 && app.workSessions.isRunning(okSpawn.workSession.id); i += 1) {
         await Bun.sleep(25);
       }

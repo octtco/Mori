@@ -136,7 +136,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
     }
 
     const send = () => this.fetchImpl(`${this.baseUrl}/responses`, {
-      method: "POST", body: JSON.stringify(payload), signal: request.signal,
+      method: "POST", body: JSON.stringify(payload), signal: request.signal, redirect: "error",
       headers: { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json", ...(cacheKey ? { session_id: cacheKey } : {}) },
     });
     let res = await send();

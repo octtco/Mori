@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { resolveContextWindow } from "../core/rolling_context.ts";
+import type { ModelProjection, ResolvedModelSnapshot, SideChatModelBinding } from "../../types.ts";
 import { LiveSlotDescriptorRegistry } from "../execution/side_chat_model.ts";
 import { BUILTIN_PROVIDER_SECRETS, CUSTOM_PROVIDER_SECRET_RE, CredentialBroker, isProviderSecretName, type ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -21,7 +24,7 @@ import {
 } from "./reasoning_capability.ts";
 import {
   CLOUD_PROTOCOLS, CLOUD_PROVIDERS_KEY, VENDORS, buildCloudProvider, checkFields, checkPresetId, checkPublicFields,
-  cleanText, linkDirectModel, normalizeOptionalCloudBaseUrl, providerConnection, readCloudProviders,
+  cleanText, cloudProviderConnectionFingerprint, linkDirectModel, normalizeOptionalCloudBaseUrl, providerConnection, readCloudProviders,
   type CloudProviderConfig, type CloudProviderInput, type CloudProviderView,
 } from "./cloud_providers.ts";
 
@@ -190,11 +193,79 @@ export interface ModelSettingsManagerOptions {
 }
 
 export class ModelSettingsManager {
+  private readonly forcedRevokedSecrets = new Set<ProviderSecretName>();
+
   constructor(
     private readonly db: KernelDatabase, private readonly gateway: KernelGateway,
     private readonly broker: CredentialBroker, private readonly budget: BudgetLedger,
     private readonly options: ModelSettingsManagerOptions = {},
-  ) {}
+  ) { LiveSlotDescriptorRegistry.settings.set(gateway, this); }
+
+  onTrustChanged?: () => void;
+
+  public conversationCatalog() {
+    const { saved, presets, cloudProviders } = this.readLibrary();
+    const providers = new Map(this.providerViews(cloudProviders, presets).map(p => [p.providerId, p]));
+    const assigned = this.resolveAssignedPresetId(saved.companion ?? this.startupCompanion(saved), presets);
+    const companion = providers.get(presets.find(p => p.presetId === assigned)?.providerId ?? "");
+    const trustedModels = presets.flatMap(p => {
+      const owner = providers.get(p.providerId ?? "");
+      if (!owner?.trustedForConversation || !owner.secretPresent) return [];
+      const base = owner.baseUrl ?? resolveOfficialBaseUrl(owner.protocol, owner.vendor);
+      return [{
+        presetId: p.presetId, providerId: owner.providerId, providerName: owner.name, label: p.label,
+        model: p.model, protocol: owner.protocol, endpointHost: new URL(base).host,
+        trustRevision: owner.trustRevision, connectionFingerprint: owner.connectionFingerprint,
+        supportedEfforts: resolveReasoningCapability(p).supported,
+        isCrossProvider: companion?.connectionFingerprint !== owner.connectionFingerprint,
+      }];
+    });
+    return { trustedModels, companionFingerprint: companion?.connectionFingerprint };
+  }
+
+  public projectionForSlot(slot: ModelRoleSlot): ModelProjection {
+    const { saved, presets, cloudProviders } = this.readLibrary();
+    const info = this.gateway.getSlotInfo(slot);
+    const setting = saved[info.inherited ? "companion" : slot] ?? this.startupCompanion(saved);
+    const id = this.resolveAssignedPresetId(setting, presets);
+    const preset = presets.find(p => p.presetId === id);
+    const config = cloudProviders.find(p => p.providerId === preset?.providerId);
+    const owner = config && this.providerViews([config], presets)[0];
+    return {
+      endpointFingerprint: owner?.connectionFingerprint ?? createHash("sha256").update(JSON.stringify([info.name, setting?.baseUrl, setting?.secretName])).digest("hex").slice(0, 32),
+      protocol: setting?.protocol ?? (info.isMock ? "mock" : info.name),
+      model: info.model, trustRevision: owner?.trustRevision ?? 0,
+    };
+  }
+
+  public resolveTrustedConversationPreset(presetId: string, bindingRevision = 0) {
+    checkPresetId(presetId);
+    const { presets, cloudProviders } = this.readLibrary();
+    const preset = presets.find(p => p.presetId === presetId);
+    if (!preset?.providerId) throw new Error("Invalid conversation preset.");
+    const config = this.requireProvider(cloudProviders, preset.providerId);
+    const [owner] = this.providerViews([config], presets);
+    if (!owner?.trustedForConversation || !owner.secretPresent || this.forcedRevokedSecrets.has(config.secretName)) {
+      throw new Error("当前模型授权已变更，请切换其他可用模型。");
+    }
+    const setting = { ...preset, ...providerConnection(config) };
+    const provider = this.createProvider(setting);
+    const normalizedBaseUrl = new URL(config.baseUrl ?? resolveOfficialBaseUrl(config.protocol, config.vendor)).href.replace(/\/+$/, "");
+    const snapshot: ResolvedModelSnapshot = Object.freeze({
+      presetId, providerId: config.providerId, providerName: config.name, model: preset.model, protocol: config.protocol,
+      vendor: provider.name, normalizedBaseUrl, endpointFingerprint: owner.connectionFingerprint, trustRevision: owner.trustRevision,
+      bindingRevision, effectiveScope: "full_trust", supportedEfforts: Object.freeze(resolveReasoningCapability(setting).supported),
+      contextWindow: resolveContextWindow(preset.model), isCrossProvider: owner.connectionFingerprint !== this.projectionForSlot("companion").endpointFingerprint
+        || provider.name !== this.gateway.getSlotInfo("companion").name,
+    });
+    const binding: Extract<SideChatModelBinding, { kind: "cloud_preset" }> = {
+      kind: "cloud_preset", presetId, providerId: config.providerId, model: preset.model, provider: provider.name,
+      protocol: config.protocol, normalizedBaseUrl, endpointFingerprint: snapshot.endpointFingerprint,
+      trustRevision: snapshot.trustRevision, bindingRevision, channelDataScope: "full_trust",
+    };
+    return { snapshot, binding, provider, name: provider.name, model: preset.model, protocol: config.protocol,
+      isCrossProvider: snapshot.isCrossProvider, endpointFingerprint: snapshot.endpointFingerprint };
+  }
 
   // Until the first explicit assignment, the startup OpenAI connection can own the live companion.
   private startupCompanion(saved: ModelSettings): ModelSlotSetting | undefined {
@@ -214,12 +285,10 @@ export class ModelSettingsManager {
     if (pending?.name === secret && pending.value === null) throw new CloudModelConflict("此密钥正被角色使用，请先切换模型。");
     if (!apiKey) throw new Error("Missing credential: " + secret);
     const baseUrl = normalizeOptionalCloudBaseUrl(s.baseUrl);
-    const options = { apiKey, model: s.model, baseUrl, fetchImpl: this.options.fetchImpl };
-    if (CUSTOM_PROVIDER_SECRET_RE.test(secret)) {
-      // Redirects can forward custom headers such as x-api-key to a different origin.
-      const send = this.options.fetchImpl ?? fetch;
-      options.fetchImpl = ((url, init) => send(url, { ...init, redirect: "error" })) as typeof fetch;
-    }
+    // Reject cross-origin redirects for ALL cloud credentials so API keys / Bearer tokens never leak across origins.
+    const send = this.options.fetchImpl ?? fetch;
+    const noRedirectFetch = ((url, init) => send(url, { ...init, redirect: "error" })) as typeof fetch;
+    const options = { apiKey, model: s.model, baseUrl, fetchImpl: noRedirectFetch };
     if (s.protocol === "anthropic") return new AnthropicMessagesProvider(options);
     if (s.protocol === "openai_responses") return new OpenAIResponsesProvider(options);
     if (s.protocol === "chat_completions") return new OpenAIChatCompletionsProvider({ ...options, vendor: s.vendor });
@@ -341,6 +410,24 @@ export class ModelSettingsManager {
     checkPublicFields(fields, secrets);
   }
 
+  private revokeTrustForSecret(
+    cloudProviders: CloudProviderConfig[],
+    secretName: ProviderSecretName,
+    alreadyBumpedProviderId?: string,
+  ): { nextProviders: CloudProviderConfig[]; revokedIds: string[]; changed: boolean } {
+    const revokedIds: string[] = [];
+    let changed = false;
+    const nextProviders = cloudProviders.map((provider) => {
+      if (provider.secretName !== secretName) return provider;
+      if (alreadyBumpedProviderId && provider.providerId === alreadyBumpedProviderId) return provider;
+      if (provider.trustedForConversation === true) revokedIds.push(provider.providerId);
+      changed = true;
+      const { trustedForConversation: _drop, ...rest } = provider;
+      return { ...rest, trustRevision: (provider.trustRevision ?? 0) + 1 };
+    });
+    return { nextProviders, revokedIds, changed };
+  }
+
   private providerViews(providers: CloudProviderConfig[], presets: CloudModelPreset[]): CloudProviderView[] {
     const counts = new Map<string, number>();
     for (const { providerId } of presets) {
@@ -348,7 +435,20 @@ export class ModelSettingsManager {
     }
     return providers.map(provider => {
       const { present, source, maskedPreview } = this.broker.getProviderSecretStatus(provider.secretName);
-      return { ...provider, secretPresent: present, secretSource: source, maskedPreview, modelCount: counts.get(provider.providerId) ?? 0 };
+      const forcedRevoked = this.forcedRevokedSecrets.has(provider.secretName);
+      const effectiveProvider = forcedRevoked
+        ? { ...provider, trustedForConversation: false, trustRevision: (provider.trustRevision ?? 0) + 1 }
+        : provider;
+      return {
+        ...effectiveProvider,
+        secretPresent: present,
+        secretSource: source,
+        maskedPreview,
+        modelCount: counts.get(provider.providerId) ?? 0,
+        trustedForConversation: !forcedRevoked && provider.trustedForConversation === true,
+        trustRevision: effectiveProvider.trustRevision ?? 0,
+        connectionFingerprint: cloudProviderConnectionFingerprint(effectiveProvider, { present, maskedPreview }),
+      };
     });
   }
 
@@ -377,12 +477,30 @@ export class ModelSettingsManager {
   public saveCloudProvider(input: Partial<CloudProviderInput>, id?: string) {
     const { saved, presets, cloudProviders } = this.readLibrary();
     const existing = id === undefined ? undefined : this.requireProvider(cloudProviders, id);
-    const { config, pending } = buildCloudProvider(input, existing);
+    const { config: builtConfig, pending } = buildCloudProvider(input, existing);
+    let config = builtConfig;
+    const isForcedRevoked = this.forcedRevokedSecrets.has(config.secretName);
+    const explicitTrustGranted = input.trustedForConversation === true;
+    // Never let a non-explicit mutation (e.g. display rename) inherit old persisted trust while fail-closed revocation is active!
+    if (isForcedRevoked && !explicitTrustGranted && config.trustedForConversation === true) {
+      const { trustedForConversation: _drop, ...rest } = config;
+      config = { ...rest, trustRevision: (config.trustRevision ?? 0) + 1 };
+    }
+    if (config.trustedForConversation === true) {
+      const secretPresent = this.broker.getProviderSecretStatus(config.secretName).present;
+      if (!secretPresent) {
+        throw new Error("请先配置并保存有效 API 密钥后再设为可信服务商。");
+      }
+    }
     this.checkPublicFields([config.name, config.baseUrl, input.baseUrl ?? undefined], pending, cloudProviders);
     const patch = this.providerBindings(saved, presets, config.providerId);
     const nextProviders = existing ? cloudProviders.map(p => p === existing ? config : p) : [...cloudProviders, config];
     const nextPresets = presets.map(p => p.providerId === config.providerId ? { ...p, ...providerConnection(config) } : p);
     this.applySettings(patch, saved, nextPresets, nextProviders, pending);
+    // Only clear fail-closed revocation when the caller EXPLICITLY granted trust and DB persistence succeeded.
+    if (explicitTrustGranted && config.trustedForConversation === true) {
+      this.forcedRevokedSecrets.delete(config.secretName);
+    }
     const settings = this.getSettings();
     return { provider: settings.cloudProviders.find(p => p.providerId === config.providerId)!, settings };
   }
@@ -724,10 +842,17 @@ export class ModelSettingsManager {
       next.researchDailyBudgetUsd = budget;
     }
 
+    let effectiveCloudProviders = cloudProviders;
+    if (pending) {
+      const revoked = this.revokeTrustForSecret(cloudProviders, pending.name);
+      effectiveCloudProviders = revoked.nextProviders;
+    }
+
     changes.model_slots_v02 = JSON.stringify(next);
     changes[CLOUD_PRESETS_KEY] = JSON.stringify(presets);
-    changes[CLOUD_PROVIDERS_KEY] = JSON.stringify(cloudProviders);
+    changes[CLOUD_PROVIDERS_KEY] = JSON.stringify(effectiveCloudProviders);
     this.persistSettings(changes, pending);
+    this.onTrustChanged?.();
     if (budget !== undefined) this.budget.setResearchDailyLimit(budget ?? Number.POSITIVE_INFINITY);
     for (const [slot, cfg] of providers) {
       this.gateway.setSlotConfig(slot, cfg);
@@ -744,16 +869,52 @@ export class ModelSettingsManager {
     }
   }
 
+  private tryRestoreStoredSecret(name: ProviderSecretName, previous: string | null): boolean {
+    try {
+      if (previous !== null) this.broker.setManagedSecret(name, previous);
+      else this.broker.deleteManagedSecret(name);
+      return this.broker.getStoredSecretDirect(name) === previous;
+    } catch {
+      this.broker.invalidateSecretCache(name);
+      return false;
+    }
+  }
+
+  private failClosedRevokeSecret(name: ProviderSecretName): void {
+    this.forcedRevokedSecrets.add(name);
+    this.onTrustChanged?.();
+    const revokedPatch = this.prepareExternalSecretRevocation(name);
+    if (revokedPatch) {
+      try { this.db.setStates(revokedPatch); } catch { /* fail-closed active in memory */ }
+    }
+  }
+
   private persistSettings(changes: Record<string, string | null>, pending?: PendingCredential) {
     let previous: string | null = null;
     if (pending) {
       const { name, value } = pending;
-      const source = this.broker.getProviderSecretStatus(name).source;
-      if (source === "keychain" || source === "local_file") previous = this.broker.getProviderApiKey(name);
+      // Fail-fast on pre-read errors: NEVER treat an unreadable store as `null` (confirmed absent),
+      // otherwise a subsequent rollback could misjudge restoration or delete a real credential.
+      try {
+        previous = this.broker.getStoredSecretDirect(name);
+      } catch {
+        throw new ModelStorageError("Failed to read existing provider credential.");
+      }
       try {
         if (value === null) this.broker.deleteManagedSecret(name);
         else this.broker.setManagedSecret(name, value);
       } catch {
+        // Underlying store may have mutated or deleted the secret (falling back to env) before throwing!
+        // Re-read real store directly (ZERO env fallback); if altered or unreadable, restore or fail-closed revoke trust.
+        let stillIntact = false;
+        try {
+          stillIntact = this.broker.getStoredSecretDirect(name) === previous;
+        } catch {
+          stillIntact = false;
+        }
+        if (!stillIntact && !this.tryRestoreStoredSecret(name, previous)) {
+          this.failClosedRevokeSecret(name);
+        }
         // Keychain stderr can contain the command, including escaped secret material.
         throw new ModelStorageError("Failed to store provider credential.");
       }
@@ -762,10 +923,8 @@ export class ModelSettingsManager {
       this.db.setStates(changes);
     } catch {
       if (pending) {
-        try {
-          if (previous) this.broker.setManagedSecret(pending.name, previous);
-          else this.broker.deleteManagedSecret(pending.name);
-        } catch {
+        if (!this.tryRestoreStoredSecret(pending.name, previous)) {
+          this.failClosedRevokeSecret(pending.name);
           throw new ModelStorageError("Failed to save model settings and restore provider credential.");
         }
       }
@@ -816,20 +975,64 @@ export class ModelSettingsManager {
     return { name, present: this.broker.getSecretStatus(name).present };
   }
 
+  public prepareExternalSecretRevocation(name: ProviderSecretName): Record<string, string> | null {
+    const { cloudProviders } = this.readLibrary();
+    const { nextProviders, revokedIds, changed } = this.revokeTrustForSecret(cloudProviders, name);
+    if (changed && (revokedIds.length > 0 || this.db.getState(CLOUD_PROVIDERS_KEY) !== null)) {
+      return { [CLOUD_PROVIDERS_KEY]: JSON.stringify(nextProviders) };
+    }
+    return null;
+  }
+
+  public forceRevokeSecretInMemory(name: ProviderSecretName): void {
+    this.forcedRevokedSecrets.add(name);
+    this.onTrustChanged?.();
+  }
+
+  public onExternalSecretChanged(name: ProviderSecretName): void {
+    const patch = this.prepareExternalSecretRevocation(name);
+    if (!patch) return;
+    try {
+      this.db.setStates(patch);
+      this.onTrustChanged?.();
+    } catch (err) {
+      this.forceRevokeSecretInMemory(name);
+      throw err;
+    }
+  }
+
   private changeSecret(name: ProviderSecretName, value: string | null) {
     const saved = this.readSavedSettings();
+    const { presets, cloudProviders } = this.readLibrary(saved);
     if (SLOTS.some(slot => {
       const cfg = saved[slot] ?? (slot === "companion" ? this.startupCompanion(saved) : undefined);
       return cfg && cfg.protocol !== "mock" && resolveSecretName(cfg) === name;
     })) {
-      const { presets, cloudProviders } = this.readLibrary(saved);
       this.applySettings({}, saved, presets, cloudProviders, { name, value });
       return;
+    }
+    const { nextProviders, revokedIds, changed } = this.revokeTrustForSecret(cloudProviders, name);
+    if (changed && (revokedIds.length > 0 || this.db.getState(CLOUD_PROVIDERS_KEY) !== null)) {
+      this.persistSettings({ [CLOUD_PROVIDERS_KEY]: JSON.stringify(nextProviders) }, { name, value });
+      this.onTrustChanged?.();
+      return;
+    }
+    // Even when no persisted cloud_providers_v1 row existed yet, fail-fast on pre-read errors and guard secret mutation!
+    let previous: string | null = null;
+    try {
+      previous = this.broker.getStoredSecretDirect(name);
+    } catch {
+      throw new ModelStorageError("Failed to read existing provider credential.");
     }
     try {
       if (value === null) this.broker.deleteManagedSecret(name);
       else this.broker.setManagedSecret(name, value);
     } catch {
+      let stillIntact = false;
+      try { stillIntact = this.broker.getStoredSecretDirect(name) === previous; } catch { stillIntact = false; }
+      if (!stillIntact && !this.tryRestoreStoredSecret(name, previous)) {
+        this.failClosedRevokeSecret(name);
+      }
       throw new ModelStorageError("Failed to update provider credential.");
     }
   }

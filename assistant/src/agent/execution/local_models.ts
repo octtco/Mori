@@ -58,6 +58,22 @@ export async function discoverLocalModels(raw: string, runtime: LocalModelPreset
   return [...new Set(names)];
 }
 
+export async function smokeTestLocalModel(preset: LocalModelPreset) {
+  const start = performance.now();
+  const response = await loopbackFetch(preset.baseUrl + "/chat/completions", {
+    method: "POST", signal: AbortSignal.timeout(20_000),
+    body: JSON.stringify({ model: preset.model, messages: [{ role: "user", content: "Reply OK." }], max_tokens: 32, stream: false }),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error("Local inference failed.");
+  }
+  const payload = await response.json() as { choices?: { message?: { content?: string } }[] };
+  const text = payload.choices?.[0]?.message?.content;
+  if (typeof text !== "string" || !text.trim()) throw new Error("No text reply.");
+  return { ok: true, latencyMs: Math.round(performance.now() - start), replyPreview: Array.from(text.trim()).slice(0, 80).join(""), capabilities: { text: true } };
+}
+
 export class LocalModelStore {
   constructor(private readonly db: KernelDatabase) {}
   list(): LocalModelPreset[] {
@@ -79,15 +95,18 @@ export class LocalModelStore {
     this.db.setState(key, JSON.stringify([...this.list().filter(p => p.presetId !== id), preset]));
     return preset;
   }
-  delete(id: string, force = false) {
+  dependentSessions(id: string) {
     this.get(id);
-    if (!force) {
-      for (const session of this.db.listSessions("bot", { includeSideChats: true })) {
-        if (session.channel !== "web_sidechat") continue;
-        const binding = parseSideChatSpec(session).spec?.modelBinding;
-        if (binding?.kind === "local_preset" && binding.presetId === id) throw new LocalModelConflict("Local preset is in use.");
-      }
-    }
+    return this.db.listSessions("bot", { includeSideChats: true }).filter((session) => {
+      if (session.channel !== "web_sidechat") return false;
+      const binding = parseSideChatSpec(session).spec?.modelBinding;
+      return binding?.kind === "local_preset" && binding.presetId === id;
+    });
+  }
+  delete(id: string, force = false, expectedCount?: number) {
+    const count = this.dependentSessions(id).length;
+    if (expectedCount !== undefined && expectedCount !== count) throw new LocalModelConflict("Bindings changed.");
+    if (count && !force) throw new LocalModelConflict("Local preset is in use.");
     this.db.setState(key, JSON.stringify(this.list().filter(p => p.presetId !== id)));
   }
 }

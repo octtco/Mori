@@ -151,18 +151,44 @@ export class CredentialBroker {
     return this.getSecret(name);
   }
 
+  public invalidateSecretCache(name: ManagedSecretName): void {
+    this.assertAllowedName(name);
+    this.storeCache.delete(name);
+  }
+
+  /** Reads directly from the underlying secret store (Keychain / local file) with ZERO env-var fallback. */
+  public getStoredSecretDirect(name: ManagedSecretName): string | null {
+    this.assertAllowedName(name);
+    this.storeCache.delete(name);
+    const loaded = this.store.get(name);
+    this.storeCache.set(name, loaded);
+    return loaded;
+  }
+
   public setManagedSecret(name: ManagedSecretName, value: string): CredentialLookupResult {
     this.assertAllowedName(name);
     const clean = value.trim();
-    this.store.set(name, clean);
-    this.storeCache.set(name, clean);
+    try {
+      this.store.set(name, clean);
+      this.storeCache.set(name, clean);
+    } catch (err) {
+      // Never retain stale cache if underlying store partially wrote or threw during readback verification.
+      this.storeCache.delete(name);
+      throw err;
+    }
     return this.getSecretStatus(name);
   }
 
   public deleteManagedSecret(name: ManagedSecretName): CredentialLookupResult {
     this.assertAllowedName(name);
-    this.store.delete(name);
-    this.storeCache.set(name, null);
+    try {
+      this.store.delete(name);
+      this.storeCache.set(name, null);
+    } catch (err) {
+      // Never retain stale cached secret if underlying delete took effect before throwing.
+      this.storeCache.delete(name);
+      throw err;
+    }
     return this.getSecretStatus(name);
   }
 

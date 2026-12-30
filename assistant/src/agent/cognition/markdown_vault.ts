@@ -333,19 +333,47 @@ function fsyncDirectory(dirPath: string): void {
   } catch { /* macOS/some filesystems may disallow dir fsync on read-only fd; atomic rename still durable */ }
 }
 
-function atomicWriteFile(filePath: string, content: string): void {
+function readRawIfPresent(targetPath: string): string | null {
+  try {
+    return fs.readFileSync(targetPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function atomicWriteFile<T extends { ok: boolean }>(
+  filePath: string, content: string, verify?: () => T,
+): T | undefined {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${randomUUID().slice(0, 12)}.tmp`;
+  const tmp = `${filePath}.${randomUUID()}.tmp`;
   const fd = fs.openSync(tmp, "wx", 0o600);
+  let committed = false;
   try {
-    fs.writeFileSync(fd, content, "utf8");
-    fs.fsyncSync(fd);
+    try {
+      fs.writeFileSync(fd, content, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // Keep the final disk check adjacent to rename, after all snapshot and staging I/O.
+    const check = verify?.();
+    if (check && !check.ok) return check;
+    fs.renameSync(tmp, filePath);
+    committed = true;
+    fsyncDirectory(dir);
   } finally {
-    fs.closeSync(fd);
+    if (!committed) fs.rmSync(tmp, { force: true });
   }
-  fs.renameSync(tmp, filePath);
-  fsyncDirectory(dir);
+}
+
+function checkVaultVersion(filePath: string, expectedHash: string) {
+  const latestRaw = readRawIfPresent(filePath);
+  const latestHash = latestRaw === null ? "" : sha256(latestRaw);
+  return latestRaw !== null && latestHash === expectedHash
+    ? { ok: true as const }
+    : { ok: false as const, latestRaw, latestHash };
 }
 
 function formatScalar(value: string | number | null): string {
@@ -955,7 +983,8 @@ export class MarkdownVault {
       // Pre-write SHA-256 conflict detection (R07): never silently overwrite external edits!
       const diskRaw = fs.existsSync(existing.filePath) ? fs.readFileSync(existing.filePath, "utf8") : null;
       const diskHash = diskRaw !== null ? sha256(diskRaw) : "";
-      if (input.expectedHash && diskRaw !== null && diskHash !== input.expectedHash) {
+      const cleanExpectedHash = input.expectedHash?.trim() || undefined;
+      if (cleanExpectedHash && diskRaw !== null && diskHash !== cleanExpectedHash) {
         const parsedDisk = parseVaultMarkdown(diskRaw, existing.filePath);
         const conflictPath = existing.filePath.replace(/\.md$/, `.conflict.${Date.now()}.md`);
         const candidateDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
@@ -970,9 +999,9 @@ export class MarkdownVault {
         };
         atomicWriteFile(conflictPath, serializeVaultMarkdown(candidateDoc));
         return {
-          ok: false, conflict: true, conflictPath, expectedHash: input.expectedHash, diskHash,
+          ok: false, conflict: true, conflictPath, expectedHash: cleanExpectedHash, diskHash,
           externalDocument: parsedDisk,
-          reason: `External edit detected on ${path.basename(existing.filePath)}; preserved external file and wrote Mori candidate to ${path.basename(conflictPath)}.`,
+          reason: `External edit detected on ${path.basename(existing.filePath)}; preserved external file and wrote Alcor candidate to ${path.basename(conflictPath)}.`,
         };
       }
 
@@ -993,7 +1022,19 @@ export class MarkdownVault {
         createdAt: existing.createdAt, updatedAt: now,
       }, diskHash || existing.contentHash);
       const serialized = serializeVaultMarkdown(nextDoc);
-      atomicWriteFile(existing.filePath, serialized);
+      const expectedBeforeCommit = cleanExpectedHash ?? (diskHash || existing.contentHash);
+      const conflict = atomicWriteFile(existing.filePath, serialized, () => checkVaultVersion(existing.filePath, expectedBeforeCommit));
+      if (conflict && !conflict.ok) {
+        const { latestRaw, latestHash } = conflict;
+        const parsedDisk = latestRaw !== null ? parseVaultMarkdown(latestRaw, existing.filePath) : null;
+        const conflictPath = existing.filePath.replace(/\.md$/, `.conflict.${Date.now()}.md`);
+        atomicWriteFile(conflictPath, serialized);
+        return {
+          ok: false, conflict: true, conflictPath, expectedHash: expectedBeforeCommit, diskHash: latestHash,
+          externalDocument: parsedDisk,
+          reason: `External edit detected on ${path.basename(existing.filePath)} before commit; preserved external file and wrote candidate to ${path.basename(conflictPath)}.`,
+        };
+      }
       const writtenDoc: VaultDocument = { ...nextDoc, filePath: existing.filePath, contentHash: sha256(serialized), diagnostic: null };
       this.recordWrittenFile(existing.filePath, writtenDoc);
       this.emitMutation({ action: "upsert", docId: writtenDoc.id, kind: writtenDoc.kind, version: writtenDoc.version, state: writtenDoc.state, contentHash: writtenDoc.contentHash, unchanged: false, sourceRefs: writtenDoc.sourceRefs });
@@ -1076,6 +1117,7 @@ export class MarkdownVault {
       if (t === "## 当前") { section = "current"; continue; }
       if (t === "## 历史") { section = "history"; continue; }
       if (t === "## 关联") { section = "links"; continue; }
+      if (/^##\s+/.test(t)) { section = "none"; continue; }
       if (!t) continue;
       if (section === "current") currentLines.push(t);
       else if (section === "history") historyLines.push(t);
@@ -1099,17 +1141,18 @@ export class MarkdownVault {
     const revoked = this.isRevoked({ itemId: doc.id, sourceRefs: doc.sourceRefs });
     if (revoked) return { ok: false, reason: `Refused to resurrect revoked item/source (${revoked.itemId}).` };
 
+    const cleanExpectedHash = expectedHash?.trim() || undefined;
     let baseHash: string | null = null;
     if (existing) {
       const diskRaw = fs.existsSync(existing.filePath) ? fs.readFileSync(existing.filePath, "utf8") : null;
       const diskHash = diskRaw !== null ? sha256(diskRaw) : "";
       baseHash = diskHash || existing.contentHash;
-      if (expectedHash && diskRaw !== null && diskHash !== expectedHash) {
+      if (cleanExpectedHash && diskRaw !== null && diskHash !== cleanExpectedHash) {
         const parsedDisk = parseVaultMarkdown(diskRaw, existing.filePath);
         const conflictPath = existing.filePath.replace(/\.md$/, `.conflict.${Date.now()}.md`);
-        atomicWriteFile(conflictPath, serializeVaultMarkdown(this.stampSyncMeta(doc, expectedHash)));
+        atomicWriteFile(conflictPath, serializeVaultMarkdown(this.stampSyncMeta(doc, cleanExpectedHash)));
         return {
-          ok: false, conflict: true, conflictPath, expectedHash, diskHash,
+          ok: false, conflict: true, conflictPath, expectedHash: cleanExpectedHash, diskHash,
           externalDocument: parsedDisk,
           reason: `External edit detected on ${path.basename(existing.filePath)}; preserved external file and wrote candidate to ${path.basename(conflictPath)}.`,
         };
@@ -1119,7 +1162,20 @@ export class MarkdownVault {
 
     const stamped = this.stampSyncMeta(doc, baseHash);
     const serialized = serializeVaultMarkdown(stamped);
-    atomicWriteFile(filePath, serialized);
+    const expectedBeforeCommit = cleanExpectedHash ?? baseHash ?? existing?.contentHash ?? "";
+    const conflict = atomicWriteFile(filePath, serialized,
+      existing ? () => checkVaultVersion(existing.filePath, expectedBeforeCommit) : undefined);
+    if (existing && conflict && !conflict.ok) {
+      const { latestRaw, latestHash } = conflict;
+      const parsedDisk = latestRaw !== null ? parseVaultMarkdown(latestRaw, existing.filePath) : null;
+      const conflictPath = existing.filePath.replace(/\.md$/, `.conflict.${Date.now()}.md`);
+      atomicWriteFile(conflictPath, serializeVaultMarkdown(this.stampSyncMeta(doc, expectedBeforeCommit)));
+      return {
+        ok: false, conflict: true, conflictPath, expectedHash: expectedBeforeCommit, diskHash: latestHash,
+        externalDocument: parsedDisk,
+        reason: `External edit detected on ${path.basename(existing.filePath)} before commit; preserved external file and wrote candidate to ${path.basename(conflictPath)}.`,
+      };
+    }
     const written: VaultDocument = { ...stamped, filePath, contentHash: sha256(serialized), diagnostic: null };
     this.recordWrittenFile(filePath, written);
     this.emitMutation({ action: "upsert", docId: written.id, kind: written.kind, version: written.version, state: written.state, contentHash: written.contentHash, unchanged: false, sourceRefs: written.sourceRefs });
@@ -1759,33 +1815,129 @@ export class MarkdownVault {
   private stripSourcesFromDocument(
     doc: VaultDocument,
     revokedRefs: ReadonlySet<string>,
+    attempt = 0,
   ): { action: "untouched" | "deleted" | "rewritten"; purgedSnapshots: number } {
-    const matchingRefs = Array.from(revokedRefs).filter((ref) => doc.sourceRefs.includes(ref) || doc.body.includes(ref));
+    const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const textContainsRef = (text: string, ref: string): boolean => {
+      const clean = ref.trim();
+      if (!clean) return false;
+      return new RegExp(`(?<![a-zA-Z0-9_-])${escapeRegExp(clean)}(?![a-zA-Z0-9_-])`).test(text);
+    };
+
+    // Always verify scanned `doc` against live disk BEFORE deciding delete vs rewrite!
+    // If an external edit landed after scanning, re-parse the latest disk version and recompute matches from scratch.
+    const liveRawBefore = readRawIfPresent(doc.filePath);
+    if (liveRawBefore === null) return { action: "untouched", purgedSnapshots: 0 };
+    const liveHashBefore = sha256(liveRawBefore);
+    if (liveHashBefore !== doc.contentHash) {
+      if (attempt >= 2) return { action: "untouched", purgedSnapshots: 0 };
+      return this.stripSourcesFromDocument(parseVaultMarkdown(liveRawBefore, doc.filePath), revokedRefs, attempt + 1);
+    }
+
+    const matchingRefs = Array.from(revokedRefs).filter(
+      (ref) => doc.sourceRefs.includes(ref) || textContainsRef(doc.body, ref),
+    );
     if (matchingRefs.length === 0) return { action: "untouched", purgedSnapshots: 0 };
 
     const remainingRefs = doc.sourceRefs.filter((r) => !revokedRefs.has(r));
     const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
     let purgedSnapshots = 0;
 
-    if (remainingRefs.length === 0 || doc.kind !== "episode") {
-      try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
+    const keepLine = (line: string) => !matchingRefs.some((ref) => textContainsRef(line, ref));
+    const purgeMatchingSnapshots = () => {
+      if (!fs.existsSync(snapDir)) return;
+      for (const f of fs.readdirSync(snapDir)) {
+        const p = path.join(snapDir, f);
+        try {
+          const rawSnap = fs.readFileSync(p, "utf8");
+          if (matchingRefs.some((ref) => textContainsRef(rawSnap, ref))) {
+            fs.unlinkSync(p);
+            purgedSnapshots += 1;
+          }
+        } catch { /* ignore */ }
+      }
+    };
+
+    const deleteWithVerify = (): { action: "untouched" | "deleted" | "rewritten"; purgedSnapshots: number } => {
+      const latestRaw = readRawIfPresent(doc.filePath);
+      if (latestRaw === null) {
+        this.recordDeletedFile(doc.filePath, doc.id);
+        return { action: "deleted", purgedSnapshots };
+      }
+      if (sha256(latestRaw) !== doc.contentHash) {
+        if (attempt < 2) {
+          return this.stripSourcesFromDocument(parseVaultMarkdown(latestRaw, doc.filePath), revokedRefs, attempt + 1);
+        }
+        return { action: "untouched", purgedSnapshots };
+      }
+      try {
+        fs.unlinkSync(doc.filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Do NOT claim deletion or purge snapshots if unlinkSync failed (e.g. EPERM) and file remains on disk!
+          return { action: "untouched", purgedSnapshots: 0 };
+        }
+      }
       this.recordDeletedFile(doc.filePath, doc.id);
       if (fs.existsSync(snapDir)) {
         purgedSnapshots += fs.readdirSync(snapDir).length;
         fs.rmSync(snapDir, { recursive: true, force: true });
       }
       return { action: "deleted", purgedSnapshots };
+    };
+
+    const writeWithVerify = (
+      expectedHash: string,
+      serialized: string,
+      writtenMeta: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">,
+    ): { ok: true } | { ok: false; latestRaw: string | null } => {
+      const conflict = atomicWriteFile(doc.filePath, serialized, () => checkVaultVersion(doc.filePath, expectedHash));
+      if (conflict && !conflict.ok) return conflict;
+      this.recordWrittenFile(doc.filePath, { ...writtenMeta, filePath: doc.filePath, contentHash: sha256(serialized), diagnostic: null });
+      return { ok: true };
+    };
+
+    // Extract any custom external sections/lines outside standard `# Title` / `## 当前` / `## 历史` / `## 关联`
+    // so external user notes (e.g. Obsidian edits) are NEVER discarded or duplicated during Wiki source stripping!
+    const extractSurvivingExternalLines = (body: string): string[] => {
+      const extra: string[] = [];
+      let section: "top" | "current" | "history" | "links" | "custom" = "top";
+      for (const rawLine of body.split(/\r?\n/)) {
+        const t = rawLine.trim();
+        if (t === "## 当前") { section = "current"; continue; }
+        if (t === "## 历史") { section = "history"; continue; }
+        if (t === "## 关联") { section = "links"; continue; }
+        if (/^##\s+/.test(t)) {
+          section = "custom";
+          if (keepLine(rawLine)) extra.push(rawLine);
+          continue;
+        }
+        if (section === "top" && /^#\s+/.test(t)) continue;
+        if (section === "custom" || (section === "top" && t.length > 0)) {
+          if (keepLine(rawLine)) extra.push(rawLine);
+        }
+      }
+      return extra.join("\n").trim() ? extra : [];
+    };
+
+    if (doc.kind !== "episode") {
+      return deleteWithVerify();
     }
 
-    // Multi-source aggregate Wiki episode: surgically drop ONLY lines citing revoked refs and recompute currentStatus cleanly!
     const sections = this.parseWikiSections(doc.body);
-    const keepLine = (line: string) => !matchingRefs.some((ref) => line.includes(ref));
     let nextCurrent = sections.currentLines.filter(keepLine);
     let nextHistory = sections.historyLines.filter(keepLine);
     const nextLinks = sections.linkLines.filter(keepLine).map((l) => l.replace(/^- /, ""));
+    const survivingExtra = extractSurvivingExternalLines(doc.body);
     let nextStatus = doc.currentStatus;
     let nextValidFrom = doc.validFrom;
     let nextLastEventAt = doc.lastEventAt ?? null;
+
+    // Only delete an episode when NO surviving content remains in ANY section (`current`, `history`, `links`, or custom external sections).
+    // Even if frontmatter `sourceRefs` has no remaining IDs, body-only user additions MUST be preserved!
+    if (nextCurrent.length === 0 && nextHistory.length === 0 && nextLinks.length === 0 && survivingExtra.length === 0) {
+      return deleteWithVerify();
+    }
 
     if (nextCurrent.length === 0 && nextHistory.length > 0) {
       // Promote the most recent surviving history entry back to `## 当前` and restore its status AND date/lastEventAt (R07)!
@@ -1798,20 +1950,17 @@ export class MarkdownVault {
       nextStatus = statusMatch?.[1] ?? "known";
       nextValidFrom = promotedDate;
       nextLastEventAt = promotedDate;
-    } else if (nextCurrent.length === 0 && nextHistory.length === 0) {
-      try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
-      this.recordDeletedFile(doc.filePath, doc.id);
-      if (fs.existsSync(snapDir)) {
-        purgedSnapshots += fs.readdirSync(snapDir).length;
-        fs.rmSync(snapDir, { recursive: true, force: true });
-      }
-      return { action: "deleted", purgedSnapshots };
     } else if (nextCurrent.length > 0) {
       const statusMatch = /\[status=([a-zA-Z0-9_-]+)\]/.exec(nextCurrent[0]!);
       if (statusMatch?.[1]) nextStatus = statusMatch[1];
     }
 
-    const rebuiltBody = this.renderWikiBody(doc.title || doc.id, nextCurrent.join("\n"), nextHistory, nextLinks);
+    const baseRebuilt = (nextCurrent.length > 0 || nextHistory.length > 0 || nextLinks.length > 0)
+      ? this.renderWikiBody(doc.title || doc.id, nextCurrent.join("\n"), nextHistory, nextLinks)
+      : `# ${doc.title || doc.id}`;
+    const extraBlock = survivingExtra.join("\n").trim();
+    const rebuiltBody = extraBlock ? `${baseRebuilt.trimEnd()}\n\n${extraBlock}` : baseRebuilt;
+
     const nextDoc = this.stampSyncMeta<Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>({
       ...doc,
       version: doc.version + 1,
@@ -1824,18 +1973,19 @@ export class MarkdownVault {
       updatedAt: new Date().toISOString(),
     }, doc.contentHash);
     const serializedRewritten = serializeVaultMarkdown(nextDoc);
-    atomicWriteFile(doc.filePath, serializedRewritten);
-    this.recordWrittenFile(doc.filePath, { ...nextDoc, filePath: doc.filePath, contentHash: sha256(serializedRewritten), diagnostic: null });
-
-    if (fs.existsSync(snapDir)) {
-      for (const f of fs.readdirSync(snapDir)) {
-        const p = path.join(snapDir, f);
-        try {
-          const rawSnap = fs.readFileSync(p, "utf8");
-          if (matchingRefs.some((ref) => rawSnap.includes(ref))) { fs.unlinkSync(p); purgedSnapshots += 1; }
-        } catch { /* ignore */ }
+    const writeOut = writeWithVerify(doc.contentHash, serializedRewritten, nextDoc);
+    if (!writeOut.ok) {
+      if (writeOut.latestRaw !== null && attempt < 2) {
+        return this.stripSourcesFromDocument(parseVaultMarkdown(writeOut.latestRaw, doc.filePath), revokedRefs, attempt + 1);
       }
+      if (writeOut.latestRaw !== null) {
+        const conflictPath = doc.filePath.replace(/\.md$/, `.conflict.${Date.now()}.md`);
+        atomicWriteFile(conflictPath, serializedRewritten);
+      }
+      return { action: "untouched", purgedSnapshots };
     }
+
+    purgeMatchingSnapshots();
     return { action: "rewritten", purgedSnapshots };
   }
 
@@ -2035,8 +2185,40 @@ export class MarkdownVault {
     const remoteBase = payload.baseHash ?? parsed.baseHash ?? null;
     if (remoteBase && remoteBase === local.contentHash) {
       const diskRaw = fs.existsSync(local.filePath) ? fs.readFileSync(local.filePath, "utf8") : null;
-      if (diskRaw !== null) this.saveItemSnapshot(local.id, local.version, diskRaw);
-      atomicWriteFile(local.filePath, remoteRaw);
+      const beforeHash = diskRaw !== null ? sha256(diskRaw) : "";
+      // Verify disk still matches the remote's declared baseline (`remoteBase`) BEFORE snapshot too,
+      // catching concurrent edits between scanning `local` and reading `diskRaw`.
+      if (diskRaw === null || beforeHash !== remoteBase) {
+        const remoteDeviceId = sanitizeSegment(payload.originDeviceId ?? parsed.originDeviceId ?? "peer");
+        const conflictPath = local.filePath.replace(/\.md$/, `.conflict.${remoteDeviceId}.${remoteHash.slice(0, 8)}.md`);
+        atomicWriteFile(conflictPath, remoteRaw);
+        return {
+          status: "conflict_fork",
+          filePath: local.filePath,
+          conflictPath,
+          localHash: beforeHash,
+          remoteHash,
+          remoteDeviceId,
+          reason: `Concurrent local edit on ${parsed.id} before sync fast-forward; preserved local copy and saved peer copy at ${path.basename(conflictPath)}.`,
+        };
+      }
+      this.saveItemSnapshot(local.id, local.version, diskRaw);
+      const conflict = atomicWriteFile(local.filePath, remoteRaw, () => checkVaultVersion(local.filePath, remoteBase));
+      if (conflict && !conflict.ok) {
+        const { latestHash } = conflict;
+        const remoteDeviceId = sanitizeSegment(payload.originDeviceId ?? parsed.originDeviceId ?? "peer");
+        const conflictPath = local.filePath.replace(/\.md$/, `.conflict.${remoteDeviceId}.${remoteHash.slice(0, 8)}.md`);
+        atomicWriteFile(conflictPath, remoteRaw);
+        return {
+          status: "conflict_fork",
+          filePath: local.filePath,
+          conflictPath,
+          localHash: latestHash,
+          remoteHash,
+          remoteDeviceId,
+          reason: `Concurrent local edit on ${parsed.id} during sync fast-forward; preserved local copy and saved peer copy at ${path.basename(conflictPath)}.`,
+        };
+      }
       this.recordWrittenFile(local.filePath, { ...parsed, filePath: local.filePath });
       return { status: "fast_forward", filePath: local.filePath };
     }
@@ -2150,12 +2332,23 @@ export class MarkdownVault {
     return this.writeGenericDocument(existing.filePath, existing, nextDoc, params.force ? undefined : params.expectedHash);
   }
 
-  /** Resolves a `.conflict.*.md` copy after side-by-side comparison in Mac UI. */
+  /** Resolves a `.conflict.*.md` copy after side-by-side comparison with optimistic hash checks (never blind force overwrite). */
   public resolveConflictFile(params: {
     conflictRelPath: string;
     action: "keep_local" | "use_conflict" | "save_merged";
     mergedBody?: string;
-  }): { ok: boolean; reason?: string; resolvedDoc?: VaultDocument | null } {
+    expectedLocalHash?: string;
+    expectedConflictHash?: string;
+  }): {
+    ok: boolean;
+    conflict?: boolean;
+    diskHash?: string;
+    diskContent?: string;
+    conflictHash?: string;
+    conflictBody?: string;
+    reason?: string;
+    resolvedDoc?: VaultDocument | null;
+  } {
     const cleanRel = params.conflictRelPath.replace(/\\/g, "/").replace(/^\/+/, "");
     if (!cleanRel || cleanRel.includes("..") || !/\.conflict\.[^/]+\.md$/.test(cleanRel)) {
       return { ok: false, reason: "Invalid conflict relative path." };
@@ -2171,40 +2364,159 @@ export class MarkdownVault {
     }
 
     const conflictRaw = fs.readFileSync(conflictFull, "utf8");
+    const currentConflictHash = sha256(conflictRaw);
     const conflictDoc = parseVaultMarkdown(conflictRaw, conflictFull);
     const baseExists = fs.existsSync(baseFull);
     const baseRaw = baseExists ? fs.readFileSync(baseFull, "utf8") : null;
     const baseDoc = baseRaw !== null ? parseVaultMarkdown(baseRaw, baseFull) : null;
+    const currentLocalHash = baseDoc?.contentHash ?? "";
+
+    if (params.expectedLocalHash === undefined || params.expectedConflictHash === undefined || !params.expectedConflictHash.trim()) {
+      return { ok: false, reason: "expectedLocalHash and expectedConflictHash are required." };
+    }
+    const expectedLocal = params.expectedLocalHash.trim();
+    const expectedConflict = params.expectedConflictHash.trim();
+    if (expectedLocal !== currentLocalHash || expectedConflict !== currentConflictHash) {
+      return {
+        ok: false,
+        conflict: true,
+        diskHash: currentLocalHash,
+        diskContent: baseDoc?.body ?? "",
+        conflictHash: currentConflictHash,
+        conflictBody: conflictDoc.body,
+        reason: "Document or conflict file changed externally during review; please inspect the latest version.",
+      };
+    }
+
+    const recheckBoth = () => {
+      const latestConflictRaw = fs.existsSync(conflictFull) ? fs.readFileSync(conflictFull, "utf8") : null;
+      const latestConflictHash = latestConflictRaw !== null ? sha256(latestConflictRaw) : "";
+      const latestBaseRaw = fs.existsSync(baseFull) ? fs.readFileSync(baseFull, "utf8") : null;
+      const latestBaseDoc = latestBaseRaw !== null ? parseVaultMarkdown(latestBaseRaw, baseFull) : null;
+      const latestLocalHash = latestBaseDoc?.contentHash ?? "";
+      if (latestConflictRaw === null || latestLocalHash !== expectedLocal || latestConflictHash !== expectedConflict) {
+        const latestConflictDoc = latestConflictRaw !== null ? parseVaultMarkdown(latestConflictRaw, conflictFull) : null;
+        return {
+          ok: false as const,
+          conflict: true,
+          diskHash: latestLocalHash,
+          diskContent: latestBaseDoc?.body ?? "",
+          conflictHash: latestConflictHash,
+          conflictBody: latestConflictDoc?.body ?? "",
+          reason: "Document or conflict file changed externally during resolution; preserved latest external changes.",
+        };
+      }
+      return { ok: true as const };
+    };
+
+    const unlinkConflictIfUnchanged = () => {
+      if (!fs.existsSync(conflictFull)) return;
+      const latestConflictHash = sha256(fs.readFileSync(conflictFull, "utf8"));
+      if (latestConflictHash === expectedConflict) {
+        fs.unlinkSync(conflictFull);
+      }
+    };
+
+    const buildUpdatedDoc = (existing: VaultDocument, nextTitle: string, nextBody: string): { ok: true; serialized: string; stamped: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> } | { ok: false; reason: string } => {
+      const cleanBody = nextBody.trim();
+      if (!cleanBody) return { ok: false, reason: "Document body cannot be empty." };
+      if (detectInlineSecretPattern([cleanBody]) || classifyLocalSensitivity(cleanBody).level === "secret") {
+        return { ok: false, reason: "Inline secret detected; refused to persist document." };
+      }
+      const nextAuthority = existing.authority === "external_untrusted" ? "user_explicit" : existing.authority;
+      if (INJECTION_PATTERNS.some((re) => re.test(cleanBody))) {
+        return { ok: false, reason: "Potential prompt injection detected; refused to persist document." };
+      }
+      const revoked = this.isRevoked({ itemId: existing.id, sourceRefs: existing.sourceRefs });
+      if (revoked) return { ok: false, reason: `Refused to resurrect revoked item/source (${revoked.itemId}).` };
+      const now = new Date().toISOString();
+      const candidate: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+        id: existing.id,
+        version: existing.version + 1,
+        kind: existing.kind,
+        key: existing.key,
+        entityKey: existing.entityKey,
+        scope: existing.scope,
+        visibility: existing.visibility,
+        authority: nextAuthority,
+        state: existing.state === "paused_external_edit" ? "active" : existing.state,
+        currentStatus: existing.currentStatus,
+        classification: existing.classification,
+        validFrom: existing.validFrom,
+        validTo: existing.validTo,
+        title: nextTitle.trim() || existing.title,
+        body: cleanBody,
+        sourceRefs: existing.sourceRefs,
+        ...(existing.evidence ? { evidence: existing.evidence } : {}),
+        ...(existing.triggerScope ? { triggerScope: existing.triggerScope } : {}),
+        ...(existing.forbidWhen ? { forbidWhen: existing.forbidWhen } : {}),
+        supersedes: `${existing.id}@${existing.version}`,
+        promotedTo: existing.promotedTo,
+        lastEventKey: null,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+      };
+      const stamped = this.stampSyncMeta(candidate, currentLocalHash || existing.contentHash);
+      return { ok: true, serialized: serializeVaultMarkdown(stamped), stamped };
+    };
+
+    const commitBaseAndCleanup = (serialized: string, stampedMeta?: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">) => {
+      // Save pre-edit snapshot ONCE before writing tmp & running the final snapshot-free dual-hash check.
+      if (baseDoc && baseRaw !== null) this.saveItemSnapshot(baseDoc.id, baseDoc.version, baseRaw);
+      const conflict = atomicWriteFile(baseFull, serialized, recheckBoth);
+      if (conflict && !conflict.ok) return conflict;
+      unlinkConflictIfUnchanged();
+      const written: VaultDocument = stampedMeta
+        ? { ...stampedMeta, filePath: baseFull, contentHash: sha256(serialized), diagnostic: null }
+        : parseVaultMarkdown(serialized, baseFull);
+      this.recordWrittenFile(baseFull, written);
+      this.emitMutation({
+        action: "upsert",
+        docId: written.id,
+        kind: written.kind,
+        version: written.version,
+        state: written.state,
+        contentHash: written.contentHash,
+        unchanged: false,
+        sourceRefs: written.sourceRefs,
+      });
+      return { ok: true as const, resolvedDoc: written };
+    };
 
     if (params.action === "keep_local") {
+      if (!baseExists) {
+        return {
+          ok: false,
+          conflict: true,
+          diskHash: "",
+          diskContent: "",
+          conflictHash: currentConflictHash,
+          conflictBody: conflictDoc.body,
+          reason: "Base document no longer exists on disk; choose use_conflict or save_merged to avoid losing the last copy.",
+        };
+      }
+      const finalCheck = recheckBoth();
+      if (!finalCheck.ok) return finalCheck;
       fs.unlinkSync(conflictFull);
       return { ok: true, resolvedDoc: baseDoc };
     }
 
     if (params.action === "use_conflict") {
-      if (baseDoc && baseRaw !== null) this.saveItemSnapshot(baseDoc.id, baseDoc.version, baseRaw);
-      const nextBody = conflictDoc.body;
       if (baseDoc && baseDoc.state !== "malformed") {
-        const res = this.updateDocumentBody({ id: baseDoc.id, title: conflictDoc.title || baseDoc.title, body: nextBody, force: true });
-        if (!res.ok) return { ok: false, reason: res.reason };
-        fs.unlinkSync(conflictFull);
-        return { ok: true, resolvedDoc: res.document };
+        const built = buildUpdatedDoc(baseDoc, conflictDoc.title || baseDoc.title, conflictDoc.body);
+        if (!built.ok) return { ok: false, reason: built.reason };
+        return commitBaseAndCleanup(built.serialized, built.stamped);
       }
-      atomicWriteFile(baseFull, conflictRaw);
-      fs.unlinkSync(conflictFull);
-      const resolved = parseVaultMarkdown(conflictRaw, baseFull);
-      this.recordWrittenFile(baseFull, resolved);
-      return { ok: true, resolvedDoc: resolved };
+      return commitBaseAndCleanup(conflictRaw);
     }
 
     // save_merged
     const merged = (params.mergedBody ?? "").trim();
     if (!merged) return { ok: false, reason: "Merged body cannot be empty." };
     if (baseDoc && baseDoc.state !== "malformed") {
-      const res = this.updateDocumentBody({ id: baseDoc.id, body: merged, force: true });
-      if (!res.ok) return { ok: false, reason: res.reason };
-      fs.unlinkSync(conflictFull);
-      return { ok: true, resolvedDoc: res.document };
+      const built = buildUpdatedDoc(baseDoc, baseDoc.title, merged);
+      if (!built.ok) return { ok: false, reason: built.reason };
+      return commitBaseAndCleanup(built.serialized, built.stamped);
     }
     return { ok: false, reason: "Base document could not be parsed for merge." };
   }
