@@ -8,7 +8,7 @@ import { describeWorkSessionNonCompletedReason } from "../src/agent/orchestratio
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "../src/agent/orchestration/evolution_reload.ts";
 import { AcpExecutor } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { createDefaultAcpAgentProfile, DEFAULT_ACP_TIMEOUT_SEC } from "../src/agent/orchestration/executors/acp_registry.ts";
-import { createSelfEvolutionTool } from "../src/agent/orchestration/self_evolution_service.ts";
+import { createSelfEvolutionTool, SelfEvolutionService } from "../src/agent/orchestration/self_evolution_service.ts";
 import type { DreamReport } from "../src/agent/orchestration/dreaming_service.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
@@ -558,6 +558,98 @@ describe("Phase 2A production reload and post-merge health", () => {
     });
     expect(fs.existsSync(path.join(repo, "assistant/src/agent/auto_generated.ts"))).toBe(true);
     expect(implementCalls).toBe(1);
+  });
+
+  test("F1/F2/F5 routes: first applyNow gate failure persists non-retryable apply_blocked across restart, blocks /apply & /retry, and redacts dynamic secrets", async () => {
+    const postApi = (url: string, deps: any, body?: unknown) => handleApiRequest(
+      new Request(url, { method: "POST", ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}) }),
+      new URL(url), deps,
+    );
+    const makeDeps = (app: BootstrappedAssistant<any>, selfEvolution = app.selfEvolution) => ({
+      db: app.db, toolGateway: app.toolGateway, runtime: app.runtime, workSessions: app.workSessions,
+      selfEvolution, autoEvolutionRunner: app.autoEvolutionRunner, traceStore: app.traceStore,
+    }) as any;
+
+    // 1. F1 + F2 on routes: first applyNow=true cross-review gate failure persists non-retryable apply_blocked across restart.
+    const repo1 = createRepo();
+    const app1 = makeApp(repo1);
+    enableDirectRoster(app1);
+    const deps1 = makeDeps(app1);
+    const started1 = app1.autoEvolutionRunner.startDirectProposal({
+      title: "Route F1/F2 applyNow block", summary: "Invalidate review before first applyNow", rationale: "F1/F2 route regression",
+      sessionId: app1.db.getOrCreatePrimaryBotSession().id,
+    });
+    await started1.completion;
+    const awaiting1 = app1.selfEvolution.getProposal(started1.proposal!.id)!;
+    const headBefore1 = git(repo1, ["rev-parse", "HEAD"]);
+    const revSessId = awaiting1.crossReview!.workSessionId!;
+    const tampered = JSON.parse(app1.db.getSession(revSessId)!.taskSpecJson!);
+    tampered.lastFinalMessageText = JSON.stringify({ version: 1, summary: "bad", findings: [{ id: "B1", severity: "blocker", file: "x.ts", issue: "bad", evidence: "x" }] });
+    app1.db.updateSessionTaskSpec(revSessId, JSON.stringify(tampered));
+
+    const approveUrl1 = `http://localhost/api/approvals/${encodeURIComponent(awaiting1.approvalId!)}/resolve`;
+    const approveRes1 = await postApi(approveUrl1, deps1, { action: "approve", applyNow: true });
+    expect(approveRes1.status).toBe(400);
+    const approveBody1 = await approveRes1.json() as any;
+    expect(approveBody1).toMatchObject({
+      approval: { status: "approved" }, applied: false, retryable: false,
+      applyBlock: { code: "cross_review_invalid", retryable: false },
+      proposal: { status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "cross_review_invalid", retryable: false } },
+    });
+    expect(approveBody1.applyPath).toBeUndefined();
+
+    const dupRes1 = await postApi(approveUrl1, deps1, { action: "approve", applyNow: true });
+    expect(dupRes1.status).toBe(409);
+    const dupBody1 = await dupRes1.json() as any;
+    expect(dupBody1.retryable).toBe(false);
+    expect(dupBody1.applyPath).toBeUndefined();
+
+    const retryRes1 = await postApi(`http://localhost/api/evolution/proposals/${encodeURIComponent(awaiting1.id)}/retry`, deps1);
+    expect(retryRes1.status).toBe(400);
+    const retryBody1 = await retryRes1.json() as any;
+    expect(retryBody1).toMatchObject({ started: false, skippedReason: "invalid_proposal_state", retryable: false });
+    expect(retryBody1.applyPath).toBeUndefined();
+    expect(String(retryBody1.error)).toMatch(/manual intervention/i);
+    expect(String(retryBody1.error)).not.toMatch(/retry via '\/api\/evolution\/proposals\//i);
+
+    const applyUrl1 = `http://localhost/api/evolution/proposals/${encodeURIComponent(awaiting1.id)}/apply`;
+    const directRes1 = await postApi(applyUrl1, deps1);
+    expect(directRes1.status).toBe(400);
+    const directBody1 = await directRes1.json() as any;
+    expect(directBody1).toMatchObject({ applied: false, retryable: false, applyBlock: { code: "cross_review_invalid", retryable: false } });
+    expect(directBody1.applyPath).toBeUndefined();
+    expect(git(repo1, ["rev-parse", "HEAD"])).toBe(headBefore1);
+
+    const reloaded1 = new SelfEvolutionService({ dataDir: app1.config.dataDir, repoRoot: repo1, db: app1.db, ledger: app1.toolGateway.ledger });
+    expect(reloaded1.getProposal(awaiting1.id)).toMatchObject({ status: "apply_blocked", applyBlock: { code: "cross_review_invalid", retryable: false } });
+    const reloadedRes1 = await postApi(applyUrl1, makeDeps(app1, reloaded1));
+    expect(reloadedRes1.status).toBe(400);
+    expect((await reloadedRes1.json() as any).retryable).toBe(false);
+
+    // 2. F5 on routes: dynamic secret in Git merge stderr is redacted across HTTP response and audit events.
+    const canary = "route-dyn-canary-secret-441209";
+    const repo2 = createRepo();
+    const app2 = makeApp(repo2);
+    enableDirectRoster(app2);
+    (app2.selfEvolution as any).getDynamicSecrets = () => [canary];
+    const started2 = app2.autoEvolutionRunner.startDirectProposal({
+      title: "Route F5 dynamic secret", summary: "Verify HTTP and audit redaction", rationale: "F5 route regression",
+      sessionId: app2.db.getOrCreatePrimaryBotSession().id,
+    });
+    await started2.completion;
+    const awaiting2 = app2.selfEvolution.getProposal(started2.proposal!.id)!;
+    fs.writeFileSync(path.join(repo2, ".git/hooks/pre-merge-commit"), `#!/bin/sh\necho "fatal: leaked ${canary}" >&2\nexit 1\n`, { mode: 0o755 });
+    const approveRes2 = await postApi(`http://localhost/api/approvals/${encodeURIComponent(awaiting2.approvalId!)}/resolve`, makeDeps(app2), { action: "approve", applyNow: true });
+    expect(approveRes2.status).toBe(400);
+    const bodyText2 = await approveRes2.text();
+    expect(bodyText2).toContain("[REDACTED:LIVE_SECRET]");
+    expect(bodyText2).not.toContain(canary);
+    const audits2 = app2.db.listAuditEvents(50);
+    for (const type of ["evolution.merge_failed", "evolution.apply_blocked"]) {
+      const ev = audits2.find((item) => item.eventType === type);
+      expect(ev).toBeTruthy();
+      expect(JSON.stringify(ev)).not.toContain(canary);
+    }
   });
 
   test("default ACP timeout is 1800s and non-completed evolution sessions surface underlying failure reasons", () => {

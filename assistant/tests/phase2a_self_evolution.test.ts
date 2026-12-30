@@ -1207,4 +1207,117 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
       fs.rmSync(path.join(hResetFail.repoRoot, ".git", "index.lock"), { force: true });
     }
   });
+
+  test("F1-F5: persists first-apply gate blocks, enforces non-retryable /apply, requires worktree, guards merge cleanup, and redacts dynamic secrets", async () => {
+    const prepareApproved = async (
+      h: ReturnType<typeof createHarness>,
+      file: string,
+      title: string,
+    ) => {
+      const p = h.service.prepareWorktree(h.service.createProposal({
+        title, summary: title, rationale: title, evidenceRefs: [`trace:${title}`], implementerAgentId: "codex",
+      }).id);
+      writeFileRel(p.worktreePath!, file, `export const V = "${title}";\n`);
+      git(p.worktreePath!, ["add", file]);
+      git(p.worktreePath!, ["commit", "-m", `add ${file}`]);
+      const verified = await h.service.verifyWorktree(p.id);
+      const review = completedReview(h.db, verified, "ok", [], "claude-code");
+      h.service.recordCrossReview(p.id, review);
+      const { approval } = h.service.requestMergeApproval(p.id);
+      h.ledger.resolveApproval(approval.id, "approved");
+      return { p, verified, review, approval };
+    };
+
+    // F1: First-time post-approval cross-review invalidation persists non-retryable apply_blocked across restart.
+    const hF1 = createHarness();
+    const { p: pF1, review: revF1, approval: aF1 } = await prepareApproved(hF1, "assistant/src/agent/f1.ts", "F1_review_invalid");
+    const specF1 = JSON.parse(hF1.db.getSession(revF1.workSessionId)!.taskSpecJson!);
+    specF1.lastFinalMessageText = JSON.stringify({ version: 1, summary: "bad", findings: [{ id: "B1", severity: "blocker", file: "x.ts", issue: "bad", evidence: "x" }] });
+    hF1.db.updateSessionTaskSpec(revF1.workSessionId, JSON.stringify(specF1));
+    await expect(hF1.service.applyApprovedProposal(pF1.id, aF1.id)).rejects.toThrow(/completed review attempt/);
+    expect(hF1.service.getProposal(pF1.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "cross_review_invalid", retryable: false } });
+    expect(hF1.db.listAuditEvents(50).some((ev) => ev.eventType === "evolution.apply_blocked" && ev.payload?.proposalId === pF1.id && ev.payload?.approvalId === aF1.id && ev.payload?.code === "cross_review_invalid" && ev.payload?.retryable === false)).toBe(true);
+    expect(new SelfEvolutionService({ dataDir: hF1.dataDir, repoRoot: hF1.repoRoot, db: hF1.db, ledger: hF1.ledger }).getProposal(pF1.id)).toMatchObject({
+      status: "apply_blocked", applyBlock: { code: "cross_review_invalid", retryable: false },
+    });
+
+    // F2: Non-retryable apply_blocked (toctou_dirty_worktree) refuses retry even after cleaning worktree & preserves original applyBlock.
+    const hF2 = createHarness();
+    const headF2 = git(hF2.repoRoot, ["rev-parse", "HEAD"]);
+    const { p: pF2, approval: aF2 } = await prepareApproved(hF2, "assistant/src/agent/f2.ts", "F2_non_retryable");
+    const dirtyFile = path.join(pF2.worktreePath!, "assistant/src/agent/post_dirty.ts");
+    fs.writeFileSync(dirtyFile, "export const DIRTY = 1;\n", "utf8");
+    await expect(hF2.service.applyApprovedProposal(pF2.id, aF2.id)).rejects.toThrow(/uncommitted files after approval/i);
+    const origBlock = hF2.service.getProposal(pF2.id)!.applyBlock!;
+    expect(origBlock).toMatchObject({ code: "toctou_dirty_worktree", retryable: false });
+    fs.rmSync(dirtyFile, { force: true });
+    await expect(hF2.service.applyApprovedProposal(pF2.id, aF2.id)).rejects.toThrow(/non-retryable|manual intervention/i);
+    expect(git(hF2.repoRoot, ["rev-parse", "HEAD"])).toBe(headF2);
+    expect(hF2.service.getProposal(pF2.id)?.applyBlock).toEqual(origBlock);
+    const rawF2 = JSON.parse(hF2.db.getState(SELF_EVOLUTION_STATE_KEY)!) as { proposals: Array<Record<string, unknown>> };
+    rawF2.proposals.find((x) => x.id === pF2.id)!.applyBlock = null;
+    hF2.db.setState(SELF_EVOLUTION_STATE_KEY, JSON.stringify(rawF2));
+    await expect(new SelfEvolutionService({ dataDir: hF2.dataDir, repoRoot: hF2.repoRoot, db: hF2.db, ledger: hF2.ledger }).applyApprovedProposal(pF2.id, aF2.id)).rejects.toThrow(/non-retryable|manual intervention/i);
+    expect(git(hF2.repoRoot, ["rev-parse", "HEAD"])).toBe(headF2);
+
+    // F3: Missing managed worktree on retry (branch still exists) refuses merge, leaves main HEAD unchanged, persists non-retryable block.
+    const hF3 = createHarness();
+    const headF3 = git(hF3.repoRoot, ["rev-parse", "HEAD"]);
+    const { p: pF3, verified: vF3, approval: aF3 } = await prepareApproved(hF3, "assistant/src/agent/f3.ts", "F3_missing_wt");
+    writeFileRel(hF3.repoRoot, "assistant/src/agent/sample.ts", "export const SAMPLE = 777;\n");
+    await expect(hF3.service.applyApprovedProposal(pF3.id, aF3.id)).rejects.toThrow(/dirty_main_working_tree/);
+    git(hF3.repoRoot, ["checkout", "--", "assistant/src/agent/sample.ts"]);
+    fs.rmSync(pF3.worktreePath!, { recursive: true, force: true });
+    expect(git(hF3.repoRoot, ["rev-parse", "--verify", `refs/heads/${pF3.branchName!}`])).toBe(vF3.headSha!);
+    await expect(hF3.service.applyApprovedProposal(pF3.id, aF3.id)).rejects.toThrow(/missing or inaccessible|worktree/i);
+    expect(git(hF3.repoRoot, ["rev-parse", "HEAD"])).toBe(headF3);
+    expect(hF3.service.getProposal(pF3.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "evolution_worktree_missing", retryable: false } });
+
+    // F4a: Concurrent commit advances main HEAD during failed merge -> never force-resets, persists non-retryable git_merge_cleanup_failed.
+    const hF4a = createHarness();
+    const { p: pF4a, approval: aF4a } = await prepareApproved(hF4a, "assistant/src/agent/f4a.ts", "F4a_concurrent_head");
+    const preHeadA = git(hF4a.repoRoot, ["rev-parse", "HEAD"]);
+    const mainRefA = git(hF4a.repoRoot, ["symbolic-ref", "HEAD"]);
+    const concurrentSha = git(hF4a.repoRoot, ["commit-tree", git(hF4a.repoRoot, ["rev-parse", "HEAD^{tree}"]), "-p", preHeadA, "-m", "concurrent commit"]);
+    fs.writeFileSync(path.join(hF4a.repoRoot, ".git/hooks/pre-merge-commit"), `#!/bin/sh\ngit update-ref "${mainRefA}" "${concurrentSha}"\necho "concurrent fail" >&2\nexit 1\n`, { mode: 0o755 });
+    await expect(hF4a.service.applyApprovedProposal(pF4a.id, aF4a.id)).rejects.toThrow(/safe repository recovery could not be verified|Manual intervention/i);
+    expect(git(hF4a.repoRoot, ["rev-parse", "HEAD"])).toBe(concurrentSha);
+    expect(hF4a.service.getProposal(pF4a.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "git_merge_cleanup_failed", retryable: false } });
+    expect(hF4a.db.listAuditEvents(50).find((ev) => ev.eventType === "evolution.merge_failed")?.payload).toMatchObject({ cleanupVerified: false, cleanupFailureCause: "concurrent_head_moved", postFailHeadSha: concurrentSha });
+    await expect(hF4a.service.applyApprovedProposal(pF4a.id, aF4a.id)).rejects.toThrow(/non-retryable|manual intervention/i);
+
+    // F4b: git merge --abort fails (locked index) -> persists non-retryable git_merge_cleanup_failed.
+    const hF4b = createHarness();
+    const { p: pF4b, approval: aF4b } = await prepareApproved(hF4b, "assistant/src/agent/f4b.ts", "F4b_abort_fail");
+    const lockPath = path.join(hF4b.repoRoot, ".git/index.lock");
+    fs.writeFileSync(path.join(hF4b.repoRoot, ".git/hooks/pre-merge-commit"), `#!/bin/sh\ntouch "${lockPath}"\necho "locked abort fail" >&2\nexit 1\n`, { mode: 0o755 });
+    try {
+      await expect(hF4b.service.applyApprovedProposal(pF4b.id, aF4b.id)).rejects.toThrow(/merge --abort failed|Manual intervention/i);
+      expect(hF4b.service.getProposal(pF4b.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "git_merge_cleanup_failed", retryable: false } });
+      expect(hF4b.db.listAuditEvents(50).find((ev) => ev.eventType === "evolution.merge_failed")?.payload).toMatchObject({ cleanupVerified: false, cleanupFailureCause: "merge_abort_failed", mergeAbortOk: false });
+      await expect(hF4b.service.applyApprovedProposal(pF4b.id, aF4b.id)).rejects.toThrow(/non-retryable|manual intervention/i);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+
+    // F5: Dynamic secret in Git merge stderr is redacted before evolution.merge_failed, evolution.apply_blocked, proposal state, and thrown error.
+    const canary = "live-dyn-canary-secret-904218";
+    const hF5 = createHarness({ getDynamicSecrets: () => [canary] });
+    const { p: pF5, approval: aF5 } = await prepareApproved(hF5, "assistant/src/agent/f5.ts", "F5_secret_redaction");
+    fs.writeFileSync(path.join(hF5.repoRoot, ".git/hooks/pre-merge-commit"), `#!/bin/sh\necho "fatal: auth failed for ${canary}" >&2\nexit 1\n`, { mode: 0o755 });
+    let errMsg = "";
+    try { await hF5.service.applyApprovedProposal(pF5.id, aF5.id); } catch (e) { errMsg = e instanceof Error ? e.message : String(e); }
+    expect(errMsg).toContain("[REDACTED:LIVE_SECRET]");
+    expect(errMsg).not.toContain(canary);
+    const savedF5 = hF5.service.getProposal(pF5.id)!;
+    expect(savedF5.applyBlock?.reason).toContain("[REDACTED:LIVE_SECRET]");
+    expect(JSON.stringify(savedF5)).not.toContain(canary);
+    const auditsF5 = hF5.db.listAuditEvents(50);
+    for (const type of ["evolution.merge_failed", "evolution.apply_blocked"]) {
+      const ev = auditsF5.find((item) => item.eventType === type);
+      expect(ev).toBeTruthy();
+      expect(JSON.stringify(ev)).toContain("[REDACTED:LIVE_SECRET]");
+      expect(JSON.stringify(ev)).not.toContain(canary);
+    }
+  });
 });
