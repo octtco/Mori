@@ -615,50 +615,44 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(initialHead);
     expect(fs.readFileSync(path.join(repoRoot, "assistant/src/agent/sample.ts"), "utf8")).toBe(dirtyContent);
     const blocked = service.getProposal(p.id)!;
-    expect(blocked.status).toBe("apply_blocked");
-    expect(blocked.requiresManualIntervention).toBe(true);
-    expect(blocked.applyBlock).toMatchObject({
-      code: "dirty_main_working_tree",
-      retryable: true,
-    });
+    expect(blocked).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "dirty_main_working_tree", retryable: true } });
     expect(blocked.applyBlock?.reason).toContain("dirty_main_working_tree");
     expect(blocked.failureReason).toContain("dirty_main_working_tree");
     expect(db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.apply_blocked")).toBe(true);
 
     // Persisted apply_blocked survives service restart and can be safely retried after cleaning main.
     const reloaded = new SelfEvolutionService({ dataDir, repoRoot, db, ledger });
-    expect(reloaded.getProposal(p.id)).toMatchObject({
-      status: "apply_blocked",
-      requiresManualIntervention: true,
-      applyBlock: { code: "dirty_main_working_tree", retryable: true },
-    });
+    expect(reloaded.getProposal(p.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "dirty_main_working_tree", retryable: true } });
     git(repoRoot, ["checkout", "--", "assistant/src/agent/sample.ts"]);
-    const applied = await reloaded.applyApprovedProposal(p.id, approval.id);
-    expect(applied.status).toBe("applied");
-    expect(applied.applyBlock).toBeNull();
-    expect(applied.failureReason).toBeNull();
-    expect(applied.requiresManualIntervention).toBe(false);
+    expect(await reloaded.applyApprovedProposal(p.id, approval.id)).toMatchObject({ status: "applied", applyBlock: null, failureReason: null, requiresManualIntervention: false });
     expect(fs.readFileSync(path.join(repoRoot, "assistant/src/agent/clean_patch.ts"), "utf8")).toBe("export const CLEAN = 1;\n");
   });
+
+  const prepareApprovedProposal = async (
+    h: ReturnType<typeof createHarness>,
+    file: string,
+    title: string,
+    content = `export const V = "${title}";\n`,
+  ) => {
+    const p = h.service.prepareWorktree(h.service.createProposal({
+      title, summary: title, rationale: title, evidenceRefs: [`trace:${title}`], implementerAgentId: "codex",
+    }).id);
+    writeFileRel(p.worktreePath!, file, content);
+    git(p.worktreePath!, ["add", file]);
+    git(p.worktreePath!, ["commit", "-m", `add ${file}`]);
+    const verified = await h.service.verifyWorktree(p.id);
+    const review = completedReview(h.db, verified, "ok", [], "claude-code");
+    h.service.recordCrossReview(p.id, review);
+    const { approval } = h.service.requestMergeApproval(p.id);
+    h.ledger.resolveApproval(approval.id, "approved");
+    return { p, verified, review, approval };
+  };
 
   test("apply_blocked retry re-verifies all security gates (TOCTOU, cross-review), handles git merge blocks, and allows reject", async () => {
     // 1. TOCTOU tampering after dirty_main_working_tree block is caught on retry and downgraded to retryable: false.
     const hToctou = createHarness();
     const initialHead1 = git(hToctou.repoRoot, ["rev-parse", "HEAD"]);
-    const p1 = hToctou.service.prepareWorktree(hToctou.service.createProposal({
-      title: "TOCTOU on apply retry",
-      summary: "Safe patch",
-      rationale: "Ensure retry re-verifies bindingHash",
-      evidenceRefs: ["trace:retry_toctou"],
-      implementerAgentId: "codex",
-    }).id);
-    writeFileRel(p1.worktreePath!, "assistant/src/agent/retry_toctou.ts", "export const V = 1;\n");
-    git(p1.worktreePath!, ["add", "assistant/src/agent/retry_toctou.ts"]);
-    git(p1.worktreePath!, ["commit", "-m", "add retry_toctou"]);
-    const v1 = await hToctou.service.verifyWorktree(p1.id);
-    hToctou.service.recordCrossReview(p1.id, completedReview(hToctou.db, v1, "ok", [], "claude-code"));
-    const { approval: a1 } = hToctou.service.requestMergeApproval(p1.id);
-    hToctou.ledger.resolveApproval(a1.id, "approved");
+    const { p: p1, approval: a1 } = await prepareApprovedProposal(hToctou, "assistant/src/agent/retry_toctou.ts", "TOCTOU on apply retry", "export const V = 1;\n");
 
     writeFileRel(hToctou.repoRoot, "assistant/src/agent/sample.ts", "export const SAMPLE = 2;\n");
     await expect(hToctou.service.applyApprovedProposal(p1.id, a1.id)).rejects.toThrow(/dirty_main_working_tree/);
@@ -672,10 +666,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
 
     await expect(hToctou.service.applyApprovedProposal(p1.id, a1.id)).rejects.toThrow(/bindingHash mismatch/i);
     expect(git(hToctou.repoRoot, ["rev-parse", "HEAD"])).toBe(initialHead1);
-    expect(hToctou.service.getProposal(p1.id)).toMatchObject({
-      status: "apply_blocked",
-      applyBlock: { code: "toctou_binding_hash_mismatch", retryable: false },
-    });
+    expect(hToctou.service.getProposal(p1.id)).toMatchObject({ status: "apply_blocked", applyBlock: { code: "toctou_binding_hash_mismatch", retryable: false } });
 
     // Rejecting an apply_blocked proposal cleans worktree/branch and clears manual intervention.
     const rejected = hToctou.service.rejectProposal(p1.id, "Discard tampered proposal");
@@ -684,70 +675,26 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
 
     // 2. Tampered cross-review session after dirty_main_working_tree block is caught on retry.
     const hReview = createHarness();
-    const p2 = hReview.service.prepareWorktree(hReview.service.createProposal({
-      title: "Review tampered before retry",
-      summary: "Safe patch",
-      rationale: "Ensure retry re-verifies cross-review session",
-      evidenceRefs: ["trace:retry_review"],
-      implementerAgentId: "codex",
-    }).id);
-    writeFileRel(p2.worktreePath!, "assistant/src/agent/retry_review.ts", "export const R = 1;\n");
-    git(p2.worktreePath!, ["add", "assistant/src/agent/retry_review.ts"]);
-    git(p2.worktreePath!, ["commit", "-m", "add retry_review"]);
-    const v2 = await hReview.service.verifyWorktree(p2.id);
-    const rev2 = completedReview(hReview.db, v2, "ok", [], "claude-code");
-    hReview.service.recordCrossReview(p2.id, rev2);
-    const { approval: a2 } = hReview.service.requestMergeApproval(p2.id);
-    hReview.ledger.resolveApproval(a2.id, "approved");
-
+    const { p: p2, review: rev2, approval: a2 } = await prepareApprovedProposal(hReview, "assistant/src/agent/retry_review.ts", "Review tampered before retry", "export const R = 1;\n");
     writeFileRel(hReview.repoRoot, "assistant/src/agent/sample.ts", "export const SAMPLE = 3;\n");
     await expect(hReview.service.applyApprovedProposal(p2.id, a2.id)).rejects.toThrow(/dirty_main_working_tree/);
     git(hReview.repoRoot, ["checkout", "--", "assistant/src/agent/sample.ts"]);
-
-    const revSess = hReview.db.getSession(rev2.workSessionId)!;
-    const tamperedSpec = JSON.parse(revSess.taskSpecJson!);
-    tamperedSpec.lastFinalMessageText = JSON.stringify({
-      version: 1, summary: "tampered", findings: [{ id: "B1", severity: "blocker", file: "x.ts", issue: "bad", evidence: "x" }],
-    });
+    const tamperedSpec = JSON.parse(hReview.db.getSession(rev2.workSessionId)!.taskSpecJson!);
+    tamperedSpec.lastFinalMessageText = JSON.stringify({ version: 1, summary: "tampered", findings: [{ id: "B1", severity: "blocker", file: "x.ts", issue: "bad", evidence: "x" }] });
     hReview.db.updateSessionTaskSpec(rev2.workSessionId, JSON.stringify(tamperedSpec));
-
     await expect(hReview.service.applyApprovedProposal(p2.id, a2.id)).rejects.toThrow(/completed review attempt/);
-    expect(hReview.service.getProposal(p2.id)).toMatchObject({
-      status: "apply_blocked",
-      applyBlock: { code: "cross_review_invalid", retryable: false },
-    });
+    expect(hReview.service.getProposal(p2.id)).toMatchObject({ status: "apply_blocked", applyBlock: { code: "cross_review_invalid", retryable: false } });
 
     // 3. git merge failure (e.g. colliding untracked file in main repo) persists retryable apply_blocked and recovers cleanly.
     const hMerge = createHarness();
-    const p3 = hMerge.service.prepareWorktree(hMerge.service.createProposal({
-      title: "Untracked collision on merge",
-      summary: "Adds collide.ts",
-      rationale: "Ensure merge failure is persisted as retryable apply_blocked",
-      evidenceRefs: ["trace:retry_merge"],
-      implementerAgentId: "codex",
-    }).id);
-    writeFileRel(p3.worktreePath!, "assistant/src/agent/collide.ts", "export const C = 'evolved';\n");
-    git(p3.worktreePath!, ["add", "assistant/src/agent/collide.ts"]);
-    git(p3.worktreePath!, ["commit", "-m", "add collide"]);
-    const v3 = await hMerge.service.verifyWorktree(p3.id);
-    hMerge.service.recordCrossReview(p3.id, completedReview(hMerge.db, v3, "ok", [], "claude-code"));
-    const { approval: a3 } = hMerge.service.requestMergeApproval(p3.id);
-    hMerge.ledger.resolveApproval(a3.id, "approved");
-
+    const { p: p3, approval: a3 } = await prepareApprovedProposal(hMerge, "assistant/src/agent/collide.ts", "Untracked collision on merge", "export const C = 'evolved';\n");
     const collidePath = path.join(hMerge.repoRoot, "assistant/src/agent/collide.ts");
     fs.writeFileSync(collidePath, "// local untracked collision\n", "utf8");
     await expect(hMerge.service.applyApprovedProposal(p3.id, a3.id)).rejects.toThrow(/Git merge failed/);
-    expect(hMerge.service.getProposal(p3.id)).toMatchObject({
-      status: "apply_blocked",
-      requiresManualIntervention: true,
-      applyBlock: { code: "git_merge_failed", retryable: true },
-    });
+    expect(hMerge.service.getProposal(p3.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "git_merge_failed", retryable: true } });
     expect(fs.existsSync(p3.worktreePath!)).toBe(true);
-
     fs.rmSync(collidePath, { force: true });
-    const recovered = await hMerge.service.applyApprovedProposal(p3.id, a3.id);
-    expect(recovered.status).toBe("applied");
-    expect(recovered.applyBlock).toBeNull();
+    expect(await hMerge.service.applyApprovedProposal(p3.id, a3.id)).toMatchObject({ status: "applied", applyBlock: null });
     expect(fs.readFileSync(collidePath, "utf8")).toBe("export const C = 'evolved';\n");
   });
 
@@ -1209,24 +1156,7 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
   });
 
   test("F1-F5: persists first-apply gate blocks, enforces non-retryable /apply, requires worktree, guards merge cleanup, and redacts dynamic secrets", async () => {
-    const prepareApproved = async (
-      h: ReturnType<typeof createHarness>,
-      file: string,
-      title: string,
-    ) => {
-      const p = h.service.prepareWorktree(h.service.createProposal({
-        title, summary: title, rationale: title, evidenceRefs: [`trace:${title}`], implementerAgentId: "codex",
-      }).id);
-      writeFileRel(p.worktreePath!, file, `export const V = "${title}";\n`);
-      git(p.worktreePath!, ["add", file]);
-      git(p.worktreePath!, ["commit", "-m", `add ${file}`]);
-      const verified = await h.service.verifyWorktree(p.id);
-      const review = completedReview(h.db, verified, "ok", [], "claude-code");
-      h.service.recordCrossReview(p.id, review);
-      const { approval } = h.service.requestMergeApproval(p.id);
-      h.ledger.resolveApproval(approval.id, "approved");
-      return { p, verified, review, approval };
-    };
+    const prepareApproved = prepareApprovedProposal;
 
     // F1: First-time post-approval cross-review invalidation persists non-retryable apply_blocked across restart.
     const hF1 = createHarness();
@@ -1320,4 +1250,60 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
       expect(JSON.stringify(ev)).not.toContain(canary);
     }
   });
+
+  test("F4 MERGE_HEAD query failures (exit 128 and spawn ENOENT) fail closed before merge and after merge cleanup", async () => {
+    const realGit = Bun.which("git")!;
+    const withGitShim = async (body: (binDir: string) => string, isolatePath: boolean, fn: () => Promise<void>) => {
+      const binDir = makeTempDir("alcor-git-shim-");
+      const shimPath = path.join(binDir, "git");
+      const prevPath = process.env.PATH ?? "";
+      fs.writeFileSync(shimPath, `#!/bin/sh\nORIG_PATH="${prevPath}"\nREAL_GIT="${realGit}"\nSHIM="${shimPath}"\n${body(binDir)}\nPATH="$ORIG_PATH" exec "$REAL_GIT" "$@"\n`, { mode: 0o755 });
+      process.env.PATH = isolatePath ? binDir : `${binDir}${path.delimiter}${prevPath}`;
+      try { await fn(); } finally { process.env.PATH = prevPath; }
+    };
+
+    // F4c: merge --abort succeeds, HEAD unchanged, tree clean, but post-cleanup MERGE_HEAD query exits 128 -> non-retryable git_merge_cleanup_failed.
+    const h128 = createHarness();
+    const { p: p128, approval: a128 } = await prepareApprovedProposal(h128, "assistant/src/agent/f4c.ts", "F4c_post_128");
+    fs.writeFileSync(path.join(h128.repoRoot, ".git/hooks/pre-merge-commit"), "#!/bin/sh\necho 'hook fail' >&2\nexit 1\n", { mode: 0o755 });
+    await withGitShim((dir) => [
+      `if [ "$*" = "merge --abort" ]; then PATH="$ORIG_PATH" "$REAL_GIT" "$@"; rc=$?; : > "${dir}/armed"; exit $rc; fi`,
+      `if [ "$*" = "rev-parse --verify --quiet MERGE_HEAD" ] && [ -f "${dir}/armed" ]; then echo "fatal: rev-parse failed" >&2; exit 128; fi`,
+    ].join("\n"), false, async () => {
+      await expect(h128.service.applyApprovedProposal(p128.id, a128.id)).rejects.toThrow(/failed to inspect MERGE_HEAD|Manual intervention/i);
+    });
+    expect(h128.service.getProposal(p128.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "git_merge_cleanup_failed", retryable: false } });
+    expect(h128.db.listAuditEvents(50).find((ev) => ev.eventType === "evolution.merge_failed")?.payload).toMatchObject({ cleanupVerified: false, cleanupFailureCause: "merge_head_check_failed", mergeAbortOk: true });
+    await expect(h128.service.applyApprovedProposal(p128.id, a128.id)).rejects.toThrow(/non-retryable|manual intervention/i);
+
+    // F4d: merge --abort succeeds and postHead succeeds, then post-cleanup MERGE_HEAD query fails to spawn (ENOENT) -> non-retryable git_merge_cleanup_failed.
+    const hSpawn = createHarness();
+    const { p: pSpawn, approval: aSpawn } = await prepareApprovedProposal(hSpawn, "assistant/src/agent/f4d.ts", "F4d_post_spawn");
+    fs.writeFileSync(path.join(hSpawn.repoRoot, ".git/hooks/pre-merge-commit"), "#!/bin/sh\necho 'hook fail' >&2\nexit 1\n", { mode: 0o755 });
+    await withGitShim((dir) => [
+      `if [ "$*" = "merge --abort" ]; then PATH="$ORIG_PATH" "$REAL_GIT" "$@"; rc=$?; : > "${dir}/armed"; exit $rc; fi`,
+      `if [ "$*" = "rev-parse --verify HEAD" ] && [ -f "${dir}/armed" ]; then PATH="$ORIG_PATH" "$REAL_GIT" "$@"; rc=$?; /bin/rm -f "$SHIM"; exit $rc; fi`,
+    ].join("\n"), true, async () => {
+      await expect(hSpawn.service.applyApprovedProposal(pSpawn.id, aSpawn.id)).rejects.toThrow(/failed to inspect MERGE_HEAD|Manual intervention/i);
+    });
+    expect(hSpawn.service.getProposal(pSpawn.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "git_merge_cleanup_failed", retryable: false } });
+    expect(hSpawn.db.listAuditEvents(50).find((ev) => ev.eventType === "evolution.merge_failed")?.payload).toMatchObject({ cleanupVerified: false, cleanupFailureCause: "merge_head_check_failed", mergeAbortOk: true });
+    await expect(hSpawn.service.applyApprovedProposal(pSpawn.id, aSpawn.id)).rejects.toThrow(/non-retryable|manual intervention/i);
+
+    // F4e: Pre-merge MERGE_HEAD check fails (exit 128 and spawn ENOENT) -> refuses to enter merge, leaves HEAD untouched, retry succeeds once healthy.
+    const hPre = createHarness();
+    const preHead = git(hPre.repoRoot, ["rev-parse", "HEAD"]);
+    const { p: pPre, approval: aPre } = await prepareApprovedProposal(hPre, "assistant/src/agent/f4e.ts", "F4e_pre_check");
+    await withGitShim(() => `if [ "$*" = "rev-parse --verify --quiet MERGE_HEAD" ]; then echo "fatal: pre-merge rev-parse 128" >&2; exit 128; fi`, false, async () => {
+      await expect(hPre.service.applyApprovedProposal(pPre.id, aPre.id)).rejects.toThrow(/MERGE_HEAD/i);
+    });
+    expect(git(hPre.repoRoot, ["rev-parse", "HEAD"])).toBe(preHead);
+    expect(hPre.service.getProposal(pPre.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "main_repo_status_failed", retryable: true } });
+    await withGitShim(() => `if [ "$*" = "status --porcelain --untracked-files=no" ]; then PATH="$ORIG_PATH" "$REAL_GIT" "$@"; rc=$?; /bin/rm -f "$SHIM"; exit $rc; fi`, true, async () => {
+      await expect(hPre.service.applyApprovedProposal(pPre.id, aPre.id)).rejects.toThrow(/MERGE_HEAD/i);
+    });
+    expect(git(hPre.repoRoot, ["rev-parse", "HEAD"])).toBe(preHead);
+    expect(hPre.service.getProposal(pPre.id)).toMatchObject({ status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "main_repo_status_failed", retryable: true } });
+    expect((await hPre.service.applyApprovedProposal(pPre.id, aPre.id)).status).toBe("applied");
+  }, 15_000);
 });

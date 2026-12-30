@@ -565,19 +565,29 @@ export function validateEvolutionPatchPaths(paths: readonly string[]): PathFence
 
 // --- Git & Worktree Inspection Helpers ---
 
-function runGitText(cwd: string, args: string[], extraEnv?: Record<string, string>): { ok: boolean; status: number; stdout: string; stderr: string } {
-  const res = spawnSync("git", args, {
-    cwd,
-    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
-    encoding: "utf8",
-    maxBuffer: GIT_MAX_BUFFER,
-  });
+function runGitText(cwd: string, args: string[], extraEnv?: Record<string, string>) {
+  const res = spawnSync("git", args, { cwd, env: extraEnv ? { ...process.env, ...extraEnv } : process.env, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER });
+  const exitCode = typeof res.status === "number" ? res.status : null;
+  const signal = res.signal ?? null;
+  const spawnError = res.error ? res.error.message : null;
   return {
-    ok: res.status === 0 && !res.error,
-    status: res.status ?? (res.error ? 1 : 0),
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? (res.error ? res.error.message : ""),
+    ok: exitCode === 0 && !spawnError && !signal,
+    status: exitCode ?? (spawnError || signal ? 1 : 0),
+    exitCode, signal, spawnError, stdout: res.stdout ?? "",
+    stderr: res.stderr || spawnError || (signal ? `git terminated by signal ${signal}` : ""),
   };
+}
+
+type MergeHeadCheck = { state: "present"; sha: string } | { state: "absent" } | { state: "error"; detail: string };
+
+function inspectMergeHead(cwd: string): MergeHeadCheck {
+  const res = runGitText(cwd, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+  if (res.ok) {
+    const sha = res.stdout.trim();
+    return GIT_SHA_RE.test(sha) ? { state: "present", sha } : { state: "error", detail: `invalid MERGE_HEAD output '${sha}'` };
+  }
+  if (!res.spawnError && !res.signal && res.exitCode === 1 && !res.stdout.trim() && !res.stderr.trim()) return { state: "absent" };
+  return { state: "error", detail: res.stderr.trim() || res.stdout.trim() || res.spawnError || (res.signal ? `signal ${res.signal}` : `exit status ${res.exitCode ?? res.status}`) };
 }
 
 function runGitBuffer(cwd: string, args: string[]): { ok: boolean; status: number; stdout: Buffer; stderr: string } {
@@ -2341,13 +2351,14 @@ export class SelfEvolutionService {
     if (!mainStatusRes.ok) {
       throw blockApply("main_repo_status_failed", `Failed to check main repository status: ${mainStatusRes.stderr.trim()}`, true);
     }
-    const mergeHeadCheck = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
-    if (mainStatusRes.stdout.trim().length > 0 || mergeHeadCheck.ok) {
+    const mergeHeadCheck = inspectMergeHead(this.repoRoot);
+    if (mergeHeadCheck.state === "error") throw blockApply("main_repo_status_failed", `Failed to inspect main repository MERGE_HEAD: ${mergeHeadCheck.detail}`, true, { mergeHeadCheckFailed: true });
+    if (mainStatusRes.stdout.trim().length > 0 || mergeHeadCheck.state === "present") {
       throw blockApply(
         "dirty_main_working_tree",
         "dirty_main_working_tree: Main repository has uncommitted tracked changes or an unfinished merge; refusing to merge without mutating repo.",
         true,
-        { mergeInProgress: mergeHeadCheck.ok },
+        { mergeInProgress: mergeHeadCheck.state === "present" },
       );
     }
 
@@ -2372,31 +2383,35 @@ export class SelfEvolutionService {
       if (!mergeRes.ok) {
         const safeMergeErr = this.redactText(mergeRes.stderr.trim() || mergeRes.stdout.trim() || `git merge exited with status ${mergeRes.status}`);
         const preHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
-        const inMerge = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+        const inMerge = inspectMergeHead(this.repoRoot);
         let attemptedAbort = false;
         let mergeAbortOk = true;
         let safeAbortErr: string | null = null;
+        let safeMergeHeadErr: string | null = null;
         let cleanupFailureCause: string | null = !preHead.ok ? "head_unreadable" : preHead.stdout.trim() !== preMergeHeadSha ? "concurrent_head_moved" : null;
-        if (!cleanupFailureCause && inMerge.ok) {
-          if (inMerge.stdout.trim() !== currentHeadSha) {
-            cleanupFailureCause = "unexpected_merge_head";
-          } else {
-            attemptedAbort = true;
-            const abortRes = runGitText(this.repoRoot, ["merge", "--abort"]);
-            mergeAbortOk = abortRes.ok;
-            if (!abortRes.ok) {
-              safeAbortErr = this.redactText(abortRes.stderr.trim() || abortRes.stdout.trim() || `git merge --abort exited with status ${abortRes.status}`);
-              cleanupFailureCause = "merge_abort_failed";
+        if (!cleanupFailureCause) {
+          if (inMerge.state === "error") { safeMergeHeadErr = this.redactText(inMerge.detail); cleanupFailureCause = "merge_head_check_failed"; }
+          else if (inMerge.state === "present") {
+            if (inMerge.sha !== currentHeadSha) cleanupFailureCause = "unexpected_merge_head";
+            else {
+              attemptedAbort = true;
+              const abortRes = runGitText(this.repoRoot, ["merge", "--abort"]);
+              mergeAbortOk = abortRes.ok;
+              if (!abortRes.ok) {
+                safeAbortErr = this.redactText(abortRes.stderr.trim() || abortRes.stdout.trim() || `git merge --abort exited with status ${abortRes.status}`);
+                cleanupFailureCause = "merge_abort_failed";
+              }
             }
           }
         }
         const postHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
         const postHeadSha = postHead.ok ? postHead.stdout.trim() : null;
-        const postMergeHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+        const postMergeHead = inspectMergeHead(this.repoRoot);
         const postStatus = runGitText(this.repoRoot, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
         if (!cleanupFailureCause) {
           if (!postHead.ok || postHeadSha !== preMergeHeadSha) cleanupFailureCause = !postHead.ok ? "head_unreadable" : "concurrent_head_moved";
-          else if (postMergeHead.ok) cleanupFailureCause = "merge_head_persists";
+          else if (postMergeHead.state === "present") cleanupFailureCause = "merge_head_persists";
+          else if (postMergeHead.state === "error") { safeMergeHeadErr = this.redactText(postMergeHead.detail); cleanupFailureCause = "merge_head_check_failed"; }
           else if (!postStatus.ok) cleanupFailureCause = "post_cleanup_status_failed";
           else if (postStatus.stdout.trim().length > 0) cleanupFailureCause = "dirty_tracked_after_cleanup";
         }
@@ -2407,14 +2422,16 @@ export class SelfEvolutionService {
           ...(postHeadSha && postHeadSha !== preMergeHeadSha ? { postFailHeadSha: postHeadSha } : {}),
           ...(attemptedAbort ? { mergeAbortOk } : {}),
           ...(safeAbortErr ? { mergeAbortError: safeAbortErr } : {}),
+          ...(safeMergeHeadErr ? { mergeHeadError: safeMergeHeadErr } : {}),
         };
         this.emitAudit("evolution.merge_failed", { proposalId: proposal.id, error: safeMergeErr, ...cleanupMeta }, proposal.sessionId, "system");
         if (!cleanupVerified) {
           const detailMap: Record<string, string> = {
             concurrent_head_moved: `main HEAD unexpectedly moved from ${preMergeHeadSha} to ${postHeadSha ?? "unknown"} (refused git reset --hard)`,
             merge_abort_failed: `git merge --abort failed (${safeAbortErr ?? "unknown error"})`,
-            unexpected_merge_head: `MERGE_HEAD (${inMerge.stdout.trim() || "unknown"}) does not match ${currentHeadSha}`,
+            unexpected_merge_head: `MERGE_HEAD (${inMerge.state === "present" ? inMerge.sha : "unknown"}) does not match ${currentHeadSha}`,
             merge_head_persists: "MERGE_HEAD still exists after merge cleanup",
+            merge_head_check_failed: `failed to inspect MERGE_HEAD (${safeMergeHeadErr ?? "unknown error"})`,
             dirty_tracked_after_cleanup: "main working tree still has dirty or conflicted tracked files",
           };
           const detail = detailMap[cleanupFailureCause!] ?? `unverified repository state (${cleanupFailureCause})`;
@@ -2481,8 +2498,8 @@ export class SelfEvolutionService {
           }
 
           const liveStatusRes = runGitText(this.repoRoot, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
-          const liveMergeHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
-          const hasDirtyTrackedFiles = !liveStatusRes.ok || liveStatusRes.stdout.trim().length > 0 || liveMergeHead.ok;
+          const liveMergeHead = inspectMergeHead(this.repoRoot);
+          const hasDirtyTrackedFiles = !liveStatusRes.ok || liveStatusRes.stdout.trim().length > 0 || liveMergeHead.state !== "absent";
           if (hasDirtyTrackedFiles) {
             const blockedReason = "Automatic rollback blocked to preserve concurrent user edits in tracked files during post-merge health check. Manual intervention required.";
             return persistRollbackFailed({
@@ -2495,7 +2512,7 @@ export class SelfEvolutionService {
                 expectedPostMergeHeadSha: params.expectedPostMergeHeadSha,
                 liveHeadSha,
                 hasDirtyTrackedFiles: true,
-                blockCause: liveMergeHead.ok ? "concurrent_merge" : "dirty_tracked_files",
+                blockCause: liveMergeHead.state === "present" ? "concurrent_merge" : liveMergeHead.state === "error" ? "merge_head_check_failed" : "dirty_tracked_files",
               },
             });
           }
