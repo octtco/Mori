@@ -586,8 +586,8 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     expect(db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.rolled_back")).toBe(true);
   });
 
-  test("dirty main working tree refusal preserves user edits without mutating repo", async () => {
-    const { repoRoot, db, ledger, service } = createHarness();
+  test("dirty main working tree refusal persists retryable apply_blocked across restart and succeeds on safe retry after main is cleaned", async () => {
+    const { dataDir, repoRoot, db, ledger, service } = createHarness();
     const initialHead = git(repoRoot, ["rev-parse", "HEAD"]);
 
     const p = service.prepareWorktree(service.createProposal({
@@ -614,7 +614,141 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     await expect(service.applyApprovedProposal(p.id, approval.id)).rejects.toThrow(/dirty_main_working_tree/);
     expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(initialHead);
     expect(fs.readFileSync(path.join(repoRoot, "assistant/src/agent/sample.ts"), "utf8")).toBe(dirtyContent);
-    expect(service.getProposal(p.id)?.status).toBe("awaiting_approval");
+    const blocked = service.getProposal(p.id)!;
+    expect(blocked.status).toBe("apply_blocked");
+    expect(blocked.requiresManualIntervention).toBe(true);
+    expect(blocked.applyBlock).toMatchObject({
+      code: "dirty_main_working_tree",
+      retryable: true,
+    });
+    expect(blocked.applyBlock?.reason).toContain("dirty_main_working_tree");
+    expect(blocked.failureReason).toContain("dirty_main_working_tree");
+    expect(db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.apply_blocked")).toBe(true);
+
+    // Persisted apply_blocked survives service restart and can be safely retried after cleaning main.
+    const reloaded = new SelfEvolutionService({ dataDir, repoRoot, db, ledger });
+    expect(reloaded.getProposal(p.id)).toMatchObject({
+      status: "apply_blocked",
+      requiresManualIntervention: true,
+      applyBlock: { code: "dirty_main_working_tree", retryable: true },
+    });
+    git(repoRoot, ["checkout", "--", "assistant/src/agent/sample.ts"]);
+    const applied = await reloaded.applyApprovedProposal(p.id, approval.id);
+    expect(applied.status).toBe("applied");
+    expect(applied.applyBlock).toBeNull();
+    expect(applied.failureReason).toBeNull();
+    expect(applied.requiresManualIntervention).toBe(false);
+    expect(fs.readFileSync(path.join(repoRoot, "assistant/src/agent/clean_patch.ts"), "utf8")).toBe("export const CLEAN = 1;\n");
+  });
+
+  test("apply_blocked retry re-verifies all security gates (TOCTOU, cross-review), handles git merge blocks, and allows reject", async () => {
+    // 1. TOCTOU tampering after dirty_main_working_tree block is caught on retry and downgraded to retryable: false.
+    const hToctou = createHarness();
+    const initialHead1 = git(hToctou.repoRoot, ["rev-parse", "HEAD"]);
+    const p1 = hToctou.service.prepareWorktree(hToctou.service.createProposal({
+      title: "TOCTOU on apply retry",
+      summary: "Safe patch",
+      rationale: "Ensure retry re-verifies bindingHash",
+      evidenceRefs: ["trace:retry_toctou"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(p1.worktreePath!, "assistant/src/agent/retry_toctou.ts", "export const V = 1;\n");
+    git(p1.worktreePath!, ["add", "assistant/src/agent/retry_toctou.ts"]);
+    git(p1.worktreePath!, ["commit", "-m", "add retry_toctou"]);
+    const v1 = await hToctou.service.verifyWorktree(p1.id);
+    hToctou.service.recordCrossReview(p1.id, completedReview(hToctou.db, v1, "ok", [], "claude-code"));
+    const { approval: a1 } = hToctou.service.requestMergeApproval(p1.id);
+    hToctou.ledger.resolveApproval(a1.id, "approved");
+
+    writeFileRel(hToctou.repoRoot, "assistant/src/agent/sample.ts", "export const SAMPLE = 2;\n");
+    await expect(hToctou.service.applyApprovedProposal(p1.id, a1.id)).rejects.toThrow(/dirty_main_working_tree/);
+    expect(hToctou.service.getProposal(p1.id)?.applyBlock?.retryable).toBe(true);
+
+    // Clean main, then tamper with the approved worktree commit before retrying.
+    git(hToctou.repoRoot, ["checkout", "--", "assistant/src/agent/sample.ts"]);
+    writeFileRel(p1.worktreePath!, "assistant/src/agent/retry_toctou.ts", "export const V = 999;\n");
+    git(p1.worktreePath!, ["add", "assistant/src/agent/retry_toctou.ts"]);
+    git(p1.worktreePath!, ["commit", "--amend", "-m", "tampered"]);
+
+    await expect(hToctou.service.applyApprovedProposal(p1.id, a1.id)).rejects.toThrow(/bindingHash mismatch/i);
+    expect(git(hToctou.repoRoot, ["rev-parse", "HEAD"])).toBe(initialHead1);
+    expect(hToctou.service.getProposal(p1.id)).toMatchObject({
+      status: "apply_blocked",
+      applyBlock: { code: "toctou_binding_hash_mismatch", retryable: false },
+    });
+
+    // Rejecting an apply_blocked proposal cleans worktree/branch and clears manual intervention.
+    const rejected = hToctou.service.rejectProposal(p1.id, "Discard tampered proposal");
+    expect(rejected).toMatchObject({ status: "rejected", requiresManualIntervention: false });
+    expect(fs.existsSync(p1.worktreePath!)).toBe(false);
+
+    // 2. Tampered cross-review session after dirty_main_working_tree block is caught on retry.
+    const hReview = createHarness();
+    const p2 = hReview.service.prepareWorktree(hReview.service.createProposal({
+      title: "Review tampered before retry",
+      summary: "Safe patch",
+      rationale: "Ensure retry re-verifies cross-review session",
+      evidenceRefs: ["trace:retry_review"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(p2.worktreePath!, "assistant/src/agent/retry_review.ts", "export const R = 1;\n");
+    git(p2.worktreePath!, ["add", "assistant/src/agent/retry_review.ts"]);
+    git(p2.worktreePath!, ["commit", "-m", "add retry_review"]);
+    const v2 = await hReview.service.verifyWorktree(p2.id);
+    const rev2 = completedReview(hReview.db, v2, "ok", [], "claude-code");
+    hReview.service.recordCrossReview(p2.id, rev2);
+    const { approval: a2 } = hReview.service.requestMergeApproval(p2.id);
+    hReview.ledger.resolveApproval(a2.id, "approved");
+
+    writeFileRel(hReview.repoRoot, "assistant/src/agent/sample.ts", "export const SAMPLE = 3;\n");
+    await expect(hReview.service.applyApprovedProposal(p2.id, a2.id)).rejects.toThrow(/dirty_main_working_tree/);
+    git(hReview.repoRoot, ["checkout", "--", "assistant/src/agent/sample.ts"]);
+
+    const revSess = hReview.db.getSession(rev2.workSessionId)!;
+    const tamperedSpec = JSON.parse(revSess.taskSpecJson!);
+    tamperedSpec.lastFinalMessageText = JSON.stringify({
+      version: 1, summary: "tampered", findings: [{ id: "B1", severity: "blocker", file: "x.ts", issue: "bad", evidence: "x" }],
+    });
+    hReview.db.updateSessionTaskSpec(rev2.workSessionId, JSON.stringify(tamperedSpec));
+
+    await expect(hReview.service.applyApprovedProposal(p2.id, a2.id)).rejects.toThrow(/completed review attempt/);
+    expect(hReview.service.getProposal(p2.id)).toMatchObject({
+      status: "apply_blocked",
+      applyBlock: { code: "cross_review_invalid", retryable: false },
+    });
+
+    // 3. git merge failure (e.g. colliding untracked file in main repo) persists retryable apply_blocked and recovers cleanly.
+    const hMerge = createHarness();
+    const p3 = hMerge.service.prepareWorktree(hMerge.service.createProposal({
+      title: "Untracked collision on merge",
+      summary: "Adds collide.ts",
+      rationale: "Ensure merge failure is persisted as retryable apply_blocked",
+      evidenceRefs: ["trace:retry_merge"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(p3.worktreePath!, "assistant/src/agent/collide.ts", "export const C = 'evolved';\n");
+    git(p3.worktreePath!, ["add", "assistant/src/agent/collide.ts"]);
+    git(p3.worktreePath!, ["commit", "-m", "add collide"]);
+    const v3 = await hMerge.service.verifyWorktree(p3.id);
+    hMerge.service.recordCrossReview(p3.id, completedReview(hMerge.db, v3, "ok", [], "claude-code"));
+    const { approval: a3 } = hMerge.service.requestMergeApproval(p3.id);
+    hMerge.ledger.resolveApproval(a3.id, "approved");
+
+    const collidePath = path.join(hMerge.repoRoot, "assistant/src/agent/collide.ts");
+    fs.writeFileSync(collidePath, "// local untracked collision\n", "utf8");
+    await expect(hMerge.service.applyApprovedProposal(p3.id, a3.id)).rejects.toThrow(/Git merge failed/);
+    expect(hMerge.service.getProposal(p3.id)).toMatchObject({
+      status: "apply_blocked",
+      requiresManualIntervention: true,
+      applyBlock: { code: "git_merge_failed", retryable: true },
+    });
+    expect(fs.existsSync(p3.worktreePath!)).toBe(true);
+
+    fs.rmSync(collidePath, { force: true });
+    const recovered = await hMerge.service.applyApprovedProposal(p3.id, a3.id);
+    expect(recovered.status).toBe("applied");
+    expect(recovered.applyBlock).toBeNull();
+    expect(fs.readFileSync(collidePath, "utf8")).toBe("export const C = 'evolved';\n");
   });
 
   test("rejectProposal closes needs_attention once, preserving recovery.patch and removing the worktree and branch", () => {

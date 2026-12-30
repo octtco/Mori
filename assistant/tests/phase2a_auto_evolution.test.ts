@@ -88,6 +88,7 @@ function makeApp(repoRoot: string, options: {
   reviewerVerdict?: "approved" | "changes_requested";
   malformedReview?: boolean;
   postMergeHealthCheck?: (proposal: any) => Promise<{ ok: boolean; detail: string }>;
+  onImplement?: () => void;
 } = {}): BootstrappedAssistant<any> {
   const dataDir = tempDir("alcor-auto-evo-data-");
   const config = { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR };
@@ -101,6 +102,7 @@ function makeApp(repoRoot: string, options: {
     selfEvolutionPostMergeHealthCheck: options.postMergeHealthCheck,
     autoEvolutionSelectAgentPair: () => ({ implementerAgentId: "codex", reviewerAgentId: "claude_code" }),
     autoEvolutionImplementerRunner: async (_proposal, worktreePath) => {
+      options.onImplement?.();
       fs.writeFileSync(path.join(worktreePath, "assistant/src/agent/auto_generated.ts"), "export const generated = true;\n");
       git(worktreePath, ["add", "assistant/src/agent/auto_generated.ts"]);
       git(worktreePath, ["commit", "-m", "auto evolution change"]);
@@ -435,6 +437,127 @@ describe("Phase 2A production reload and post-merge health", () => {
     expect(applied.status).toBe("rolled_back");
     expect(app.db.getState("last_evolution_applied_reload_v1")).toBeNull();
     expect(fs.existsSync(path.join(repo, "assistant/src/agent/rollback.ts"))).toBe(false);
+  });
+
+  test("approval with applyNow=true persists apply_blocked on dirty main, returns applyPath, blocks /retry re-dispatch, and recovers via safe /apply", async () => {
+    const repo = createRepo();
+    let implementCalls = 0;
+    const app = makeApp(repo, { onImplement: () => { implementCalls += 1; } });
+    enableDirectRoster(app);
+    const session = app.db.getOrCreatePrimaryBotSession();
+    const deps = {
+      db: app.db,
+      toolGateway: app.toolGateway,
+      runtime: app.runtime,
+      workSessions: app.workSessions,
+      selfEvolution: app.selfEvolution,
+      autoEvolutionRunner: app.autoEvolutionRunner,
+      traceStore: app.traceStore,
+    } as any;
+
+    const started = app.autoEvolutionRunner.startDirectProposal({
+      title: "Approve applyNow dirty main recovery",
+      summary: "Persist apply_blocked and reuse applyPath",
+      rationale: "Trace recorded approved with dirty_main_working_tree",
+      sessionId: session.id,
+    });
+    expect(started.started).toBe(true);
+    await started.completion;
+    expect(implementCalls).toBe(1);
+
+    const awaiting = app.selfEvolution.getProposal(started.proposal!.id)!;
+    expect(awaiting.status).toBe("awaiting_approval");
+    const approvalId = awaiting.approvalId!;
+    const expectedApplyPath = `/api/evolution/proposals/${encodeURIComponent(awaiting.id)}/apply`;
+
+    // Dirty a tracked file in main repo before approving with applyNow=true.
+    fs.writeFileSync(path.join(repo, "assistant/src/agent/placeholder.ts"), "export const placeholder = false;\n");
+
+    const approveUrl = `http://localhost/api/approvals/${encodeURIComponent(approvalId)}/resolve`;
+    const approveRes = await handleApiRequest(
+      new Request(approveUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "approve", applyNow: true }),
+      }),
+      new URL(approveUrl),
+      deps,
+    );
+    expect(approveRes.status).toBe(400);
+    const approveBody = await approveRes.json() as any;
+    expect(approveBody.approval.status).toBe("approved");
+    expect(approveBody.applied).toBe(false);
+    expect(approveBody.retryable).toBe(true);
+    expect(approveBody.applyPath).toBe(expectedApplyPath);
+    expect(approveBody.applyBlock).toMatchObject({ code: "dirty_main_working_tree", retryable: true });
+    expect(approveBody.proposal).toMatchObject({
+      id: awaiting.id,
+      status: "apply_blocked",
+      requiresManualIntervention: true,
+      applyBlock: { code: "dirty_main_working_tree", retryable: true },
+    });
+
+    // Listing by status=apply_blocked surfaces the persisted proposal.
+    const listUrl = "http://localhost/api/evolution/proposals?status=apply_blocked";
+    const listRes = await handleApiRequest(new Request(listUrl, { method: "GET" }), new URL(listUrl), deps);
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json() as any;
+    expect(listBody.proposals.map((p: any) => p.id)).toContain(awaiting.id);
+
+    // Duplicate approve returns 409 and still exposes recovery applyPath without re-approving.
+    const dupRes = await handleApiRequest(
+      new Request(approveUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "approve", applyNow: true }),
+      }),
+      new URL(approveUrl),
+      deps,
+    );
+    expect(dupRes.status).toBe(409);
+    const dupBody = await dupRes.json() as any;
+    expect(dupBody.applyPath).toBe(expectedApplyPath);
+    expect(dupBody.proposal.status).toBe("apply_blocked");
+
+    // Calling /retry must NOT re-dispatch an implementation task and points back to applyPath.
+    const retryUrl = `http://localhost/api/evolution/proposals/${encodeURIComponent(awaiting.id)}/retry`;
+    const retryRes = await handleApiRequest(new Request(retryUrl, { method: "POST" }), new URL(retryUrl), deps);
+    expect(retryRes.status).toBe(400);
+    const retryBody = await retryRes.json() as any;
+    expect(retryBody).toMatchObject({
+      started: false,
+      skippedReason: "invalid_proposal_state",
+      retryable: true,
+      applyPath: expectedApplyPath,
+    });
+    expect(implementCalls).toBe(1);
+
+    // Retrying applyPath while main is still dirty stays apply_blocked and returns structured block info.
+    const applyUrl = `http://localhost${expectedApplyPath}`;
+    const stillDirtyRes = await handleApiRequest(new Request(applyUrl, { method: "POST" }), new URL(applyUrl), deps);
+    expect(stillDirtyRes.status).toBe(400);
+    const stillDirtyBody = await stillDirtyRes.json() as any;
+    expect(stillDirtyBody).toMatchObject({
+      applied: false,
+      retryable: true,
+      applyPath: expectedApplyPath,
+      applyBlock: { code: "dirty_main_working_tree", retryable: true },
+    });
+
+    // Clean main working tree and retry via applyPath -> succeeds without re-running implementer!
+    git(repo, ["checkout", "--", "assistant/src/agent/placeholder.ts"]);
+    const recoveredRes = await handleApiRequest(new Request(applyUrl, { method: "POST" }), new URL(applyUrl), deps);
+    expect(recoveredRes.status).toBe(200);
+    const recoveredBody = await recoveredRes.json() as any;
+    expect(recoveredBody.proposal).toMatchObject({
+      id: awaiting.id,
+      status: "applied",
+      applyBlock: null,
+      failureReason: null,
+      requiresManualIntervention: false,
+    });
+    expect(fs.existsSync(path.join(repo, "assistant/src/agent/auto_generated.ts"))).toBe(true);
+    expect(implementCalls).toBe(1);
   });
 
   test("default ACP timeout is 1800s and non-completed evolution sessions surface underlying failure reasons", () => {
