@@ -7,7 +7,7 @@ import { isValidReasoningEffort } from "../providers/reasoning_capability.ts";
 
 export interface ChatOptions {
   effort?: ReasoningEffort;
-  slot?: "worker" | "utility";
+  slot?: "companion" | "worker" | "utility";
   model?: string;
   provider?: string;
 }
@@ -20,12 +20,21 @@ export function chatOptions(value: unknown, session: SessionRecord, gateway: Ker
   if (!value || typeof value !== "object" || Array.isArray(value) || session.kind !== "bot") throw new Error("Invalid chat options.");
   const { effort, slot, provider, model } = value as ChatOptions;
   if (effort !== undefined && !isValidReasoningEffort(effort)) throw new Error("Invalid reasoning effort.");
-  if (policy.spec && (slot || provider || model)) throw new Error("Side chat model is locked.");
+  const allowStandardCloudSwitch = policy.spec?.mode === "standard"
+    && policy.spec.privacyMode === "standard"
+    && policy.spec.modelBinding.kind === "cloud_slot";
+  if (policy.spec && !allowStandardCloudSwitch && (slot || provider || model)) throw new Error("Side chat model is locked.");
   if (slot === undefined) return { effort };
-  if (slot !== "worker" && slot !== "utility") throw new Error("Invalid chat model slot.");
+  const validSlots = allowStandardCloudSwitch ? ["companion", "worker", "utility"] : ["worker", "utility"];
+  if (!validSlots.includes(slot)) throw new Error("Invalid chat model slot.");
   const base = gateway.getSlotInfo("companion"), target = gateway.getSlotInfo(slot);
-  if (session.lockedProvider || target.inherited || target.channelDataScope !== "full_trust" || base.channelDataScope !== "full_trust"
-    || provider !== base.name || target.name !== provider || target.model !== model) throw new Error("当前模型不可用于此对话，请重新选择。");
+  if ((!allowStandardCloudSwitch && session.lockedProvider)
+    || (slot !== "companion" && target.inherited)
+    || target.channelDataScope !== "full_trust"
+    || base.channelDataScope !== "full_trust"
+    || provider !== base.name
+    || target.name !== provider
+    || target.model !== model) throw new Error("当前模型不可用于此对话，请重新选择。");
   return { effort, slot, provider, model };
 }
 

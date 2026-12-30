@@ -5,8 +5,8 @@ import {
 } from "../execution/group_chat_orchestrator.ts";
 import { createInlineImageTagFilter } from "../execution/inline_image_tag.ts";
 import type { LocalImageService } from "../execution/local_image_service.ts";
-import { checkBinding, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
-import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
+import { checkBinding, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
+import { resolveSideChatCapabilities, validateSideChatSpec } from "../cognition/side_chat_policy.ts";
 import { chatOptions, type ChatOptions } from "./chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -611,15 +611,36 @@ export class AssistantRuntime {
     if (!this.acceptingTurns) throw new Error("Runtime is temporarily paused for maintenance/restore.");
   }
 
+  private rebindStandardCloudSideChatIfNeeded(session: SessionRecord, chat: ChatOptions | undefined): SessionRecord {
+    const policy = resolveSideChatCapabilities(session);
+    if (!chat?.slot
+      || !policy.spec
+      || policy.spec.mode !== "standard"
+      || policy.spec.privacyMode !== "standard"
+      || policy.spec.modelBinding.kind !== "cloud_slot"
+      || policy.spec.modelBinding.slot === chat.slot) {
+      return session;
+    }
+    const binding = LiveSlotDescriptorRegistry.snapshot(this.gateway, session.id, chat.slot);
+    const nextSpec = validateSideChatSpec({ ...policy.spec, modelBinding: binding });
+    this.db.raw.transaction(() => {
+      this.db.updateSessionTaskSpec(session.id, JSON.stringify({ sideChat: nextSpec }));
+      this.db.lockSessionModel(session.id, binding.slot, binding.provider, binding.model, { forceRebind: true });
+    }).immediate();
+    return this.db.getSession(session.id) ?? session;
+  }
+
   public prepareMessage(input: SendMessageInput) {
     this.assertSessionAdmission(input.sessionId);
-    const session = this.db.getSession(input.sessionId);
+    let session = this.db.getSession(input.sessionId);
     if (!session) throw new Error("Session not found.");
-    const policy = resolveSideChatCapabilities(session);
+    let policy = resolveSideChatCapabilities(session);
     if (policy.corrupt || (!policy.allowAttachments && input.images?.length)) throw new Error("Invalid side chat request.");
     if (policy.spec) {
-      checkBinding(this.db, this.gateway, session.id, policy.spec);
-      chatOptions(input.chat, session, this.gateway);
+      const chat = chatOptions(input.chat, session, this.gateway);
+      session = this.rebindStandardCloudSideChatIfNeeded(session, chat);
+      policy = resolveSideChatCapabilities(session);
+      if (policy.spec) checkBinding(this.db, this.gateway, session.id, policy.spec);
     }
     const images = (input.images ?? []).map(({ workspacePath }) => readWorkspaceImage(this.workspaceDir, workspacePath, false).attachment);
     const trimmed = input.content.trim() || (images.length ? "请查看我发送的图片。" : "");
@@ -1045,8 +1066,10 @@ export class AssistantRuntime {
       summary: { taskKind, userMessageId: userMessage.id, channel: session.channel },
     });
     const chat = chatOptions(userMessage.metadata.chat, session, this.gateway);
-    const lockedSlot = policy.spec?.modelBinding.kind === "cloud_slot" ? policy.spec.modelBinding.slot : undefined;
-    const roleSlot = session.kind === "work" ? "worker" : lockedSlot ?? chat?.slot ?? "companion";
+    const effectiveSession = this.rebindStandardCloudSideChatIfNeeded(session, chat);
+    const effectivePolicy = resolveSideChatCapabilities(effectiveSession);
+    const lockedSlot = effectivePolicy.spec?.modelBinding.kind === "cloud_slot" ? effectivePolicy.spec.modelBinding.slot : undefined;
+    const roleSlot = effectiveSession.kind === "work" ? "worker" : (!effectivePolicy.isIsolated && chat?.slot ? chat.slot : lockedSlot ?? chat?.slot ?? "companion");
     const scope = this.gateway.getChannelDataScope(roleSlot);
     const maxOutputTokens = opts.maxOutputTokens ?? 4096;
     const maxContextMessages = opts.maxContextMessages ?? 200;
