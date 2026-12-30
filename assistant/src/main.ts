@@ -292,11 +292,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   let executorRouterRef: WorkExecutorRouter | null = null;
   const rawDebugWire = overrides.debugWireCapture ?? (env.MORI_TRACE_CAPTURE_WIRE === "off" || env.MORI_TRACE_CAPTURE_WIRE === "24h" ? env.MORI_TRACE_CAPTURE_WIRE : "errors_only");
   const getDynamicSecrets = (): string[] => {
-    const vals: string[] = [];
-    for (const name of ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "BARK_DEVICE_KEY"] as const) {
-      const v = credBroker.getManagedSecret(name);
-      if (v) vals.push(v);
-    }
+    const vals = credBroker.getSecretsForRedaction();
     if (env.ASSISTANT_API_TOKEN?.trim()) vals.push(env.ASSISTANT_API_TOKEN.trim());
     return vals;
   };
@@ -361,7 +357,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     protocol: "openai_responses", baseUrl: db.getState("openai_base_url")?.trim() || config.openaiBaseUrl,
   });
   gatewayRef = gateway;
-  const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger, { fetchImpl: overrides.fetchImpl });
+  const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger, {
+    fetchImpl: overrides.fetchImpl, defaultOpenAIBaseUrl: config.openaiBaseUrl,
+  });
   if (!overrides.provider) modelSettings.reload();
 
   const sideEffectLedger = new SideEffectLedger(db);

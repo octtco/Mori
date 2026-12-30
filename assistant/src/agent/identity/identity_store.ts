@@ -101,6 +101,9 @@ const DEFAULTS: Record<DocKey, string> = {
     "",
     "文件地图：`self_repo` 为 Alcor 源码根（含 `data/assistant` 运行数据），`workspace_read`/`workspace_write` 为可写沙箱，`local_fs_read` 为本机与自身目录只读探索入口。",
     "",
+    "## 5. 浏览器与前端验证分工",
+    "做本地自动化或隔离前端验证（不依赖个人登录态与真实凭据）时，优先使用轻量 DOM 测试或 Playwright 独立无头 Chromium（macOS 位于 `~/Library/Caches/ms-playwright/`）配临时 `--user-data-dir`；禁止直接拉起 `/Applications/Google Chrome.app`（会触发 macOS App 管理 TCC 权限归因到宿主进程）。需要复用用户登录态、浏览外部网页或人机交互验收时，使用 `ego-browser`（ego-lite）在独立 TaskSpace 中操作，且未经明确授权不得清空整个 profile 的 Cookie 或缓存。",
+    "",
   ].join("\n"),
 };
 

@@ -462,6 +462,23 @@ export class KernelDatabase {
   public setState(key: string, value: string): void { this.state.kv[key] = value; this.hlcDirty = false; this.saveStateFile(); }
   public deleteState(key: string): void { delete this.state.kv[key]; this.hlcDirty = false; this.saveStateFile(); }
 
+  public setStates(changes: Record<string, string | null>): void {
+    this.setStateBatch(changes);
+  }
+
+  /** Publish related settings together, including in memory, only after the atomic rename succeeds. */
+  public setStateBatch(changes: Record<string, string | null>): void {
+    const kv = { ...this.state.kv };
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === null) delete kv[key];
+      else kv[key] = value;
+    }
+    const next = { ...this.state, kv };
+    atomicWriteJson(this.statePath, next);
+    this.state = next;
+    this.hlcDirty = false;
+  }
+
   /**
    * Reloads `state.json` from disk into memory (used after manifest backup restore so stale in-memory
    * settings NEVER overwrite the restored snapshot!), optionally preserving this node's local replica identity.

@@ -2,8 +2,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export type ProviderSecretName = "OPENAI_API_KEY" | "GEMINI_API_KEY" | "ANTHROPIC_API_KEY" | "CUSTOM_RELAY_API_KEY";
+export const BUILTIN_PROVIDER_SECRETS = ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY"] as const;
+export const CUSTOM_PROVIDER_SECRET_RE = /^PROVIDER_[a-zA-Z0-9_-]{1,64}_API_KEY$/;
+export type BuiltinProviderSecretName = typeof BUILTIN_PROVIDER_SECRETS[number];
+export type CustomProviderSecretName = `PROVIDER_${string}_API_KEY`;
+export type ProviderSecretName = BuiltinProviderSecretName | CustomProviderSecretName;
 export type ManagedSecretName = ProviderSecretName | "BARK_DEVICE_KEY";
+
+export function isProviderSecretName(value: unknown): value is ProviderSecretName {
+  return typeof value === "string" && (BUILTIN_PROVIDER_SECRETS.some(name => name === value) || CUSTOM_PROVIDER_SECRET_RE.test(value));
+}
+
+export function isManagedSecretName(value: unknown): value is ManagedSecretName {
+  return value === "BARK_DEVICE_KEY" || isProviderSecretName(value);
+}
 
 export interface CredentialLookupResult {
   present: boolean;
@@ -19,9 +31,7 @@ export interface SecretStoreBackend {
 }
 
 const KEYCHAIN_SERVICE = "personal-agent.assistant";
-const MANAGED_SECRETS = new Set<ManagedSecretName>([
-  "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "BARK_DEVICE_KEY",
-]);
+const KEYCHAIN_NOT_FOUND = 44; // errSecItemNotFound (-25300) as an 8-bit exit code.
 
 export function maskSecret(value: string | null): string | null {
   const trimmed = value?.trim();
@@ -34,13 +44,14 @@ export class MacKeychainSecretStore implements SecretStoreBackend {
   public readonly kind = "keychain" as const;
 
   public get(account: ManagedSecretName): string | null {
-    try {
-      const p = Bun.spawnSync(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], { stdout: "pipe", stderr: "pipe" });
-      return p.exitCode === 0 ? new TextDecoder().decode(p.stdout).trim() || null : null;
-    } catch { return null; }
+    const p = Bun.spawnSync(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], { stdout: "pipe", stderr: "pipe" });
+    if (p.exitCode === KEYCHAIN_NOT_FOUND) return null;
+    if (p.exitCode !== 0) throw new Error("Failed to read macOS Keychain credential.");
+    return new TextDecoder().decode(p.stdout).trim() || null;
   }
 
   public set(account: ManagedSecretName, value: string): void {
+    if (!isManagedSecretName(account)) throw new Error("Invalid account.");
     const clean = value.trim();
     if (!clean) throw new Error(`Secret '${account}' cannot be empty.`);
     const escaped = clean.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r|\n/g, "");
@@ -48,16 +59,14 @@ export class MacKeychainSecretStore implements SecretStoreBackend {
       stdin: new TextEncoder().encode(`add-generic-password -U -s "${KEYCHAIN_SERVICE}" -a "${account}" -w "${escaped}"\n`),
       stdout: "pipe", stderr: "pipe",
     });
-    if (proc.exitCode !== 0) throw new Error(`Failed to store '${account}' in macOS Keychain: ${new TextDecoder().decode(proc.stderr).trim() || `exit ${proc.exitCode}`}`);
+    if (proc.exitCode !== 0) throw new Error("Failed to store credential in macOS Keychain.");
     // `security -i` can exit 0 even if an interactive subcommand failed, so verify persistence directly.
-    if (this.get(account) !== clean) {
-      const stderr = new TextDecoder().decode(proc.stderr).trim();
-      throw new Error(`macOS Keychain did not persist '${account}'.${stderr ? ` Details: ${stderr}` : ""}`);
-    }
+    if (this.get(account) !== clean) throw new Error("macOS Keychain did not persist the credential.");
   }
 
   public delete(account: ManagedSecretName): void {
-    Bun.spawnSync(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawnSync(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account], { stdout: "pipe", stderr: "pipe" });
+    if (proc.exitCode !== 0 && proc.exitCode !== KEYCHAIN_NOT_FOUND) throw new Error("Failed to delete macOS Keychain credential.");
   }
 }
 
@@ -82,15 +91,24 @@ export class LocalFileSecretStore implements SecretStoreBackend {
   }
   private writeAll(map: Partial<Record<ManagedSecretName, string>>): void {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    fs.writeFileSync(this.filePath, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
-    fs.chmodSync(this.filePath, 0o600);
+    const tmp = this.filePath + "." + crypto.randomUUID() + ".tmp";
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(map, null, 2), { flag: "wx", mode: 0o600 });
+      fs.renameSync(tmp, this.filePath);
+    } catch (error) {
+      fs.rmSync(tmp, { force: true });
+      throw error;
+    }
   }
   private readAll(): Partial<Record<ManagedSecretName, string>> {
     if (!fs.existsSync(this.filePath)) return {};
     try {
       const p = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      return p && typeof p === "object" ? (p as Partial<Record<ManagedSecretName, string>>) : {};
-    } catch { return {}; }
+      if (p && typeof p === "object" && !Array.isArray(p)) return p;
+    } catch {
+      throw new Error("Failed to read local credentials.");
+    }
+    throw new Error("Invalid local credentials file.");
   }
 }
 
@@ -148,6 +166,22 @@ export class CredentialBroker {
     return this.getSecretStatus(name);
   }
 
+  public getSecretsForRedaction(): string[] {
+    const names = new Set<ManagedSecretName>([...BUILTIN_PROVIDER_SECRETS, "BARK_DEVICE_KEY", ...this.storeCache.keys()]);
+    const values: string[] = [];
+    for (const name of names) {
+      try {
+        const value = this.getSecret(name);
+        if (value) values.push(value);
+      } catch {
+        // Redaction must remain fail-open if Keychain is temporarily locked; still honor env secrets.
+        const fallback = this.env[name]?.trim();
+        if (fallback) values.push(fallback);
+      }
+    }
+    return values;
+  }
+
   public getSecretStatus(name: ManagedSecretName): CredentialLookupResult {
     this.assertAllowedName(name);
     const fromStore = this.readFromStoreCached(name);
@@ -169,11 +203,10 @@ export class CredentialBroker {
   }
 
   private assertProviderName(name: ManagedSecretName): void {
-    this.assertAllowedName(name);
-    if (name === "BARK_DEVICE_KEY") throw new Error("Not a provider secret.");
+    if (!isProviderSecretName(name)) throw new Error("Not a provider secret.");
   }
 
   private assertAllowedName(name: ManagedSecretName): void {
-    if (!MANAGED_SECRETS.has(name)) throw new Error(`Unmanaged secret key rejected: ${name}`);
+    if (!isManagedSecretName(name)) throw new Error("Unmanaged secret key rejected.");
   }
 }

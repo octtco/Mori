@@ -75,7 +75,17 @@ import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
 import type { InlineCardsService } from "../cards/inline_cards_service.ts";
 import type { CardActionRequest, CardValuesRequest } from "../cards/siu/types.ts";
 import { ModelDiscoveryError, type DiscoverModelsInput } from "../providers/model_discovery.ts";
-import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
+import {
+  CloudModelConflict,
+  CloudModelNotFound,
+  ModelStorageError,
+  checkPresetId,
+  type CloudModelBatchInput,
+  type CloudModelPresetInput,
+  type CloudProviderInput,
+  type ModelSettingsManager,
+  type ModelSettingsPatch,
+} from "../providers/model_settings.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { isValidTraceId, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService } from "../observability/trace_queries.ts";
@@ -218,6 +228,27 @@ async function readJsonObject(req: Request): Promise<Record<string, unknown>> {
     throw new Error("Request body must be a JSON object.");
   }
   return parsed as Record<string, unknown>;
+}
+
+// JSON.parse silently takes the last duplicate key. Scan only valid JSON and decode escaped keys.
+async function readModelBody<T>(req: Request): Promise<T> {
+  const raw = await req.text();
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); }
+  catch { throw new Error("Invalid JSON request body."); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Expected a JSON object.");
+  const stack: Set<string>[] = [];
+  for (const [token, key] of raw.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}]/g)) {
+    if (token === "{") stack.push(new Set());
+    else if (token === "}") stack.pop();
+    else if (token.endsWith(":")) {
+      const name = JSON.parse(key!) as string;
+      const keys = stack.at(-1)!;
+      if (keys.has(name)) throw new Error("Duplicate JSON field.");
+      keys.add(name);
+    }
+  }
+  return parsed as T;
 }
 
 async function readOptionalJsonObject(req: Request): Promise<Record<string, unknown>> {
@@ -532,7 +563,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   if (p === "/api/settings/models" && m === "GET") return json({ settings: deps.modelSettings.getSettings() });
   if (p === "/api/settings/models" && m === "PUT") {
     const prevResearchBudget = deps.modelSettings.getSettings().researchDailyBudgetUsd;
-    const patch = await readJson<ModelSettings>(req);
+    const patch = await readModelBody<ModelSettingsPatch>(req);
     const updated = deps.modelSettings.updateSettings(patch);
     const budgetRaised =
       patch.researchDailyBudgetUsd === null
@@ -550,9 +581,9 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     });
   }
   if (p === "/api/settings/models/discover" && m === "POST") {
-    const body = await readJson<DiscoverModelsInput>(req);
+    const body = await readModelBody<DiscoverModelsInput>(req);
     try {
-      const result = await deps.modelSettings.discoverModels(body ?? {});
+      const result = await deps.modelSettings.discoverModels(body);
       return json(result);
     } catch (error) {
       if (error instanceof ModelDiscoveryError) {
@@ -562,8 +593,55 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
       throw error;
     }
   }
+  if (p === CLOUD_MODEL_BATCH_PATH && m === "POST") {
+    const body = await readModelBody<CloudModelBatchInput>(req);
+    const result = deps.modelSettings.saveCloudModelsBatch(body);
+    return json(result, result.created.length ? 201 : 200);
+  }
+  const cloudRoute = /^\/api\/settings\/cloud-(models|providers)(?:\/([^/]+))?$/.exec(p);
+  if (cloudRoute) {
+    const isProvider = cloudRoute[1] === "providers";
+    const id = cloudRoute[2] ? decodeURIComponent(cloudRoute[2]) : undefined;
+    if (id) checkPresetId(id);
+    if (m === "GET") {
+      if (isProvider) {
+        const providers = deps.modelSettings.listCloudProviders();
+        if (!id) return json({ providers });
+        const provider = providers.find(item => item.providerId === id);
+        return provider ? json({ provider }) : err("Cloud provider not found.", 404);
+      }
+      const presets = deps.modelSettings.listCloudModels();
+      if (!id) return json({ presets });
+      const preset = presets.find(item => item.presetId === id);
+      return preset ? json({ preset }) : err("Cloud model preset not found.", 404);
+    }
+    if ((!id && m === "POST") || (id && (m === "PUT" || m === "PATCH"))) {
+      const body = await readModelBody<Partial<CloudProviderInput> & Partial<CloudModelPresetInput>>(req);
+      try {
+        const result = isProvider
+          ? deps.modelSettings.saveCloudProvider(body, id)
+          : deps.modelSettings.saveCloudModel(body, id, m === "PATCH");
+        return json(result, id ? 200 : 201);
+      } catch (error) {
+        if (typeof body?.apiKey === "string" && body.apiKey.trim()) {
+          const msg = redactSecretString(error instanceof Error ? error.message : String(error), [body.apiKey.trim()]).value;
+          if (error instanceof CloudModelConflict) throw new CloudModelConflict(msg);
+          if (error instanceof CloudModelNotFound) throw new CloudModelNotFound(msg);
+          if (error instanceof ModelStorageError) throw new ModelStorageError(msg);
+          throw new Error(msg);
+        }
+        throw error;
+      }
+    }
+    if (id && m === "DELETE") {
+      const force = url.searchParams.getAll("force");
+      if (force.length > 1 || (force.length && !["true", "false"].includes(force[0]!))) return err("Invalid force flag.");
+      return json(isProvider ? deps.modelSettings.deleteCloudProvider(id, force[0] === "true")
+        : deps.modelSettings.deleteCloudModel(id, force[0] === "true"));
+    }
+  }
   if (p === "/api/settings/secrets" && m === "POST") {
-    const body = await readJson<{ key?: ProviderSecretName; value?: string }>(req);
+    const body = await readModelBody<{ key?: ProviderSecretName; value?: string }>(req);
     return body.key && body.value ? json({ secret: deps.modelSettings.setSecret(body.key, body.value) }) : err("key and value required.");
   }
   const sec = /^\/api\/settings\/secrets\/([^/]+)$/.exec(p);
@@ -2979,6 +3057,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 }
 
 const HTTP_SLOW_TRACE_THRESHOLD_MS = 500;
+const CLOUD_MODEL_BATCH_PATH = "/api/settings/cloud-models/batch";
 
 export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response> {
   // Always generate server-side traceId; never trust client-supplied X-Trace-Id as primary key.
@@ -3006,6 +3085,10 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
       headers.set("Cache-Control", "no-store");
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
+    // Polling remains read-only even when a cold Keychain lookup crosses the slow trace threshold.
+    if (method === "GET" && /^\/api\/settings\/(?:models|cloud-(?:models|providers))(?:\/|$)/.test(url.pathname)) return res;
+    // A fully deduplicated batch is read-only, including the trace database.
+    if (method === "POST" && url.pathname === CLOUD_MODEL_BATCH_PATH && res.status === 200) return res;
     if (url.pathname === "/api/settings/local-models/discover") return res;
     if (policy.isLocalOnly && /^\/api\/side-chats\/[^/]+\/(?:images\/[^/]+|messages\/[^/]+\/illustrate)$/.test(url.pathname)) return res;
     const existingTraceId = res.headers.get("X-Trace-Id");
@@ -3076,11 +3159,13 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
             ? "Persona memory is unavailable."
             : "Persona memory request failed.")
         : redactSecretString(rawMessage).value;
+      if (error instanceof ModelStorageError) return finalizeResponse(err(safeMessage, 500));
+      if (error instanceof CloudModelNotFound) return finalizeResponse(err(safeMessage, 404));
       const status = error instanceof PersonaMemoryPreconditionError
         ? 412
         : error instanceof PersonaMemoryCorruptError || error instanceof PersonaMemoryUnavailableError
           ? 503
-          : error instanceof PersonaConflict || error instanceof LocalModelConflict || error instanceof RelayConflict || error instanceof PullGroupConflict || error instanceof BindingError
+          : error instanceof PersonaConflict || error instanceof LocalModelConflict || error instanceof CloudModelConflict || error instanceof RelayConflict || error instanceof PullGroupConflict || error instanceof BindingError
             ? 409
             : 400;
       const headers = isPrivatePersonaMemoryPath ? { "Cache-Control": "no-store" } : undefined;

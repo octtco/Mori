@@ -1,5 +1,5 @@
 import net from "node:net";
-import type { ProviderSecretName } from "../../kernel/cred_broker.ts";
+import { isProviderSecretName, type ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { ModelRoleSlot, ReasoningCapability } from "../../types.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { inferReasoningCapability } from "./reasoning_capability.ts";
@@ -8,6 +8,7 @@ export type DiscoverModelsProtocol = "openai_responses" | "chat_completions" | "
 export type DiscoverModelsVendor = "openai" | "gemini" | "deepseek" | "openrouter" | "custom_relay" | "anthropic";
 
 export interface DiscoverModelsInput {
+  providerId?: string;
   protocol?: string;
   vendor?: string;
   baseUrl?: string;
@@ -46,8 +47,6 @@ export class ModelDiscoveryError extends Error {
 
 const VALID_PROTOCOLS = new Set<DiscoverModelsProtocol>(["openai_responses", "chat_completions", "anthropic"]);
 const VALID_VENDORS = new Set<DiscoverModelsVendor>(["openai", "gemini", "deepseek", "openrouter", "custom_relay", "anthropic"]);
-const VALID_SECRETS = new Set<ProviderSecretName>(["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY"]);
-const OFFICIAL_SECRETS = new Set<ProviderSecretName>(["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"]);
 const BLOCKED_METADATA_HOSTS = new Set(["metadata.google.internal", "metadata"]);
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -109,7 +108,7 @@ export function validateDiscoveryBaseUrl(raw: string): { normalizedBase: string;
   };
 }
 
-function resolveOfficialBaseUrl(protocol: DiscoverModelsProtocol, vendor: DiscoverModelsVendor | undefined): string {
+export function resolveOfficialBaseUrl(protocol: DiscoverModelsProtocol, vendor: DiscoverModelsVendor | undefined): string {
   if (protocol === "anthropic") return "https://api.anthropic.com";
   if (vendor === "gemini") return "https://generativelanguage.googleapis.com/v1beta/openai";
   if (vendor === "deepseek") return "https://api.deepseek.com";
@@ -153,9 +152,8 @@ export function buildCandidateModelUrls(
     return [base];
   }
 
-  const host = normalizeHost(parsed.hostname);
   if (protocol === "anthropic") {
-    if (host === "api.anthropic.com" && !pathname) {
+    if (parsed.origin === "https://api.anthropic.com" && !pathname) {
       return ["https://api.anthropic.com/v1/models?limit=100", "https://api.anthropic.com/v1/models"];
     }
     if (/\/v\d+(?:beta|alpha)?$/i.test(pathname)) {
@@ -317,8 +315,8 @@ function extractUpstreamErrorSummary(body: string, extraSecrets: readonly string
   } catch {
     if (!trimmed.startsWith("<")) snippet = trimmed;
   }
-  const clean = snippet.replace(/\s+/g, " ").slice(0, 180);
-  return clean ? redactSecretString(clean, extraSecrets).value : "";
+  for (const secret of extraSecrets) snippet = snippet.replaceAll(secret, "[REDACTED:LIVE_SECRET]");
+  return redactSecretString(snippet.replace(/\s+/g, " ")).value.slice(0, 180);
 }
 
 function sanitizeDisplayEndpoint(rawUrl: string): string {
@@ -336,7 +334,6 @@ async function fetchModelsOnce(
   apiKey: string | null,
   fetchImpl: typeof fetch,
   timeoutMs: number,
-  extraSecrets: readonly string[],
 ): Promise<{ status: number; bodyText: string; finalUrl: string }> {
   let currentUrl = targetUrl;
   const origin = new URL(targetUrl).origin;
@@ -351,14 +348,10 @@ async function fetchModelsOnce(
         headers: buildAuthHeaders(authMode, apiKey),
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
       if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
         throw new ModelDiscoveryError("Request to model endpoint timed out.", 504);
       }
-      throw new ModelDiscoveryError(
-        `Failed to reach model endpoint: ${redactSecretString(msg, extraSecrets).value}`,
-        502,
-      );
+      throw new ModelDiscoveryError("Failed to reach model endpoint.", 502);
     }
 
     if (res.status >= 300 && res.status < 400) {
@@ -374,7 +367,7 @@ async function fetchModelsOnce(
       }
       if (nextUrl.origin !== origin) {
         throw new ModelDiscoveryError(
-          `Endpoint redirected to another host (${nextUrl.origin}). Please enter the final Base URL directly.`,
+          "Endpoint redirected to another host. Please enter the final Base URL directly.",
           502,
         );
       }
@@ -382,8 +375,13 @@ async function fetchModelsOnce(
       continue;
     }
 
-    const bodyText = await readBoundedText(res, MAX_RESPONSE_BYTES);
-    return { status: res.status, bodyText, finalUrl: currentUrl };
+    try {
+      const bodyText = await readBoundedText(res, MAX_RESPONSE_BYTES);
+      return { status: res.status, bodyText, finalUrl: currentUrl };
+    } catch (error) {
+      if (error instanceof ModelDiscoveryError) throw error;
+      throw new ModelDiscoveryError("Failed to read model endpoint response.", 502);
+    }
   }
 
   throw new ModelDiscoveryError("Too many redirects from model endpoint.", 502);
@@ -405,7 +403,7 @@ export async function discoverModelsFromEndpoint(
   }
   const protocol = rawProtocol as DiscoverModelsProtocol;
 
-  if (input.secretName !== undefined && !VALID_SECRETS.has(input.secretName)) {
+  if (input.secretName !== undefined && !isProviderSecretName(input.secretName)) {
     throw new ModelDiscoveryError("Unknown secret name.", 400);
   }
 
@@ -419,14 +417,15 @@ export async function discoverModelsFromEndpoint(
 
   let resolvedApiKey: string | null = inlineApiKey;
   if (!resolvedApiKey) {
-    // Defense-in-depth: never send an official provider's saved Keychain secret to an unconfigured custom origin.
-    if (hasCustomBaseUrl && OFFICIAL_SECRETS.has(secretName) && !ctx.isOriginTrustedForSecret(secretName, parsed.origin)) {
+    // Explicit secret overrides must match the destination even when the URL was inferred.
+    resolvedApiKey = ctx.resolveSavedSecret(secretName)?.trim() || null;
+    const defaultPair = !hasCustomBaseUrl && secretName === resolveDefaultSecretName(protocol, vendor, false);
+    if (resolvedApiKey && !defaultPair && !ctx.isOriginTrustedForSecret(secretName, parsed.origin)) {
       throw new ModelDiscoveryError(
-        `Cannot send saved ${secretName} to an unconfigured custom Base URL. Enter an API key directly or switch to CUSTOM_RELAY_API_KEY.`,
+        `Cannot send saved ${secretName} to an unconfigured custom Base URL. Enter an API key directly or configure the endpoint first.`,
         400,
       );
     }
-    resolvedApiKey = ctx.resolveSavedSecret(secretName)?.trim() || null;
   }
 
   if (!resolvedApiKey && !isLoopback) {
@@ -446,6 +445,7 @@ export async function discoverModelsFromEndpoint(
 
   for (let i = 0; i < candidates.length; i += 1) {
     const candidateUrl = candidates[i]!;
+    if (new URL(candidateUrl).origin !== parsed.origin) throw new ModelDiscoveryError("Invalid model endpoint origin.");
     const hasMoreCandidates = i < candidates.length - 1;
     const authAttempts: Array<"bearer" | "anthropic"> =
       protocol === "anthropic" && hasCustomBaseUrl && resolvedApiKey
@@ -454,7 +454,7 @@ export async function discoverModelsFromEndpoint(
 
     for (let a = 0; a < authAttempts.length; a += 1) {
       const authMode = authAttempts[a]!;
-      const res = await fetchModelsOnce(candidateUrl, authMode, resolvedApiKey, fetchImpl, timeoutMs, extraSecrets);
+      const res = await fetchModelsOnce(candidateUrl, authMode, resolvedApiKey, fetchImpl, timeoutMs);
 
       if (res.status >= 200 && res.status < 300) {
         let parsedJson: unknown;
@@ -469,11 +469,12 @@ export async function discoverModelsFromEndpoint(
           lastFailure = new ModelDiscoveryError("Model endpoint returned an unrecognized JSON format.", 502);
           break;
         }
-        return {
-          endpoint: sanitizeDisplayEndpoint(res.finalUrl),
-          protocol,
-          models,
-        };
+        const endpoint = sanitizeDisplayEndpoint(res.finalUrl);
+        if (resolvedApiKey && (endpoint.includes(resolvedApiKey) || models.some((m) =>
+          [m.id, m.displayName, m.ownedBy].some((text) => text?.includes(resolvedApiKey))))) {
+          throw new ModelDiscoveryError("Model endpoint returned credential material.", 502);
+        }
+        return { endpoint, protocol, models };
       }
 
       const detail = extractUpstreamErrorSummary(res.bodyText, extraSecrets);
