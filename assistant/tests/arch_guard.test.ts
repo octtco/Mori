@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readAppsDir } from "../src/agent/core/apps_dir.ts";
+import { DEFAULT_ACP_HARD_STALL_SEC, DEFAULT_ACP_SOFT_STALL_SEC } from "../src/agent/orchestration/executors/acp_client.ts";
 import { CredentialBroker } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 
@@ -372,6 +373,154 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Let Bun remove TS syntax (including generic call arguments) and comments first.
+// Keep literals as single tokens so example calls and embedded braces are inert.
+const transpiler = new Bun.Transpiler({ loader: "ts", trimUnusedImports: true });
+const tokenPattern = new RegExp([
+  /\/\*[^]*?\*\/|\/\/[^\n]*/,
+  /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`/,
+  /(?<=[(=:,]\s*)\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])+\/[a-z]*/,
+  /[\w$]+(?:\.\d+)?|===|!==|\S/,
+].map(re => re.source).join("|"), "g");
+
+function codeTokens(source: string): string[] {
+  const tokens = transpiler.transformSync(source).match(tokenPattern) ?? [];
+  return tokens.filter(token => !token.startsWith("/*") && !token.startsWith("//"));
+}
+
+// Return the value offsets of direct properties, balancing nested expressions.
+function objectFields(tokens: string[], open: number): Map<string, number> {
+  const fields = new Map<string, number>();
+  let depth = 0;
+  for (let i = open + 1; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (depth === 0) {
+      if (token === "}") return fields;
+      if (i === open + 1 || tokens[i - 1] === ",") {
+        if (tokens[i + 1] === ":") fields.set(token, i + 2);
+        else if ([",", "}"].includes(tokens[i + 1]!)) fields.set(token, i);
+      }
+    }
+    if ("{[(".includes(token)) depth++;
+    if ("}])".includes(token)) depth--;
+  }
+  throw new Error("Unbalanced object literal");
+}
+
+function* callObjects(tokens: string[], method: string, receiver?: string) {
+  for (let i = 1; i < tokens.length; i++) {
+    if (tokens[i] !== method || tokens[i - 1] !== "." || (receiver && tokens[i - 2] !== receiver)) continue;
+    if (tokens[i + 1] === "(" && tokens[i + 2] === "{") yield objectFields(tokens, i + 2);
+  }
+}
+
+describe("Engineering rules", () => {
+  test("D002: streamModel object calls declare a prompt cache lane or compaction", () => {
+    const violations: string[] = [];
+    let checked = 0;
+    for (const file of walkTs(srcDir)) {
+      const rel = path.relative(srcDir, file);
+      if (rel === "kernel/gateway.ts" || rel === "agent/execution/side_chat_model.ts") continue;
+      const source = fs.readFileSync(file, "utf8");
+      if (!source.includes("streamModel")) continue;
+      const tokens = codeTokens(source);
+      let call = 0;
+      for (const request of callObjects(tokens, "streamModel")) {
+        checked++;
+        call++;
+        const start = request.get("metadata");
+        const metadata = start !== undefined && tokens[start] === "{" ? objectFields(tokens, start) : undefined;
+        if (!metadata?.has("cacheLane") && !metadata?.has("contextCompaction")) {
+          violations.push(`${rel}: streamModel #${call} needs metadata.cacheLane or metadata.contextCompaction`);
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+    expect(violations).toEqual([]);
+  });
+
+  test("D003: ACP preset decisions stay in the registry", () => {
+    for (const file of ["execution_policy.ts", "execution_boundary.ts"]) {
+      const tokens = codeTokens(fs.readFileSync(path.join(srcDir, "agent/execution", file), "utf8"));
+      const literals = tokens.filter(t => /^["'`](?:claude_code|opencode|codex|agy)["'`]$/.test(t));
+      expect(literals, file).toEqual([]);
+      const presetBranches = tokens.filter((t, i) =>
+        t === "agentId" && ["===", "!=="].includes(tokens[i + 1]!) && /^["'`]/.test(tokens[i + 2]!));
+      expect(presetBranches, file).toEqual([]);
+    }
+  });
+
+  test("D003: both stall defaults come from acp_client with adequate headroom", () => {
+    expect(DEFAULT_ACP_HARD_STALL_SEC).toBeGreaterThanOrEqual(180);
+    expect(DEFAULT_ACP_SOFT_STALL_SEC).toBeGreaterThan(0);
+    expect(DEFAULT_ACP_SOFT_STALL_SEC).toBeLessThan(DEFAULT_ACP_HARD_STALL_SEC);
+    for (const [file, unit] of [["main.ts", "SEC"], ["agent/orchestration/executors/acp_executor.ts", "MS"]] as const) {
+      const tokens = codeTokens(fs.readFileSync(path.join(srcDir, file), "utf8"));
+      const code = tokens.join(" ");
+      const imports = [...code.matchAll(/\bimport \{ ([^{}]+) \} from "([^"]+)"/g)];
+      const client = imports.filter(m =>
+        path.resolve(srcDir, path.dirname(file), m[2]!) === path.join(srcDir, "agent/orchestration/executors/acp_client.ts"))
+        .flatMap(m => m[1]!.split(" , "));
+      for (const kind of ["HARD", "SOFT"]) {
+        const name = `DEFAULT_ACP_${kind}_STALL_${unit}`;
+        const binding = client.find(spec => spec.split(" as ")[0] === name);
+        expect(binding, file).toBeDefined();
+        const local = binding!.split(" as ").at(-1);
+        expect(tokens.filter(t => t === local).length, `${file} must use ${name}`).toBeGreaterThan(1);
+      }
+    }
+  });
+
+  test("D005: Bun.serve idle timeout is at least twice the relay keepalive", () => {
+    const tokens = codeTokens(fs.readFileSync(path.join(srcDir, "agent/server/server.ts"), "utf8"));
+    const servers = [...callObjects(tokens, "serve", "Bun")];
+    expect(servers.length).toBeGreaterThan(0);
+    for (const options of servers) {
+      const index = options.get("idleTimeout");
+      expect(index, "Bun.serve needs an explicit numeric idleTimeout").toBeDefined();
+      expect([",", "}"]).toContain(tokens[index! + 1]!);
+      expect(Number(tokens[index!])).toBeGreaterThanOrEqual(60);
+    }
+  });
+
+  test("documentation links, decision index and rule frontmatter stay complete", () => {
+    const rules = path.join(repoRoot, ".agents/rules");
+    const generation = path.join(repoRoot, "generation");
+    const readme = path.join(generation, "README.md");
+    const files = [path.join(repoRoot, "AGENTS.md")].filter(file => fs.existsSync(file));
+    for (const dir of [rules, generation]) {
+      if (!fs.existsSync(dir)) continue;
+      for (const name of fs.readdirSync(dir)) if (name.endsWith(".md")) files.push(path.join(dir, name));
+    }
+    const indexed = new Set<string>();
+    for (const file of files) {
+      const source = fs.readFileSync(file, "utf8");
+      const dir = path.dirname(file);
+      if (dir === rules) {
+        const header = /^---[ \t]*\r?\n([\s\S]*?)^---[ \t]*\r?$/m.exec(source);
+        expect(header?.index, file).toBe(0);
+        const data = Bun.YAML.parse(header![1]!) as Record<string, unknown>;
+        for (const key of ["trigger", "description"]) expect(data?.[key], file).toMatch(/\S/);
+      }
+      Bun.markdown.render(source, {
+        link(_, { href }) {
+          const relative = /^\.\.?\//.test(href);
+          if (!relative && !(file === readme && href.startsWith("D"))) return "";
+          const target = path.resolve(dir, decodeURIComponent(href.split(/[?#]/, 1)[0]!));
+          if (relative) expect(fs.existsSync(target), `${file} -> ${href}`).toBe(true);
+          if (file === readme) indexed.add(target);
+          return "";
+        },
+      });
+    }
+    for (const file of files) {
+      if (path.dirname(file) === generation && path.basename(file).startsWith("D")) {
+        expect(indexed.has(file), `Index ${file} in generation/README.md`).toBe(true);
+      }
     }
   });
 });

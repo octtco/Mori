@@ -1,0 +1,17 @@
+# `generation/` 决策记录（后端与跨仓）
+
+记录“为什么选 A 不选 B”与反直觉防坑原因，防止新对话把旧坑重新改回来。**改核心逻辑或准备重构看似多余的防护代码前，先扫一眼下表。**
+
+> 纯 Apple 客户端决策见 `../personal-agent-apps/generation/README.md`。
+
+| ID | 涉及范围 | 决策一句话 | 防范什么坑 |
+| :--- | :--- | :--- | :--- |
+| [D001](./D001-markdown-sot-and-hysteresis.md) | `cognition/`, `turn_loop.ts`, `db.ts` | 1C 纯 Markdown 记忆真源 + `20→60` 滞回窗口 | 双向同步冲突、滑窗每轮打穿 KV Cache |
+| [D002](./D002-wire-exact-tool-replay.md) | `tool_replay_store.ts`, `context_builder.ts`, `gateway.ts` | 本地侧车字节级工具回放 + 诚实回执 + 缓存分道 | `item_mutated` 缓存失配、模型误判空读 |
+| [D003](./D003-acp-boundaries-and-stall.md) | `acp_*.ts`, `execution_policy.ts`, `work_notice.ts` | 前台高信任与自进化强隔离分离 + `420s/180s` stall | 无人值守越权、短超时误杀大文件写入 |
+| [D004](./D004-evolution-apply-blocked.md) | `self_evolution_service.ts`, `routes.ts` | 审批后失败持久化 `apply_blocked` + 三态 `MERGE_HEAD` | 丢失审批态、把 git 报错误判为无合并冲突 |
+| [D005](./D005-relay-502-idle-timeout.md) | `server/server.ts`, `ops-huawei` Caddy | `Bun.serve` `idleTimeout: 120` 配 Caddy `keepalive 30s` | 空闲 10s 后反向代理复用断链触发 POST 502 |
+
+## 怎么记（保持轻量）
+
+只在遇到**多方案取舍**或**踩坑后的反直觉修复**时，在当前目录新增 `D0XX-<topic>.md` 并补一行到上表，15 行左右即可：写清 **决定**、**为什么不换回旧方案**、**什么时候可以改**。旧决策过期时标 `状态：已替代 (D0YY)` 即可，不必删除。
