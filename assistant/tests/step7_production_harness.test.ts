@@ -9,7 +9,7 @@ import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_compl
 import { parseRetryAfterMs, ProviderHttpError, StreamIdleTimeoutError, StreamInterruptedError } from "../src/agent/providers/http_retry.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { OpenAIResponsesProvider, parseSseStream } from "../src/agent/providers/openai.ts";
-import { AssistantRuntime, type RuntimeOptions } from "../src/agent/core/turn_loop.ts";
+import { AssistantRuntime, DEFAULT_MAX_TOOL_STEPS, DEFAULT_MAX_WORKER_TOOL_STEPS, type RuntimeOptions } from "../src/agent/core/turn_loop.ts";
 import { canRunToolInParallel, ToolRwLock } from "../src/agent/core/tool_executor.ts";
 import { BudgetLedger } from "../src/kernel/gateway.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
@@ -468,14 +468,14 @@ describe("Harness FIFO tool dispatch", () => {
     expect(db.listAuditEvents().some(({ eventType }) => eventType === "identity.untrusted_turn_blocked")).toBe(true);
   });
 
-  test("Companion defaults to 12 tool steps and Worker defaults to 36", async () => {
+  test("Companion and Worker report their default step limits through final synthesis", async () => {
     const sent: ModelProviderRequest[] = [];
     const { db, runtime, tools } = fixture(providerWith(async function* (request) {
       sent.push(request); yield completed("", [call("repeat_read")]);
     }));
     let readSeq = 0;
     tools.registerTool({ descriptor: descriptor("repeat_read"), execute: async () => ({ output: `read_${++readSeq}` }) });
-    for (const [kind, limit] of [["bot", 12], ["work", 36]] as const) {
+    for (const [kind, limit] of [["bot", DEFAULT_MAX_TOOL_STEPS], ["work", DEFAULT_MAX_WORKER_TOOL_STEPS]] as const) {
       const session = db.createSession({ kind });
       const result = await runtime.sendMessage({ sessionId: session.id, content: "Keep reading" }).completion;
       expect(result.error).toBeUndefined();

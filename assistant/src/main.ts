@@ -59,7 +59,7 @@ import {
 } from "./agent/core/context_builder.ts";
 import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
 import { AgentPolicyStore, AgentToolGateway, PermissionPolicyManager, withToolPolicy } from "./agent/core/permission_policy.ts";
-import { AssistantRuntime } from "./agent/core/turn_loop.ts";
+import { AssistantRuntime, DEFAULT_MAX_TOOL_STEPS, DEFAULT_MAX_WORKER_TOOL_STEPS } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
 import { LocalImageService, type ImageFetch } from "./agent/execution/local_image_service.ts";
@@ -105,6 +105,15 @@ export interface AssistantConfig {
   dataDir: string; migrationsDir: string; host: string; port: number; providerMode: ProviderMode;
   openaiModel: string; openaiBaseUrl: string; dailyBudgetUsd: number; researchDailyBudgetUsd: number;
   turnBudgetUsd: number; maxOutputTokens: number; maxBackups: number; maxConcurrentSessions: number; backupOnly: boolean;
+  maxToolSteps: number; maxWorkerToolSteps: number;
+}
+
+const MAX_TOOL_STEPS_CAP = 200;
+const MAX_WORKER_TOOL_STEPS_CAP = 300;
+
+function posInt(value: string | undefined, fallback: number, cap: number): number {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? Math.min(n, cap) : fallback;
 }
 
 const posNum = (v: string | undefined, fb: number) => { const n = Number(v); return v && Number.isFinite(n) && n > 0 ? n : fb; };
@@ -142,6 +151,8 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
     researchDailyBudgetUsd: nonNeg(env.ASSISTANT_RESEARCH_BUDGET_USD, Number.POSITIVE_INFINITY),
     turnBudgetUsd: posNum(env.ASSISTANT_TURN_BUDGET_USD, Number.POSITIVE_INFINITY),
     maxOutputTokens: Math.floor(posNum(env.ASSISTANT_MAX_OUTPUT_TOKENS, 16384)),
+    maxToolSteps: posInt(env.ASSISTANT_MAX_TOOL_STEPS, DEFAULT_MAX_TOOL_STEPS, MAX_TOOL_STEPS_CAP),
+    maxWorkerToolSteps: posInt(env.ASSISTANT_MAX_WORKER_TOOL_STEPS, DEFAULT_MAX_WORKER_TOOL_STEPS, MAX_WORKER_TOOL_STEPS_CAP),
     maxBackups: Math.floor(posNum(env.ASSISTANT_MAX_BACKUPS, 10)),
     maxConcurrentSessions: Math.max(2, Math.floor(posNum(env.ASSISTANT_MAX_CONCURRENT_SESSIONS, 3))),
     backupOnly,
@@ -801,6 +812,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     getBudgetSummary: () => budgetLedger.getSummary(),
     browserResume: (id, message) => continuations.resumeArgs(resolveBrowserSessionKey(id), message),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
+    maxToolSteps: config.maxToolSteps, maxWorkerToolSteps: config.maxWorkerToolSteps,
     hysteresisWindow: overrides.hysteresisWindow,
     resolveMemoryReference: (itemId) => {
       const item = cognitiveIndex.getItem(itemId);

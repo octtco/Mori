@@ -46,6 +46,8 @@ import { buildToolFactCard, executeToolBatch, formatBrowserHandOffNotice, format
 
 export { buildToolFactCard } from "./tool_executor.ts";
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
+export const DEFAULT_MAX_TOOL_STEPS = 48;
+export const DEFAULT_MAX_WORKER_TOOL_STEPS = 80;
 
 // --- Per-Session Serialization + Foreground-Reserved Concurrency Controller ---
 
@@ -1142,7 +1144,12 @@ export class AssistantRuntime {
     const maxContextMessages = opts.maxContextMessages ?? 200;
     const compactionReserveTokens = Math.max(0, opts.compactionReserveTokens ?? 16_384);
     const compactionKeepRecentTokens = Math.max(0, opts.compactionKeepRecentTokens ?? 20_000);
-    const effectiveMaxSteps = Math.max(1, session.kind === "work" ? (opts.maxWorkerToolSteps ?? opts.maxToolSteps ?? 36) : (opts.maxToolSteps ?? 12));
+    const effectiveMaxSteps = Math.max(
+      1,
+      session.kind === "work"
+        ? (opts.maxWorkerToolSteps ?? opts.maxToolSteps ?? DEFAULT_MAX_WORKER_TOOL_STEPS)
+        : (opts.maxToolSteps ?? DEFAULT_MAX_TOOL_STEPS),
+    );
 
     const { instructions, identityHashes } = buildStaticInstructions({
       identityStore: opts.identityStore,
