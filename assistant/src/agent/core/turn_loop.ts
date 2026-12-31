@@ -1,8 +1,8 @@
 import type { MemoryReference, MemoryUpdate } from "../../types.ts";
-import type { EventVisibility, GroupRelayMetadata, SideChatSpec } from "../../types.ts";
+import type { EventVisibility, GroupRelayMetadata } from "../../types.ts";
 import {
   buildBatonRequest, GroupChatOrchestrator, hasExplicitDrawIntent, illustrationBudget,
-  type BatonContext, type BatonResult, type Scene,
+  type BatonContext,
 } from "../execution/group_chat_orchestrator.ts";
 import { createInlineImageTagFilter } from "../execution/inline_image_tag.ts";
 import type { LocalImageService } from "../execution/local_image_service.ts";
@@ -18,7 +18,7 @@ import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/t
 import type {
   ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, DeviceContext, MessageImageAttachment,
   MessageRecord, ModelConversationItem, ModelRoleSlot, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
-  ReasoningEffort, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind,
+  ReasoningEffort, RuntimeEvent, SessionRecord, StoredDataClass, TelemetryTaskKind,
   ToolExecutionRecord, TraceLinkRelation,
 } from "../../types.ts";
 import {
@@ -44,108 +44,17 @@ import { isContextOverflowError } from "../providers/http_retry.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
 import { removeToolReplay } from "../replay/tool_replay_store.ts";
 import { buildToolFactCard, executeToolBatch, formatBrowserHandOffNotice, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
+import { PrefixCacheTracker, type PrefixCacheCheckResult } from "./prefix_cache_tracker.ts";
+import { SessionConcurrencyController, type ConcurrencyStats } from "./session_concurrency.ts";
+import type { BatonResult, PersonaMemoryRuntimeHooks, Scene, SendMessageInput, TurnHandle, TurnResult } from "./turn_contracts.ts";
 
+export { PrefixCacheTracker, type PrefixCacheCheckResult, type PrefixCacheDriftReason } from "./prefix_cache_tracker.ts";
+export { SessionConcurrencyController, type ConcurrencyPriority, type ConcurrencyStats } from "./session_concurrency.ts";
+export type { PersonaMemoryRuntimeHooks, SendMessageInput, TurnHandle, TurnResult } from "./turn_contracts.ts";
 export { buildToolFactCard } from "./tool_executor.ts";
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
 export const DEFAULT_MAX_TOOL_STEPS = 48;
 export const DEFAULT_MAX_WORKER_TOOL_STEPS = 80;
-
-// --- Per-Session Serialization + Foreground-Reserved Concurrency Controller ---
-
-export type ConcurrencyPriority = "foreground" | "background";
-export interface ConcurrencyStats {
-  maxConcurrent: number; maxBackground: number; activeForeground: number; activeBackground: number;
-  activeTotal: number; queuedForeground: number; queuedBackground: number;
-}
-
-/** Strict per-session FIFO + bounded cross-session concurrency reserving >=1 dedicated foreground slot. */
-export class SessionConcurrencyController {
-  private readonly maxConcurrent: number;
-  private readonly maxBackground: number;
-  private activeForeground = 0;
-  private activeBackground = 0;
-  private readonly sessionQueues = new Map<string, Promise<unknown>>();
-  private readonly fgWaiters: Array<() => void> = [];
-  private readonly bgWaiters: Array<() => void> = [];
-
-  constructor(maxConcurrent = 3) {
-    this.maxConcurrent = Math.max(2, Math.floor(maxConcurrent));
-    this.maxBackground = Math.max(1, this.maxConcurrent - 1);
-  }
-
-  public getStats(): ConcurrencyStats {
-    return {
-      maxConcurrent: this.maxConcurrent, maxBackground: this.maxBackground,
-      activeForeground: this.activeForeground, activeBackground: this.activeBackground,
-      activeTotal: this.activeForeground + this.activeBackground,
-      queuedForeground: this.fgWaiters.length, queuedBackground: this.bgWaiters.length,
-    };
-  }
-
-  public hasPending(id: string) { return this.sessionQueues.has(id); }
-
-  public async waitForSessionIdle(sessionId: string): Promise<void> {
-    let tail: Promise<unknown> | undefined;
-    while ((tail = this.sessionQueues.get(sessionId))) await tail.catch(() => undefined);
-  }
-
-  public async waitForAllIdle(timeoutMs = 5000): Promise<boolean> {
-    const deadline = Date.now() + Math.max(100, timeoutMs);
-    while (this.sessionQueues.size > 0) {
-      const rem = deadline - Date.now();
-      if (rem <= 0) return false;
-      const done = await Promise.race([
-        Promise.allSettled(Array.from(this.sessionQueues.values())).then(() => true),
-        new Promise<boolean>((r) => setTimeout(() => r(false), rem)),
-      ]);
-      if (!done) return false;
-    }
-    return true;
-  }
-
-  public runInSession<T>(sessionId: string, priority: ConcurrencyPriority, fn: () => Promise<T>): Promise<T> {
-    const prev = this.sessionQueues.get(sessionId) ?? Promise.resolve();
-    const task = prev.catch(() => undefined).then(async () => {
-      await this.acquire(priority);
-      try { return await fn(); } finally { this.release(priority); }
-    });
-    const tail = task.then(() => undefined, () => undefined).finally(() => { if (this.sessionQueues.get(sessionId) === tail) this.sessionQueues.delete(sessionId); });
-    this.sessionQueues.set(sessionId, tail);
-    return task;
-  }
-
-  private canAcquire(p: ConcurrencyPriority): boolean {
-    return this.activeForeground + this.activeBackground < this.maxConcurrent && (p === "foreground" || this.activeBackground < this.maxBackground);
-  }
-
-  private acquire(p: ConcurrencyPriority): Promise<void> {
-    if (this.canAcquire(p)) { if (p === "foreground") this.activeForeground += 1; else this.activeBackground += 1; return Promise.resolve(); }
-    return new Promise<void>((resolve) => (p === "foreground" ? this.fgWaiters : this.bgWaiters).push(resolve));
-  }
-
-  private release(p: ConcurrencyPriority): void {
-    if (p === "foreground") this.activeForeground = Math.max(0, this.activeForeground - 1);
-    else this.activeBackground = Math.max(0, this.activeBackground - 1);
-    if (this.fgWaiters.length && this.canAcquire("foreground")) { this.activeForeground += 1; this.fgWaiters.shift()!(); }
-    else if (this.bgWaiters.length && this.canAcquire("background")) { this.activeBackground += 1; this.bgWaiters.shift()!(); }
-  }
-}
-
-// --- Core Assistant Runtime Turn Loop ---
-
-export interface PersonaMemoryRuntimeHooks {
-  readSideChatState?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
-  readPersonaMemory?: (params: {
-    personaId: string;
-    session: SessionRecord;
-    spec: SideChatSpec;
-    windowTokens: number;
-    baseInstructionTokens: number;
-    maxOutputTokens: number;
-    reservedHistoryTokens: number;
-  }) => string;
-  onMessagesSupersededSync?: (sessionId: string, supersededIds: readonly string[]) => void;
-}
 
 function projectionOf({ endpointFingerprint, model, protocol, trustRevision }: import("../../types.ts").ModelProjection) {
   return { endpointFingerprint, model, protocol, trustRevision };
@@ -174,24 +83,6 @@ export interface RuntimeOptions {
 }
 export type AssistantRuntimeOptions = RuntimeOptions;
 
-export interface SendMessageInput {
-  transientWorkContext?: () => string;
-  chat?: ChatOptions;
-  sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string; untrustedToolResult?: boolean;
-  systemContinuation?: boolean; userAuthored?: boolean; systemDiagnostic?: boolean;
-  dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
-  originDevice?: DeviceContext; clientMutationId?: string; clientPayloadDigest?: string;
-  traceId?: string; clientRequestId?: string;
-  linkFrom?: { traceId: string; spanId?: string | null; relation: TraceLinkRelation };
-  skipFreezeOpenCards?: boolean;
-  cardSubmission?: { sourceMessageId: string; digest: string; actionId?: string | null; buttonText?: string | null };
-}
-export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; traceId: string; completion: Promise<TurnResult>; }
-export interface TurnResult {
-  assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[]; factCard?: StructuredFactCard;
-  usage?: ModelUsage; aborted: boolean; exhaustedSteps?: boolean; truncated?: boolean; finishReason?: string; error?: string;
-  traceId?: string;
-}
 type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; traceId: string; completion?: never };
 interface TurnInit {
   traceId: string;
@@ -222,162 +113,6 @@ const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const MAX_PERSISTED_TURN_CONTEXT_CHARS = 24_000;
 const MAX_EVENT_BUFFER = 512;
 
-export type PrefixCacheDriftReason =
-  | "none"
-  | "model_changed"
-  | "instructions_changed"
-  | "tools_changed"
-  | "anchor_moved"
-  | "compaction"
-  | "item_mutated"
-  | "prefix_shrunk";
-
-export interface PrefixCacheCheckResult {
-  provider: string;
-  model: string;
-  instructionsHash: string;
-  toolsHash: string;
-  itemsPrefixHash: string;
-  previousItemCount: number;
-  currentItemCount: number;
-  longestCommonPrefixItems: number;
-  firstDivergentItemIndex: number | null;
-  commonPrefixRatio: number;
-  driftReason: PrefixCacheDriftReason;
-  cachePrefixDrift: Record<string, unknown> | null;
-}
-
-interface PrefixCacheSnapshot {
-  provider: string;
-  model: string;
-  instructionsHash: string;
-  toolsHash: string;
-  windowAnchorMessageId: string | null;
-  compactionCutoffMessageId: string | null;
-  itemHashes: string[];
-  itemsPrefixHash: string;
-}
-
-function hashWireItem(item: ModelConversationItem): string {
-  const sig = item.type === "message"
-    ? `m:${item.role}:${item.content}:${item.images?.map((im) => `${im.mimeType}:${im.dataBase64.length}:${im.basename ?? ""}`).join(",") ?? ""}`
-    : item.type === "function_call"
-      ? `fc:${item.callId}:${item.name}:${item.argumentsJson}`
-      : `fco:${item.callId}:${item.output}`;
-  return createHash("sha256").update(sig, "utf8").digest("hex").slice(0, 16);
-}
-
-/**
- * Agent-layer KV prefix cache monitor (zero kernel edits): compares instructionsHash, toolsHash,
- * and per-item wire hashes against the previous step/turn to detect real prefix divergence.
- */
-export class PrefixCacheTracker {
-  private readonly snapshots = new Map<string, PrefixCacheSnapshot>();
-  private readonly lastResults = new Map<string, PrefixCacheCheckResult>();
-
-  public checkAndRecord(params: {
-    sessionId: string;
-    roleSlot: ModelRoleSlot;
-    provider: string;
-    model: string;
-    instructionsHash: string;
-    toolsHash: string;
-    windowAnchorMessageId: string | null;
-    compactionCutoffMessageId: string | null;
-    items: readonly ModelConversationItem[];
-  }): PrefixCacheCheckResult {
-    const key = `${params.sessionId}:${params.roleSlot}`;
-    const itemHashes = params.items.map(hashWireItem);
-    const itemsPrefixHash = createHash("sha256").update(itemHashes.join("|"), "utf8").digest("hex").slice(0, 16);
-    const prev = this.snapshots.get(key);
-
-    let result: PrefixCacheCheckResult;
-    if (!prev) {
-      result = {
-        provider: params.provider,
-        model: params.model,
-        instructionsHash: params.instructionsHash,
-        toolsHash: params.toolsHash,
-        itemsPrefixHash,
-        previousItemCount: 0,
-        currentItemCount: itemHashes.length,
-        longestCommonPrefixItems: 0,
-        firstDivergentItemIndex: null,
-        commonPrefixRatio: 1,
-        driftReason: "none",
-        cachePrefixDrift: null,
-      };
-    } else {
-      const minLen = Math.min(prev.itemHashes.length, itemHashes.length);
-      let lcp = 0;
-      while (lcp < minLen && prev.itemHashes[lcp] === itemHashes[lcp]) lcp += 1;
-      const firstDivergentItemIndex = lcp < prev.itemHashes.length ? lcp : null;
-      const commonPrefixRatio = prev.itemHashes.length > 0 ? Number((lcp / prev.itemHashes.length).toFixed(4)) : 1;
-
-      let driftReason: PrefixCacheDriftReason = "none";
-      if (prev.provider !== params.provider || prev.model !== params.model) driftReason = "model_changed";
-      else if (prev.instructionsHash !== params.instructionsHash) driftReason = "instructions_changed";
-      else if (prev.toolsHash !== params.toolsHash) driftReason = "tools_changed";
-      else if (prev.compactionCutoffMessageId !== params.compactionCutoffMessageId) driftReason = "compaction";
-      else if (prev.windowAnchorMessageId !== params.windowAnchorMessageId) driftReason = "anchor_moved";
-      else if (lcp < prev.itemHashes.length) {
-        driftReason = itemHashes.length < prev.itemHashes.length && lcp === itemHashes.length
-          ? "prefix_shrunk"
-          : "item_mutated";
-      }
-
-      result = {
-        provider: params.provider,
-        model: params.model,
-        instructionsHash: params.instructionsHash,
-        toolsHash: params.toolsHash,
-        itemsPrefixHash,
-        previousItemCount: prev.itemHashes.length,
-        currentItemCount: itemHashes.length,
-        longestCommonPrefixItems: lcp,
-        firstDivergentItemIndex,
-        commonPrefixRatio,
-        driftReason,
-        cachePrefixDrift: driftReason === "none"
-          ? null
-          : {
-              reason: driftReason,
-              firstDivergentItemIndex,
-              longestCommonPrefixItems: lcp,
-              previousItemCount: prev.itemHashes.length,
-              currentItemCount: itemHashes.length,
-              commonPrefixRatio,
-            },
-      };
-    }
-
-    this.snapshots.delete(key);
-    this.snapshots.set(key, {
-      provider: params.provider,
-      model: params.model,
-      instructionsHash: params.instructionsHash,
-      toolsHash: params.toolsHash,
-      windowAnchorMessageId: params.windowAnchorMessageId,
-      compactionCutoffMessageId: params.compactionCutoffMessageId,
-      itemHashes,
-      itemsPrefixHash,
-    });
-    this.lastResults.delete(key);
-    this.lastResults.set(key, result);
-    if (this.snapshots.size > 512) {
-      const oldest = this.snapshots.keys().next().value;
-      if (oldest) {
-        this.snapshots.delete(oldest);
-        this.lastResults.delete(oldest);
-      }
-    }
-    return result;
-  }
-
-  public getLastCheck(sessionId: string, roleSlot: ModelRoleSlot = "companion"): PrefixCacheCheckResult | null {
-    return this.lastResults.get(`${sessionId}:${roleSlot}`) ?? null;
-  }
-}
 function isReasoningRejection(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const { status, body, message } = err as { status?: number; body?: string; message?: string };

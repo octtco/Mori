@@ -35,7 +35,7 @@ import {
 } from "./agent/orchestration/auto_evolution_runner.ts";
 import {
   formatStructuredReviewPromptContract,
-} from "./agent/orchestration/evolution_review.ts";
+} from "./agent/execution/structured_review.ts";
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "./agent/orchestration/evolution_reload.ts";
 import { HubPimBackend } from "./agent/orchestration/remote_pim_backend.ts";
 import {
@@ -66,7 +66,8 @@ import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
 import { LocalImageService, type ImageFetch } from "./agent/execution/local_image_service.ts";
 import { SideChatManager } from "./agent/execution/side_chats.ts";
-import { RuntimeTaskExecutor, WorkSessionManager, type WorkExecutorChoice } from "./agent/execution/work_sessions.ts";
+import { RuntimeTaskExecutor, WorkSessionManager } from "./agent/execution/work_sessions.ts";
+import type { WorkExecutorChoice } from "./agent/execution/work_contracts.ts";
 import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, SyncTransportAdapter, TaskExecutor } from "./agent/extensions/types.ts";
 import { IdentityStore } from "./agent/identity/identity_store.ts";
 import { VaultMemoryModule, type LegacyFileMemoryMigrationReport } from "./agent/memory/vault_memory_adapter.ts";

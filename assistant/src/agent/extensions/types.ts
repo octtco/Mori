@@ -3,8 +3,7 @@ import type {
   BudgetCapMode, ChannelDataScope, CognitiveVisibility, ContextContributionDiagnostics, DevicePlatform, ExecutorCapabilities, MessageRecord, NodeExecutionPolicy, SessionRecord,
   StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord, WorkHandoffContext,
 } from "../../types.ts";
-import type { ExecutionBoundary, ExecutionModeIntent } from "../execution/execution_boundary.ts";
-import type { ExecutionOutcome } from "../execution/outcome.ts";
+import type { ExecutionBoundary, ExecutionModeIntent, ExecutionOutcome, ExecutionSource } from "../contracts/execution.ts";
 
 // 1. MemoryModule — swappable cognitive memory layer
 export type MemoryKind = "fact" | "preference" | "hypothesis" | "task_lesson";
@@ -59,7 +58,7 @@ export interface LifecycleHooks {
 
 // 4. TaskExecutor — pluggable backend for Work Sessions / external Coding Agents
 export interface TaskExecutionRequest {
-  sourceKind?: import("../execution/execution_policy.ts").ExecutionSource;
+  sourceKind?: ExecutionSource;
   approvalGrantId?: string;
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
   /** Reserved multi-device execution routing target (omit for local execution). */
@@ -162,6 +161,15 @@ export interface TaskExecutor {
 }
 
 // 5. BrowserAdapter — pluggable browser control backend (Ego Lite first; future built-in browser swaps only this adapter)
+export interface BrowserElement {
+  ref?: string;
+  selector?: string;
+  role?: string;
+  name?: string;
+  container?: string;
+  form?: string;
+}
+
 export interface BrowserTabInfo {
   label: string | null; title: string; url: string; active: boolean; openedBy?: string;
 }
@@ -172,7 +180,7 @@ export interface BrowserReadRequest {
   spaceName?: string; saveScreenshotPath?: string; keepPages?: string[]; timeoutMs?: number;
 }
 export interface BrowserReadResult {
-  pageVersion?: string; contentVersion?: string; elements?: import("../core/permission_policy.ts").BrowserElement[];
+  pageVersion?: string; contentVersion?: string; elements?: BrowserElement[];
   adapter: string; action: BrowserReadRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
   url?: string; title?: string; snapshot?: string; text?: string; hint?: string; sourceTruncated?: boolean; totalChars?: number; offset?: number;
   hasMore?: boolean; nextOffset?: number; screenshotPath?: string; tabs?: BrowserTabInfo[]; closed?: boolean; notice?: string;
@@ -185,7 +193,7 @@ export interface BrowserActRequest {
   includeSnapshot?: boolean; timeoutMs?: number;
 }
 export interface BrowserActResult {
-  pageVersion?: string; contentVersion?: string; elements?: import("../core/permission_policy.ts").BrowserElement[];
+  pageVersion?: string; contentVersion?: string; elements?: BrowserElement[];
   adapter: string; action: BrowserActRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
   url?: string; title?: string; snapshot?: string; text?: string; hint?: string; sourceTruncated?: boolean; popups?: Array<{ label: string }>;
   dialog?: { type?: string; message?: string } | null; notice?: string;

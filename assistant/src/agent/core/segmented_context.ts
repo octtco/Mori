@@ -4,8 +4,11 @@ import { detectInlineSecretPattern, resolveEffectiveDataClass, toStoredDataClass
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { DataClass, MessageRecord, MessageRole, StoredDataClass } from "../../types.ts";
 import { redactSecretString } from "../observability/redaction.ts";
-import { clearedToolOutput, EXCLUDE_CLEAR_TOOLS } from "./context_builder.ts";
+import {
+  clearedToolOutput, EXCLUDE_CLEAR_TOOLS, type ContextWorkingState, type ContextWorkingStatePatch, type ContextWorkingTodo,
+} from "./context_contracts.ts";
 import { estimateTokens } from "../model_wire/token_estimation.ts";
+export type { ContextWorkingState, ContextWorkingStatePatch, ContextWorkingTodo } from "./context_contracts.ts";
 
 // --- Constants & Limits ---
 
@@ -74,33 +77,6 @@ export interface ContextCompressionRangeInput {
   decisions?: string[];
   constraints?: string[];
   refs?: string[];
-}
-
-export interface ContextWorkingTodo {
-  id: string;
-  text: string;
-  status: "pending" | "in_progress" | "done" | "blocked";
-}
-
-export interface ContextWorkingState {
-  sessionId: string;
-  goal: string;
-  notes: string[];
-  todos: ContextWorkingTodo[];
-  dataClass?: StoredDataClass;
-  sourceMessageIds?: string[];
-  updatedAt: string;
-}
-
-export interface ContextWorkingStatePatch {
-  goal?: string;
-  notes?: string[];
-  todos?: Array<{
-    id?: string;
-    text: string;
-    status?: "pending" | "in_progress" | "done" | "blocked";
-  }>;
-  clear?: boolean;
 }
 
 export interface ContextOutlineEntry {

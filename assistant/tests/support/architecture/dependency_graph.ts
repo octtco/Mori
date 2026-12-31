@@ -36,7 +36,6 @@ export interface Edge {
 }
 
 export const location = ({ from, line, to }: Edge) => `${from}:${line} -> ${to}`;
-export const pair = ({ from, to }: Edge) => `${from} -> ${to}`;
 
 export function dependencyGraphs(srcDir: string) {
   const files = new Set(Array.from(new Bun.Glob("**/*.ts").scanSync({ cwd: srcDir, dot: true })).sort());

@@ -1,35 +1,9 @@
 import { parseShellAction, type ShellAction } from "./acp_action.ts";
 import { isPathInsideBaseDir } from "../core/permission_policy.ts";
 import { isSensitiveLocalPath } from "../tools/local_paths.ts";
-import type { AcpSessionModeOption } from "../orchestration/executors/acp_client.ts";
-
-export type ExecutionModeIntent = "readonly" | "workspace_write" | "host_default" | "trusted";
-
-export type AcpPermissionDecisionSource =
-  | "host_policy"
-  | "provider_native"
-  | "explicit_approval"
-  | "isolated_execution"
-  | "unobserved";
-
-export interface ExecutionBoundary {
-  environment: "readonly" | "isolated" | "host";
-  readRoots: readonly string[];
-  writeRoots: readonly string[];
-  network: "none" | "restricted" | "host";
-  credentials: "none" | "host";
-  sandboxed: boolean;
-  verified: boolean;
-  negotiatedMode: string | null;
-  verificationDetail: string;
-}
-
-export interface NegotiatedAcpModePlan {
-  matchedModeId: string | null;
-  alreadyActive: boolean;
-  fromAvailableModes: boolean;
-  reason: string;
-}
+import type { AcpSessionModeOption } from "../contracts/acp.ts";
+import type { ExecutionBoundary, ExecutionModeIntent, NegotiatedAcpModePlan } from "../contracts/execution.ts";
+export type { AcpPermissionDecisionSource, ExecutionBoundary, ExecutionModeIntent, NegotiatedAcpModePlan } from "../contracts/execution.ts";
 
 // Strictly verified read-only mode IDs only (`ask` is interactive/writable and MUST NOT satisfy readonly verification).
 const READONLY_MODE_CANDIDATES = ["read-only", "readonly", "read_only"] as const;

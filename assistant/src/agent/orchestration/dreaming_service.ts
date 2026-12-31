@@ -2897,7 +2897,7 @@ export class DreamingService {
         ),
         evidenceRefs: [`acp_version:${acp.nodeId}:${acp.agentId}:${acp.previousVersion ?? "none"}->${acp.version ?? "unknown"}`],
         suggestedFiles: [
-          "assistant/src/agent/orchestration/executors/acp_registry.ts",
+          "assistant/src/agent/policy/acp_registry.ts",
           "assistant/src/agent/orchestration/acp_capability_store.ts",
         ],
       });

@@ -1,6 +1,8 @@
 import type { ChildProcess } from "node:child_process";
 import { buildSanitizedChildEnv, spawnManagedProcess, terminateProcessGroup } from "../../../kernel/process_control.ts";
 import type { AcpRawFrameEvent } from "../../observability/acp_frame_archive.ts";
+import type { AcpPermissionOption, AcpPermissionRequest, AcpSessionModeOption, AcpToolCallInfo } from "../../contracts/acp.ts";
+export type { AcpPermissionOption, AcpPermissionRequest, AcpSessionModeOption, AcpToolCallInfo } from "../../contracts/acp.ts";
 
 export const DEFAULT_ACP_HARD_STALL_SEC = 420;
 export const DEFAULT_ACP_SOFT_STALL_SEC = 180;
@@ -32,44 +34,11 @@ export interface AcpInitializeResult {
   _meta?: Record<string, unknown>;
 }
 
-export interface AcpSessionModeOption {
-  id: string;
-  name?: string;
-  description?: string;
-}
-
 export interface AcpSessionNewResult {
   sessionId: string;
   modes?: { currentModeId?: string; availableModes?: AcpSessionModeOption[] };
   models?: { currentModelId?: string; availableModels?: Array<{ modelId: string; name?: string }> };
   configOptions?: Array<{ id: string; name?: string; currentValue?: string; options?: Array<{ value: string; name?: string }> }>;
-}
-
-export interface AcpPermissionOption {
-  optionId: string;
-  name: string;
-  kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" | string;
-}
-
-export interface AcpToolCallInfo {
-  toolCallId?: string;
-  title?: string;
-  name?: string;
-  kind?: string;
-  status?: string;
-  rawInput?: Record<string, unknown>;
-  rawOutput?: unknown;
-  locations?: Array<{ path?: string; line?: number }>;
-  content?: Array<{ type?: string; path?: string; oldText?: string; newText?: string; text?: string; content?: { type?: string; text?: string } }>;
-}
-
-export interface AcpPermissionRequest {
-  requestId: string | number;
-  sessionId: string;
-  title?: string;
-  description?: string;
-  toolCall?: AcpToolCallInfo;
-  options: AcpPermissionOption[];
 }
 
 export type AcpPermissionResponse = {

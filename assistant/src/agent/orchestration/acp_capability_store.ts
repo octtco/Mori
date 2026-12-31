@@ -10,11 +10,11 @@ import { parseVaultMarkdown, serializeVaultMarkdown } from "../cognition/markdow
 import { formatLocalTimestamp } from "../model_wire/time.ts";
 import { getCurrentTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
-import type { AcpEffortLevel, AcpExecutionMode } from "./executors/acp_executor.ts";
+import type { AcpAgentPresetId, AcpEffortLevel, AcpExecutionMode } from "../contracts/acp.ts";
 import {
   ALL_ACP_AGENT_IDS, DEFAULT_ACP_NODE_ID, getAcpAgentPreset, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
-  type AcpAgentPresetId, type AcpAgentStatus, type AcpAuthStatus,
-} from "./executors/acp_registry.ts";
+  type AcpAgentStatus, type AcpAuthStatus,
+} from "../policy/acp_registry.ts";
 import type {
   AcpAgentHealthState, AcpAgentRoutingHealth, CodingExecutorId, WorkExecutorRouter,
 } from "./executors/executor_router.ts";

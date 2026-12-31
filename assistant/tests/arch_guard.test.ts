@@ -7,9 +7,7 @@ import { DEFAULT_ACP_HARD_STALL_SEC, DEFAULT_ACP_SOFT_STALL_SEC } from "../src/a
 import { CredentialBroker } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { cycles, dependencyGraphs, location } from "./support/architecture/dependency_graph.ts";
-import {
-  debtChanges, dependencies, owner, violatesBoundary, wave2CycleEdges, wave2UpwardEdges,
-} from "./support/architecture/module_boundaries.ts";
+import { dependencies, owner, violatesBoundary } from "./support/architecture/module_boundaries.ts";
 
 const assistantDir = path.resolve(import.meta.dir, "..");
 const repoRoot = path.resolve(assistantDir, "..");
@@ -161,10 +159,12 @@ describe("Dependency graph", () => {
     expect(cycles(graph.runtime).map(c => c.path.map(location))).toEqual([]);
   });
 
-  test("full source dependency graph only contains Wave-2-tracked cycle debt", () => {
-    const components = cycles(graph.full);
-    const changes = debtChanges(components.flatMap(c => c.edges), wave2CycleEdges);
-    expect(changes, components.map(c => c.path.map(location).join("\n")).join("\n\n")).toEqual([]);
+  test("full source dependency graph including inline imports has zero cycles (SCC = 0)", () => {
+    expect(cycles(graph.full).map(c => c.path.map(location))).toEqual([]);
+  });
+
+  test("top-level imports and re-exports have zero cycles (SCC = 0)", () => {
+    expect(cycles(graph.topLevel).map(c => c.path.map(location))).toEqual([]);
   });
 
   test("every source file has an architecture module owner", () => {
@@ -178,7 +178,25 @@ describe("Dependency graph", () => {
       expect(targets.filter(target => !earlier.has(target)), name).toEqual([]);
       earlier.add(name);
     }
-    expect(debtChanges(graph.full.filter(violatesBoundary), wave2UpwardEdges)).toEqual([]);
+    expect(graph.full.filter(violatesBoundary).map(location)).toEqual([]);
+  });
+
+  test("contracts/ only references other contracts and shared types, with no runtime dependencies", () => {
+    const contracts = (from: string) => from.startsWith("agent/contracts/");
+    expect(graph.full.filter(e => contracts(e.from)
+      && !contracts(e.to) && e.to !== "types.ts" && !e.to.startsWith("kernel/")).map(location)).toEqual([]);
+    expect(graph.runtime.filter(e => contracts(e.from)).map(location)).toEqual([]);
+    expect(graph.external.filter(e => contracts(e.from)).map(location)).toEqual([]);
+  });
+
+  test("extensions/ never imports core/, execution/, orchestration/ or server/", () => {
+    expect(graph.full.filter(e => e.from.startsWith("agent/extensions/")
+      && /^agent\/(core|execution|orchestration|server)\//.test(e.to)).map(location)).toEqual([]);
+  });
+
+  test("execution/ never imports orchestration/, server/ or main.ts", () => {
+    expect(graph.full.filter(e => e.from.startsWith("agent/execution/")
+      && (e.to === "main.ts" || /^agent\/(orchestration|server)\//.test(e.to))).map(location)).toEqual([]);
   });
 
   test("providers/ never imports core/ or execution/", () => {
@@ -210,6 +228,7 @@ describe("Dependency graph", () => {
       const fixture = dependencyGraphs(dir);
       expect(fixture.full.map(e => e.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 1]);
       expect(fixture.runtime.map(location)).toEqual(["a.ts:5 -> c.ts", "a.ts:6 -> b.ts", "a.ts:7 -> b.ts"]);
+      expect(fixture.topLevel.map(e => e.line)).toEqual([1, 2, 4, 5]);
       expect(cycles(fixture.runtime)).toEqual([]);
       expect(cycles(fixture.full).map(c => c.path.map(location))).toEqual([["a.ts:1 -> b.ts", "b.ts:1 -> a.ts"]]);
       fs.writeFileSync(path.join(dir, "d.ts"), "void import(variable);");
@@ -217,12 +236,6 @@ describe("Dependency graph", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  test("cycle debt rejects new internal edges and stale entries even if SCC count is unchanged", () => {
-    const edges = [{ from: "a", to: "b", line: 1 }, { from: "b", to: "a", line: 2 }, { from: "b", to: "b", line: 3 }];
-    expect(debtChanges(cycles(edges)[0]!.edges, new Set(["a -> b", "b -> a", "a -> a"])))
-      .toEqual(["New: b:3 -> b", "Stale: a -> a"]);
   });
 });
 

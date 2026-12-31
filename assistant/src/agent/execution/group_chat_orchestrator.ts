@@ -2,20 +2,18 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import type {
   ActiveRelay, GroupRelayMetadata, MessageRecord, ModelInputMessage, ModelStreamRequest, PersonaCard, RelayReason,
-  SessionRecord, SideChatSpec,
+  SessionRecord,
 } from "../../types.ts";
 import { resolveEffectiveDataClass } from "../../kernel/gateway.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { materializeWireImages } from "../core/context_builder.ts";
 import { estimateTokens, resolveContextWindow } from "../model_wire/token_estimation.ts";
-import type { AssistantRuntime, SendMessageInput, SessionConcurrencyController } from "../core/turn_loop.ts";
+import type { SessionConcurrencyController } from "../core/session_concurrency.ts";
+import type { GroupRuntimePort, Scene, SendMessageInput } from "../core/turn_contracts.ts";
 import { newTraceId } from "../observability/trace_context.ts";
 import { checkBinding, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
 
-export type BatonResult =
-  | { kind: "committed"; message: MessageRecord }
-  | { kind: "aborted"; message?: MessageRecord }
-  | { kind: "failed"; message?: MessageRecord; error: string };
+export type { BatonResult, Scene } from "../core/turn_contracts.ts";
 export type Projection = ModelInputMessage & { sourceMessageIds: string[] };
 export class RelayConflict extends Error {}
 
@@ -110,12 +108,6 @@ export function windowHistory(rows: Projection[], instructions: string, window: 
   if (result.reduce((n, row) => n + cost(row), fixed) > window || result.at(-1)?.role !== "user"
     || result.some((m, i) => m.role !== (i % 2 ? "assistant" : "user"))) throw new Error("Invalid side chat window.");
   return result;
-}
-
-export interface Scene {
-  session: SessionRecord; spec: SideChatSpec; members: PersonaCard[]; history: MessageRecord[];
-  triggerId?: string; allowRestricted?: boolean;
-  directorReservations?: number;
 }
 
 export interface PersonaMemoryBudgetRequest {
@@ -280,7 +272,7 @@ function deterministicSpeaker({ members, history }: Scene) {
 export class GroupChatOrchestrator {
   private readonly activeRelays = new Map<string, Entry>();
   private readonly recent = new Map<string, { expires: number; handle: RelayHandle }>();
-  constructor(private db: KernelDatabase, private gateway: KernelGateway, private runtime: AssistantRuntime,
+  constructor(private db: KernelDatabase, private gateway: KernelGateway, private runtime: GroupRuntimePort,
     private concurrency: SessionConcurrencyController) {}
 
   active(id: string): ActiveRelay | undefined {

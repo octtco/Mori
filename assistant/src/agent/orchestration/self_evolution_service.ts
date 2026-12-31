@@ -13,7 +13,7 @@ import {
   formatStructuredFindingLine,
   validateStructuredReviewReport,
   type StructuredReviewFinding,
-} from "./evolution_review.ts";
+} from "../execution/structured_review.ts";
 
 export const SELF_EVOLUTION_STATE_KEY = "self_evolution_proposals_v1";
 export const SELF_EVOLUTION_APPROVAL_KIND = "self_evolution_merge";

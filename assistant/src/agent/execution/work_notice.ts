@@ -1,15 +1,6 @@
 import { isEditAcpRequest, SHELL_TOOL_KINDS, SHELL_TOOL_NAMES } from "./acp_action.ts";
-
-export type WorkActionKind = "git_commit" | "git_push" | "git_commit_push" | "script" | "file_write" | "command" | "unknown";
-
-export interface WorkNotice {
-  version: 1;
-  code: string;
-  summary: string;
-  actionKind?: WorkActionKind;
-  nextAction?: "resume" | "retry" | "review" | "open_work";
-  diagnosticId?: string;
-}
+import type { WorkActionKind, WorkNotice } from "../contracts/execution.ts";
+export type { WorkActionKind, WorkNotice } from "../contracts/execution.ts";
 
 const labels: Record<WorkActionKind, string> = {
   git_commit: "提交代码", git_push: "推送代码", git_commit_push: "提交并推送",

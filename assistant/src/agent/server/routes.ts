@@ -18,7 +18,6 @@ import { SideChatStateCorruptError, SideChatStatePreconditionError, SideChatStat
 import type { PersonaMemoryService } from "../orchestration/persona_memory_service.ts";
 import type { LocalImageService } from "../execution/local_image_service.ts";
 import { PullGroupConflict, SideChatConflictError, type SideChatManager } from "../execution/side_chats.ts";
-import { WorkControlConflictError } from "../execution/work_sessions.ts";
 import { causeMetadata } from "../orchestration/evolution_candidates.ts";
 import { cancelReminder, ModelBindingConflictError, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -41,7 +40,8 @@ import {
   type ContextWorkingStatePatch,
   type SegmentedContextStore,
 } from "../core/segmented_context.ts";
-import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
+import type { AssistantRuntime } from "../core/turn_loop.ts";
+import type { SendMessageInput } from "../core/turn_contracts.ts";
 import { matchSnippet, searchAllowedMessages, type CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
@@ -57,7 +57,8 @@ import type { AutoEvolutionRunner } from "../orchestration/auto_evolution_runner
 import { validateRemoteNodeId, type DeviceNodeCapabilities } from "../orchestration/device_node_protocol.ts";
 import type { DreamingService } from "../orchestration/dreaming_service.ts";
 import type { DecisionPointStore } from "../eval/decision_point_store.ts";
-import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId, type AcpAgentProfile } from "../orchestration/executors/acp_registry.ts";
+import { VALID_ACP_AGENT_IDS } from "../policy/acp_registry.ts";
+import type { AcpAgentPresetId, AcpAgentProfile } from "../contracts/acp.ts";
 import type { WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
 import type { LearningWorker } from "../orchestration/learning_worker.ts";
@@ -74,8 +75,9 @@ import { WorkDistillationAccessError, type WorkDistillationService } from "../or
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
 import {
-  VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, type WorkExecutorChoice, type WorkSessionManager,
-} from "../execution/work_sessions.ts";
+  VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, WorkControlConflictError, type WorkExecutorChoice,
+} from "../execution/work_contracts.ts";
+import type { WorkSessionManager } from "../execution/work_sessions.ts";
 import type { BrowserAdapter, MemoryKind, MemoryModule } from "../extensions/types.ts";
 import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
 import type { InlineCardsService } from "../cards/inline_cards_service.ts";

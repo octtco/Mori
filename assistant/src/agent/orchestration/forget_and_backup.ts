@@ -6,7 +6,8 @@ import path from "node:path";
 import { BackupService, type KernelDatabase, runVacuumBackup, verifyBackupFile } from "../../kernel/db.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { DecisionPointStore } from "../eval/decision_point_store.ts";
-import type { WorkSessionManager, WorkTaskSpec } from "../execution/work_sessions.ts";
+import type { WorkSessionManager } from "../execution/work_sessions.ts";
+import type { WorkTaskSpec } from "../execution/work_contracts.ts";
 import { isWorkSourceRevoked } from "../execution/work_sources.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 

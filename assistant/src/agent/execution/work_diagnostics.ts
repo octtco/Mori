@@ -2,21 +2,10 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { redactSecretString } from "../observability/redaction.ts";
-import { isWorkActionKind, type WorkActionKind } from "./work_notice.ts";
+import { isWorkActionKind } from "./work_notice.ts";
+import type { DiagnosticInput, WorkDiagnostic } from "../contracts/execution.ts";
+export type { DiagnosticInput, WorkDiagnostic } from "../contracts/execution.ts";
 
-export interface WorkDiagnostic {
-  command?: string;
-  errorMessage?: string;
-  stack?: string;
-  exitCode?: number;
-  stopReason?: string;
-  truncated?: boolean;
-  actionKind?: WorkActionKind;
-  code?: string;
-  createdAt: string;
-}
-
-export type DiagnosticInput = Omit<WorkDiagnostic, "createdAt">;
 const workIdPattern = /^[a-zA-Z0-9_-]{1,80}$/;
 const diagnosticIdPattern = /^[a-f0-9]{32}$/;
 const limits = { command: 32_768, errorMessage: 8192, stack: 8192, stopReason: 256, code: 128 };

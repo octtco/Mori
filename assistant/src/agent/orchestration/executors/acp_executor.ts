@@ -1,3 +1,10 @@
+import type {
+  AcpAgentPresetId, AcpAgentProfile, AcpEffortLevel, AcpExecutionMode, AcpPermissionOption,
+  AcpPermissionRequest, AcpToolCallInfo, ResolvedAcpAgentConfig,
+} from "../../contracts/acp.ts";
+import type { ApprovalCoordinatorPort } from "../../contracts/approval.ts";
+import type { AcpPermissionDecisionSource, ExecutionBoundary } from "../../contracts/execution.ts";
+export type { AcpExecutionMode, AcpEffortLevel, ResolvedAcpAgentConfig } from "../../contracts/acp.ts";
 import { resolveExecutionPolicy } from "../../execution/execution_policy.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -12,14 +19,13 @@ import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import {
   AcpPromptStallError, AcpPromptTimeoutError, AcpRpcError, AcpStdioClient,
   DEFAULT_ACP_HARD_STALL_MS, DEFAULT_ACP_SOFT_STALL_MS,
-  type AcpMcpServerConfig, type AcpPermissionOption, type AcpPermissionRequest,
-  type AcpPermissionResponse, type AcpSessionNewResult, type AcpSessionUpdateEvent, type AcpSessionUpdatePayload, type AcpToolCallInfo,
+  type AcpMcpServerConfig,
+  type AcpPermissionResponse, type AcpSessionNewResult, type AcpSessionUpdateEvent, type AcpSessionUpdatePayload,
   type AcpUsageMetrics,
 } from "./acp_client.ts";
 import {
   classifyAcpShellRisk, hasAcpEnvInjection, isHighConfidenceSecretFilePath, extractUnparsedCommandFamilyKeys,
   isVerifiedIsolatedWriteModeId, isVerifiedReadonlyModeId, selectNegotiatedAcpMode,
-  type AcpPermissionDecisionSource, type ExecutionBoundary, type ExecutionModeIntent,
 } from "../../execution/execution_boundary.ts";
 import {
   computeAcpExactActionFingerprint, DELETE_TOOL_KINDS, DELETE_TOOL_NAME_RE, extractAcpPermissionCommand,
@@ -41,11 +47,8 @@ import {
 import {
   ALL_ACP_AGENT_IDS, augmentAcpLaunchEnv, buildAcpLaunchSpec, createDefaultAcpAgentProfile, DEFAULT_ACP_NODE_ID,
   DEFAULT_ACP_TIMEOUT_SEC, disablesAcpHostPolicy, parseArgsString, probeAcpAgentStatus, probeAgentAsync, probeAgentsAsync, VALID_ACP_AGENT_IDS,
-  type AcpAgentPresetId, type AcpAgentProfile, type AcpAgentStatus,
-} from "./acp_registry.ts";
-
-export type AcpExecutionMode = "default" | "accept-edits" | "auto" | "plan";
-export type AcpEffortLevel = "" | "low" | "medium" | "high" | "xhigh" | "max";
+  type AcpAgentStatus,
+} from "../../policy/acp_registry.ts";
 
 export interface AcpPermissionBridge {
   ledger: SideEffectLedger;
@@ -76,22 +79,6 @@ export interface AcpExecutorConfig {
   env?: NodeJS.ProcessEnv;
   /** Per-agent profile overrides so concurrent runs for distinct ACP agents never clobber shared config. */
   profiles?: Partial<Record<AcpAgentPresetId, AcpAgentProfile>>;
-}
-
-export interface ResolvedAcpAgentConfig {
-  agentId: AcpAgentPresetId;
-  enabled: boolean;
-  nodeId: string;
-  roleTag: string;
-  binaryPath?: string;
-  customArgs: string[];
-  mode: AcpExecutionMode;
-  model?: string;
-  effort: AcpEffortLevel;
-  sandbox: boolean;
-  worktreeIsolation: boolean;
-  timeoutSec: number;
-  dangerouslySkipPermissions: boolean;
 }
 
 export interface AcpWorktreeHandoffMetadata {
@@ -640,7 +627,7 @@ export class AcpExecutor implements TaskExecutor {
   private readonly pool = new Map<string, PooledAcpSession>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly sessionAllowedKeys = new Map<string, Set<string>>();
-  public approvals?: import("../../execution/approval_coordinator.ts").ApprovalCoordinator;
+  public approvals?: Pick<ApprovalCoordinatorPort, "create" | "resolve" | "consume">;
   private readonly activeTurnTrackers = new Map<string, AcpTurnPermissionTracker>();
 
   constructor(

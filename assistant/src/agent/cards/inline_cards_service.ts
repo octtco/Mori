@@ -2,7 +2,7 @@ import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { DeviceContext, MessageRecord, RuntimeEvent } from "../../types.ts";
-import type { AssistantRuntime } from "../core/turn_loop.ts";
+import type { InlineCardRuntimePort } from "./card_runtime_port.ts";
 import { isValidTraceId, newSpanId, newTraceId, parseTraceCarrier } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import {
@@ -182,7 +182,7 @@ export type SubmitCardActionOutcome =
 export class InlineCardsService {
   constructor(
     private readonly db: KernelDatabase,
-    private readonly runtime: AssistantRuntime,
+    private readonly runtime: InlineCardRuntimePort,
     private traceStore?: TraceStore,
   ) {}
 
