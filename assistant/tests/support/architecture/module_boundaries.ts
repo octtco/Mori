@@ -75,10 +75,19 @@ export function owner(file: string): Module | undefined {
   return owners.get(file) ?? agentDirs.find(dir => file.startsWith(`agent/${dir}/`));
 }
 
+// Both subtrees belong to server. Keep HTTP primitives independent of domains and transport.
+function serverLayer(file: string): number {
+  if (file.startsWith("agent/server/http/") || file === "agent/server/mobile_pairing.ts") return 0;
+  if (file.startsWith("agent/server/routes/")) return 1;
+  if (file === "agent/server/routes.ts") return 2;
+  return 3;
+}
+
 export function violatesBoundary({ from, to }: Edge): boolean {
   const source = owner(from);
   const target = owner(to);
   if (!source || !target) return true;
+  if (source === "server" && target === "server") return serverLayer(from) < serverLayer(to);
   const allowed: readonly string[] = dependencies[source];
   return source !== target && !allowed.includes(target);
 }

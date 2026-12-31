@@ -1,0 +1,80 @@
+import type { MobilePairingManager } from "../mobile_pairing.ts";
+import type { SideChatStateService } from "../../orchestration/side_chat_state_service.ts";
+import type { PersonaMemoryService } from "../../orchestration/persona_memory_service.ts";
+import type { LocalImageService } from "../../execution/local_image_service.ts";
+import type { SideChatManager } from "../../execution/side_chats.ts";
+import type { CredentialBroker } from "../../../kernel/cred_broker.ts";
+import type { BackupService, KernelDatabase } from "../../../kernel/db.ts";
+import type { KernelGateway } from "../../../kernel/gateway.ts";
+import type { KernelToolGateway } from "../../../kernel/tool_gateway.ts";
+import type { RecoveryReport, ConnectedDeviceSnapshot } from "../../../types.ts";
+import type { PermissionPolicyManager } from "../../core/permission_policy.ts";
+import type { SegmentedContextStore } from "../../core/segmented_context.ts";
+import type { AssistantRuntime } from "../../core/turn_loop.ts";
+import type { CognitiveIndex } from "../../cognition/cognitive_index.ts";
+import type { FeedbackLedger } from "../../cognition/feedback_ledger.ts";
+import type { AcpCapabilityStore } from "../../orchestration/acp_capability_store.ts";
+import type { CompanionOrchestrator } from "../../orchestration/companion_orchestrator.ts";
+import type { DeviceNodeHub } from "../../orchestration/device_node_hub.ts";
+import type { AutoEvolutionRunner } from "../../orchestration/auto_evolution_runner.ts";
+import type { DreamingService } from "../../orchestration/dreaming_service.ts";
+import type { DecisionPointStore } from "../../eval/decision_point_store.ts";
+import type { WorkExecutorRouter } from "../../orchestration/executors/executor_router.ts";
+import type { ForgetAndBackupService } from "../../orchestration/forget_and_backup.ts";
+import type { LearningWorker } from "../../orchestration/learning_worker.ts";
+import type { MultiDeviceSyncService } from "../../orchestration/multi_device_sync.ts";
+import type { ObjectRegistryService } from "../../orchestration/object_registry.ts";
+import type { RecoveryWatchdog } from "../../orchestration/recovery_watchdog.ts";
+import type { SelfEvolutionService } from "../../orchestration/self_evolution_service.ts";
+import type { WorkDistillationService } from "../../orchestration/work_distillation.ts";
+import type { NotificationManager } from "../../execution/notifications.ts";
+import type { RoutineManager } from "../../execution/routines.ts";
+import type { WorkSessionManager } from "../../execution/work_sessions.ts";
+import type { BrowserAdapter, MemoryModule } from "../../extensions/types.ts";
+import type { IdentityStore } from "../../identity/identity_store.ts";
+import type { InlineCardsService } from "../../cards/inline_cards_service.ts";
+import type { ModelSettingsManager } from "../../providers/model_settings.ts";
+import type { TraceQueryService } from "../../observability/trace_queries.ts";
+import type { TraceStore } from "../../observability/trace_store.ts";
+import type { ReversibleWorkspace } from "../../tools/workspace.ts";
+
+export interface ConnectionSettingsSnapshot {
+  storeKind: "keychain" | "local_file";
+  provider: { name: string; model: string; isMock: boolean };
+  openai: { present: boolean; source: string; maskedPreview: string | null; model: string; baseUrl: string };
+}
+export interface ConnectionSettingsUpdate { openaiApiKey?: string; openaiModel?: string; openaiBaseUrl?: string; }
+
+export interface ApiRouterDeps {
+  mobilePairing?: MobilePairingManager;
+  db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker; gateway: KernelGateway;
+  toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
+  orchestrator?: CompanionOrchestrator;
+  localImageService?: LocalImageService;
+  memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
+  personaMemory?: PersonaMemoryService;
+  sideChatState?: SideChatStateService;
+  inlineCards?: InlineCardsService;
+  cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
+  learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
+  multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
+  executorRouter?: WorkExecutorRouter;
+  acpCapabilityStore?: AcpCapabilityStore;
+  deviceNodeHub?: DeviceNodeHub;
+  dreamingService?: DreamingService;
+  decisionPointStore?: DecisionPointStore;
+  workDistillation?: WorkDistillationService;
+  selfEvolution?: SelfEvolutionService;
+  autoEvolutionRunner?: AutoEvolutionRunner;
+  segmentedContext?: SegmentedContextStore;
+  traceStore?: TraceStore;
+  traceQueries?: TraceQueryService;
+  getConnectedDevices?: () => ConnectedDeviceSnapshot[];
+  workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
+  permissionPolicy?: PermissionPolicyManager;
+  notifications?: NotificationManager; routines?: RoutineManager;
+  getConnectionSettings: () => ConnectionSettingsSnapshot;
+  updateConnectionSettings: (update: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
+  clearConnectionSecret: (key: "OPENAI_API_KEY") => ConnectionSettingsSnapshot;
+  recoveryReport: RecoveryReport; startedAt: string;
+}
