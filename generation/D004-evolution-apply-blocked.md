@@ -1,9 +1,9 @@
 # D004: 自进化 `apply_blocked` 持久化与三态 `MERGE_HEAD`
 
-> 涉及：`assistant/src/agent/orchestration/self_evolution_service.ts`、`assistant/src/agent/server/routes.ts` | 状态：生效（2026-12-31，commits `b022ec2` / `3e76d42` / `fe7c914`）
+> 涉及：`assistant/src/agent/orchestration/{self_evolution_service,evolution_git}.ts`、`assistant/src/agent/server/routes/{approvals,evolution}.ts` | 状态：生效（2026-12-31，commits `b022ec2` / `3e76d42` / `fe7c914`）
 
 ## 决定
-- 自进化提案审批后若应用门禁失败，统一持久化 `status = "apply_blocked"` 并写审计事件；用户处理完工作区现场后走同一 `applyProposal` 安全重试路径。
+- 自进化提案审批后若应用门禁失败，统一持久化 `status = "apply_blocked"` 并写审计事件；用户处理完工作区现场后走同一 `applyApprovedProposal` 安全重试路径。
 - 检查 `MERGE_HEAD` 严格区分 `present`、`absent`、`error` 三态；git 查询出错时直接 fail-closed 阻断，仅当 `MERGE_HEAD` 匹配本次提交时才执行合并清理。
 
 ## 为什么不换回旧方案
