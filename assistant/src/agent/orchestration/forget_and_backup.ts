@@ -1,4 +1,4 @@
-import { clearToolReplays, purgeToolReplays } from "../core/tool_replay_store.ts";
+import { clearToolReplays, purgeToolReplays } from "../replay/tool_replay_store.ts";
 import { PersonaStore, formatCard, parseCard } from "../execution/persona_store.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";

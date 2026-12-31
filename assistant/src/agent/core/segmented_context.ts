@@ -5,7 +5,7 @@ import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { DataClass, MessageRecord, MessageRole, StoredDataClass } from "../../types.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { clearedToolOutput, EXCLUDE_CLEAR_TOOLS } from "./context_builder.ts";
-import { estimateTokens } from "./rolling_context.ts";
+import { estimateTokens } from "../model_wire/token_estimation.ts";
 
 // --- Constants & Limits ---
 

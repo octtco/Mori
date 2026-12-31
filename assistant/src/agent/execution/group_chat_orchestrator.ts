@@ -7,7 +7,7 @@ import type {
 import { resolveEffectiveDataClass } from "../../kernel/gateway.ts";
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import { materializeWireImages } from "../core/context_builder.ts";
-import { estimateTokens, resolveContextWindow } from "../core/rolling_context.ts";
+import { estimateTokens, resolveContextWindow } from "../model_wire/token_estimation.ts";
 import type { AssistantRuntime, SendMessageInput, SessionConcurrencyController } from "../core/turn_loop.ts";
 import { newTraceId } from "../observability/trace_context.ts";
 import { checkBinding, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";

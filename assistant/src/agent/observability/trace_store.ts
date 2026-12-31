@@ -20,9 +20,9 @@ import type {
   TraceLinkRelation,
   TraceRootKind,
 } from "../../types.ts";
-import { stripTaskSourceBlock } from "../execution/work_sources.ts";
+import { stripTaskSourceBlock } from "../model_wire/task_source.ts";
 import { computeRuntimeFingerprint, type RuntimeFingerprintInput, type RuntimeFingerprintRecord } from "./fingerprint.ts";
-import { compactNdjsonForArchive, MAX_STORED_NDJSON_BYTES } from "./acp_frame_recorder.ts";
+import { compactNdjsonForArchive, MAX_STORED_NDJSON_BYTES } from "./acp_frame_archive.ts";
 import { extractWhitelistedHeaders, REDACTION_VERSION, redactNdjsonLines, redactSecretString, redactUnknown } from "./redaction.ts";
 import {
   getCurrentTraceContext,
@@ -393,7 +393,7 @@ export interface ToolSpillCleanupReport {
   reclaimedBytes: number;
 }
 
-export { cleanupExpiredToolReplays } from "../core/tool_replay_store.ts";
+export { cleanupExpiredToolReplays } from "../replay/tool_replay_store.ts";
 
 const MANAGED_SPILL_FILE_RE = /^spl_[a-zA-Z0-9_-]+\.(?:txt|meta\.json)$/;
 

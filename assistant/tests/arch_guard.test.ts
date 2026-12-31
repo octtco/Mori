@@ -6,6 +6,10 @@ import { readAppsDir } from "../src/agent/core/apps_dir.ts";
 import { DEFAULT_ACP_HARD_STALL_SEC, DEFAULT_ACP_SOFT_STALL_SEC } from "../src/agent/orchestration/executors/acp_client.ts";
 import { CredentialBroker } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
+import { cycles, dependencyGraphs, location } from "./support/architecture/dependency_graph.ts";
+import {
+  debtChanges, dependencies, owner, violatesBoundary, wave2CycleEdges, wave2UpwardEdges,
+} from "./support/architecture/module_boundaries.ts";
 
 const assistantDir = path.resolve(import.meta.dir, "..");
 const repoRoot = path.resolve(assistantDir, "..");
@@ -30,8 +34,7 @@ function loadWireContract(): WireContractSnapshot {
   return JSON.parse(fs.readFileSync(wireContractPath, "utf8")) as WireContractSnapshot;
 }
 
-function resolveLiveSwiftCoreDir(): string | null {
-  const envOverride = readAppsDir();
+function resolveLiveSwiftCoreDir(envOverride = readAppsDir()): string | null {
   if (envOverride === "none") return null;
 
   const candidateBases = envOverride
@@ -43,15 +46,27 @@ function resolveLiveSwiftCoreDir(): string | null {
 
   for (const base of candidateBases) {
     for (const candidate of [path.join(base, "CompanionKit", "Core"), path.join(base, "apps", "CompanionKit", "Core")]) {
-      if (
-        fs.existsSync(path.join(candidate, "BackendModels.swift"))
-        && fs.existsSync(path.join(candidate, "AssistantAPI.swift"))
-      ) {
-        return candidate;
-      }
+      if (fs.statSync(candidate, { throwIfNoEntry: false })?.isDirectory()) return candidate;
     }
   }
+  if (envOverride) throw new Error(`ALCOR_APPS_DIR=${envOverride}: cannot find CompanionKit/Core`);
   return null;
+}
+
+function scanSwiftCore(dir: string) {
+  const structs = new Map<string, { file: string; source: string; index: number }>();
+  const events = new Set<string>();
+  for (const file of new Bun.Glob("**/*.swift").scanSync({ cwd: dir, dot: true })) {
+    const source = fs.readFileSync(path.join(dir, file), "utf8");
+    for (const match of source.matchAll(/^\s*public\s+struct\s+(\w+)/gm)) {
+      const name = match[1]!;
+      const previous = structs.get(name);
+      if (previous) throw new Error(`Duplicate Swift struct ${name}: ${previous.file} and ${file}`);
+      structs.set(name, { file, source, index: match.index });
+    }
+    for (const match of source.matchAll(/^\s*case\s+"([a-z0-9_.]+)"\s*:/gm)) events.add(match[1]!);
+  }
+  return { structs, events };
 }
 
 function walkTs(dir: string): string[] {
@@ -63,15 +78,6 @@ function walkTs(dir: string): string[] {
     else if (entry.isFile() && entry.name.endsWith(".ts")) result.push(full);
   }
   return result.sort();
-}
-
-function extractImportSpecifiers(source: string): string[] {
-  const specs: string[] = [];
-  const re = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
-  for (const match of source.matchAll(re)) {
-    if (match[1]) specs.push(match[1]);
-  }
-  return specs;
 }
 
 function extractBraceBlock(source: string, startIndex: number): string {
@@ -110,11 +116,8 @@ function parseTsInterfaceFields(source: string, interfaceName: string): Set<stri
   return fields;
 }
 
-function parseSwiftStructFields(source: string, structName: string): { all: Set<string>; required: Set<string> } {
-  const re = new RegExp(`public\\s+struct\\s+${structName}\\b`);
-  const match = re.exec(source);
-  if (!match) throw new Error(`Swift struct ${structName} not found`);
-  const block = extractBraceBlock(source, match.index);
+function parseSwiftStructFields(source: string, index: number) {
+  const block = extractBraceBlock(source, index);
   const all = new Set<string>();
   const required = new Set<string>();
   let depth = 0;
@@ -149,13 +152,79 @@ function parseTsRuntimeEventTypes(source: string): Set<string> {
   return types;
 }
 
-function parseSwiftWsEventTypes(source: string): Set<string> {
-  const types = new Set<string>();
-  for (const match of source.matchAll(/case\s+"([a-z0-9_.]+)"\s*:/g)) {
-    if (match[1]) types.add(match[1]);
-  }
-  return types;
-}
+const graph = dependencyGraphs(srcDir);
+const swiftCoreDir = resolveLiveSwiftCoreDir();
+const swiftCore = swiftCoreDir ? scanSwiftCore(swiftCoreDir) : null;
+
+describe("Dependency graph", () => {
+  test("runtime dependency graph has zero cycles (SCC = 0)", () => {
+    expect(cycles(graph.runtime).map(c => c.path.map(location))).toEqual([]);
+  });
+
+  test("full source dependency graph only contains Wave-2-tracked cycle debt", () => {
+    const components = cycles(graph.full);
+    const changes = debtChanges(components.flatMap(c => c.edges), wave2CycleEdges);
+    expect(changes, components.map(c => c.path.map(location).join("\n")).join("\n\n")).toEqual([]);
+  });
+
+  test("every source file has an architecture module owner", () => {
+    const files = [...new Bun.Glob("**/*").scanSync({ cwd: srcDir, dot: true, onlyFiles: true })];
+    expect(files.filter(file => !owner(file))).toEqual([]);
+  });
+
+  test("module dependencies obey the layered DAG", () => {
+    const earlier = new Set<string>();
+    for (const [name, targets] of Object.entries(dependencies)) {
+      expect(targets.filter(target => !earlier.has(target)), name).toEqual([]);
+      earlier.add(name);
+    }
+    expect(debtChanges(graph.full.filter(violatesBoundary), wave2UpwardEdges)).toEqual([]);
+  });
+
+  test("providers/ never imports core/ or execution/", () => {
+    expect(graph.full.filter(e => e.from.startsWith("agent/providers/")
+      && /^agent\/(core|execution)\//.test(e.to)).map(location)).toEqual([]);
+  });
+
+  test("observability/ never imports core/, execution/ or orchestration/", () => {
+    expect(graph.full.filter(e => e.from.startsWith("agent/observability/")
+      && /^agent\/(core|execution|orchestration)\//.test(e.to)).map(location)).toEqual([]);
+  });
+
+  test("type edges, re-exports and lazy imports retain locations and runtime semantics", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-graph-"));
+    try {
+      fs.writeFileSync(path.join(dir, "a.ts"), [
+        'import type { A } from "./b.js";',
+        'export type { B } from "./b.ts";',
+        'type C = import("./b.ts").C;',
+        'import { D } from "./d.ts"; type T = D;',
+        'export * from "./c.js";',
+        'void import("./b.ts");',
+        'require("./b.ts");',
+        '// import "./a.ts";',
+      ].join("\n"));
+      fs.writeFileSync(path.join(dir, "b.ts"), 'export type B = import("./a.ts").A;');
+      fs.writeFileSync(path.join(dir, "c.ts"), 'export const c = 1;');
+      fs.writeFileSync(path.join(dir, "d.ts"), 'export type D = string;');
+      const fixture = dependencyGraphs(dir);
+      expect(fixture.full.map(e => e.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 1]);
+      expect(fixture.runtime.map(location)).toEqual(["a.ts:5 -> c.ts", "a.ts:6 -> b.ts", "a.ts:7 -> b.ts"]);
+      expect(cycles(fixture.runtime)).toEqual([]);
+      expect(cycles(fixture.full).map(c => c.path.map(location))).toEqual([["a.ts:1 -> b.ts", "b.ts:1 -> a.ts"]]);
+      fs.writeFileSync(path.join(dir, "d.ts"), "void import(variable);");
+      expect(() => dependencyGraphs(dir)).toThrow("Unregistered computed dependency at d.ts:1");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cycle debt rejects new internal edges and stale entries even if SCC count is unchanged", () => {
+    const edges = [{ from: "a", to: "b", line: 1 }, { from: "b", to: "a", line: 2 }, { from: "b", to: "b", line: 3 }];
+    expect(debtChanges(cycles(edges)[0]!.edges, new Set(["a -> b", "b -> a", "a -> a"])))
+      .toEqual(["New: b:3 -> b", "Stale: a -> a"]);
+  });
+});
 
 describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
   test("apps directory honors either opt-out and prefers a non-blank Alcor override", () => {
@@ -165,8 +234,7 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
   });
 
   test("kernel consists strictly of the 5 Phase 2 core files and never imports from agent, eval, or main", () => {
-    const kernelFiles = walkTs(kernelDir);
-    expect(kernelFiles.map((f) => path.basename(f))).toEqual([
+    expect(fs.readdirSync(kernelDir).sort()).toEqual([
       "cred_broker.ts",
       "db.ts",
       "gateway.ts",
@@ -174,44 +242,39 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
       "tool_gateway.ts",
     ]);
 
-    for (const file of kernelFiles) {
-      const rel = path.relative(srcDir, file);
-      const specs = extractImportSpecifiers(fs.readFileSync(file, "utf8"));
-      for (const spec of specs) {
-        if (!spec.startsWith(".")) continue;
-        const resolved = path.resolve(path.dirname(file), spec);
-        const relTarget = path.relative(srcDir, resolved);
-        const isInsideKernel = relTarget.startsWith(`kernel${path.sep}`);
-        const isSharedTypes = relTarget === "types.ts";
-        expect({ file: rel, spec, ok: isInsideKernel || isSharedTypes }).toEqual({ file: rel, spec, ok: true });
-      }
-    }
+    expect(graph.full.filter(e => e.from.startsWith("kernel/")
+      && !e.to.startsWith("kernel/") && e.to !== "types.ts").map(location)).toEqual([]);
   });
 
   test("backend src has zero third-party npm runtime imports", () => {
-    const srcFiles = walkTs(srcDir);
-    expect(srcFiles.length).toBeGreaterThan(0);
-
-    const forbidden: string[] = [];
-    for (const file of srcFiles) {
-      const rel = path.relative(srcDir, file);
-      for (const spec of extractImportSpecifiers(fs.readFileSync(file, "utf8"))) {
-        const isBuiltinOrRelative =
-          spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("node:") || spec.startsWith("bun:") || spec === "bun";
-        if (!isBuiltinOrRelative) forbidden.push(`${rel} -> ${spec}`);
-      }
-    }
-    expect(forbidden).toEqual([]);
+    expect(graph.files.size).toBeGreaterThan(0);
+    expect(graph.external.filter(e => !/^(node:|bun:|bun$)/.test(e.to)).map(location)).toEqual([]);
   });
 
-  test("core TS interfaces stay wire-compatible with contract snapshot and live Swift BackendModels DTOs (when present)", () => {
+  test("Swift contracts tolerate split files, reject duplicates and fail on missing explicit roots", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pa-swift-"));
+    try {
+      expect(resolveLiveSwiftCoreDir("none")).toBeNull();
+      expect(() => resolveLiveSwiftCoreDir(base)).toThrow("ALCOR_APPS_DIR");
+      const core = path.join(base, "CompanionKit", "Core");
+      const nested = path.join(core, "Models");
+      fs.mkdirSync(nested, { recursive: true });
+      fs.writeFileSync(path.join(nested, "Session.swift"), "public struct SessionDTO {}");
+      fs.writeFileSync(path.join(nested, "Events.swift"), 'case "message.delta": break');
+      expect(resolveLiveSwiftCoreDir(base)).toBe(core);
+      const scan = scanSwiftCore(core);
+      expect(scan.structs.has("SessionDTO")).toBe(true);
+      expect(scan.events.has("message.delta")).toBe(true);
+      fs.writeFileSync(path.join(core, "Duplicate.swift"), "public struct SessionDTO {}");
+      expect(() => scanSwiftCore(core)).toThrow("Duplicate Swift struct SessionDTO");
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("core TS interfaces stay wire-compatible with contract snapshot and live Swift DTOs (when present)", () => {
     const tsTypes = fs.readFileSync(path.join(srcDir, "types.ts"), "utf8");
     const contract = loadWireContract();
-    const swiftCoreDir = resolveLiveSwiftCoreDir();
-    const swiftModels = swiftCoreDir
-      ? fs.readFileSync(path.join(swiftCoreDir, "BackendModels.swift"), "utf8")
-      : null;
-
     expect(contract.dtos.length).toBeGreaterThanOrEqual(7);
 
     for (const pair of contract.dtos) {
@@ -236,8 +299,10 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
       }
 
       // When sibling/configured Swift frontend repo is present on disk, also cross-check live Swift structs.
-      if (swiftModels) {
-        const swift = parseSwiftStructFields(swiftModels, pair.swift);
+      if (swiftCore) {
+        const declaration = swiftCore.structs.get(pair.swift);
+        if (!declaration) throw new Error(`Swift struct ${pair.swift} not found in ${swiftCoreDir}`);
+        const swift = parseSwiftStructFields(declaration.source, declaration.index);
         for (const reqField of swift.required) {
           expect({ pair: `${pair.ts}<->${pair.swift}`, field: reqField, presentInTs: tsFields.has(reqField) }).toEqual({
             pair: `${pair.ts}<->${pair.swift}`,
@@ -256,14 +321,10 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
     }
   });
 
-  test("core WebSocket RuntimeEvent types match contract snapshot and live Swift AssistantAPI event cases (when present)", () => {
+  test("core WebSocket RuntimeEvent types match contract snapshot and live Swift event cases (when present)", () => {
     const tsTypes = fs.readFileSync(path.join(srcDir, "types.ts"), "utf8");
     const contract = loadWireContract();
-    const swiftCoreDir = resolveLiveSwiftCoreDir();
-    const swiftEvents = swiftCoreDir
-      ? parseSwiftWsEventTypes(fs.readFileSync(path.join(swiftCoreDir, "AssistantAPI.swift"), "utf8"))
-      : null;
-
+    const swiftEvents = swiftCore?.events;
     const tsEvents = parseTsRuntimeEventTypes(tsTypes);
     expect(contract.coreWebSocketEvents.length).toBeGreaterThanOrEqual(15);
 
@@ -316,22 +377,9 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
   });
 
   test("L1 cognition/ depends strictly on kernel/ + cognition/ + types.ts and enforces single-writer boundaries", () => {
-    const cognitionDir = path.join(srcDir, "agent", "cognition");
-    const cogFiles = walkTs(cognitionDir);
-    expect(cogFiles.length).toBeGreaterThanOrEqual(4);
-
-    for (const file of cogFiles) {
-      const rel = path.relative(srcDir, file);
-      for (const spec of extractImportSpecifiers(fs.readFileSync(file, "utf8"))) {
-        if (!spec.startsWith(".")) continue;
-        const resolved = path.resolve(path.dirname(file), spec);
-        const relTarget = path.relative(srcDir, resolved);
-        const allowed = relTarget.startsWith(`kernel${path.sep}`)
-          || relTarget.startsWith(`agent${path.sep}cognition${path.sep}`)
-          || relTarget === "types.ts";
-        expect({ file: rel, spec, allowed }).toEqual({ file: rel, spec, allowed: true });
-      }
-    }
+    expect([...graph.files].filter(file => owner(file) === "cognition").length).toBeGreaterThanOrEqual(4);
+    expect(graph.full.filter(e => owner(e.from) === "cognition"
+      && !/^(kernel\/|agent\/cognition\/|types\.ts$)/.test(e.to)).map(location)).toEqual([]);
 
     // Single-writer guard: ONLY cognitive_index.ts may mutate cognitive_index / lexical_terms / cognitive_fts in src/.
     for (const file of walkTs(srcDir)) {
@@ -342,18 +390,8 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
       expect({ file: path.relative(srcDir, file), writesDerived }).toEqual({ file: path.relative(srcDir, file), writesDerived: false });
     }
 
-    // L3 orchestration/ never imports from L4 server/ or main.ts (strict 5-layer acyclic DAG).
-    const orchDir = path.join(srcDir, "agent", "orchestration");
-    for (const file of walkTs(orchDir)) {
-      const rel = path.relative(srcDir, file);
-      for (const spec of extractImportSpecifiers(fs.readFileSync(file, "utf8"))) {
-        if (!spec.startsWith(".")) continue;
-        const resolved = path.resolve(path.dirname(file), spec);
-        const relTarget = path.relative(srcDir, resolved);
-        const forbidden = relTarget.startsWith(`agent${path.sep}server${path.sep}`) || relTarget === "main.ts";
-        expect({ file: rel, spec, forbidden }).toEqual({ file: rel, spec, forbidden: false });
-      }
-    }
+    expect(graph.full.filter(e => e.from.startsWith("agent/orchestration/")
+      && (e.to.startsWith("agent/server/") || e.to === "main.ts")).map(location)).toEqual([]);
   });
 
   test("tests never touch real macOS Keychain (CredentialBroker defaults to local_file under bun test)", () => {

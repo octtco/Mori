@@ -5,12 +5,14 @@ import type {
   CardButton,
   CardElement,
   CardSelectStatic,
-  CardText,
   CardValidationMode,
   CardValidationResult,
   ValidatedCard,
 } from "./types.ts";
-import { cardButtonAction, cardIsQuickChoice, CUSTOM_OPTION_VALUE } from "./inline-cards.ts";
+import { cardButtonAction, cardIsQuickChoice, CUSTOM_OPTION_VALUE } from "./card_actions.ts";
+import { cardSummary, cardTitle, headerText, isObject, isText, isTextObject, textContent, type ObjectValue } from "./card_metadata.ts";
+
+export { cardSummary, cardTitle };
 
 import { checkExtensions, extensions, MAX_CARD_BYTES, MAX_CARD_ELEMENTS, validIconName } from "./semantic.ts";
 export { MAX_CARD_BYTES, MAX_CARD_ELEMENTS };
@@ -33,7 +35,6 @@ const SHARE_STYLES = new Set(["ring", "bar"]);
 const URL_PROTOCOL = /^(?:https?:\/\/)/i;
 const IMAGE_URL = /^(?:https:\/\/|data:image\/)/i;
 
-type ObjectValue = Record<string, any>;
 type ValidationContext = {
   mode: CardValidationMode;
   seenElementIds: Set<string>;
@@ -43,15 +44,6 @@ type ValidationContext = {
   formNames: Map<string, Set<string>>;
 };
 
-const isObject = (value: unknown): value is ObjectValue => !!value && typeof value === "object" && !Array.isArray(value);
-const isTextObject = (value: unknown): value is { tag: "plain_text" | "lark_md"; content: string } =>
-  isObject(value) && (value.tag === "plain_text" || value.tag === "lark_md") && typeof value.content === "string";
-const isText = (value: unknown): value is CardText => typeof value === "string" || isTextObject(value);
-const textContent = (value: unknown): string => typeof value === "string" ? value : isTextObject(value) ? value.content : "";
-const headerText = (value: unknown): string => {
-  if (isText(value)) return textContent(value);
-  return isObject(value) && "content" in value ? textContent(value.content) : "";
-};
 const pathWith = (path: string, suffix: string): string => `${path}${suffix}`;
 const failure = (path: string, message: string): Extract<CardValidationResult, { ok: false }> => ({ ok: false, error: { error: `${path}${message}`, path } });
 const typeFailure = (path: string, field: string): Extract<CardValidationResult, { ok: false }> => failure(path, `的 ${field} 无效`);
@@ -569,14 +561,6 @@ function interactive(value: CardElement): boolean {
 
 export function cardInteractive(card: Card): boolean {
   return card.body.elements.some(interactive);
-}
-
-export function cardTitle(card: Card): string {
-  return card.header ? headerText(card.header.title) : "";
-}
-
-export function cardSummary(card: Card): string {
-  return card.config?.summary ? headerText(card.config.summary.content) : "";
 }
 
 export function validateCard(input: unknown, options: { mode?: CardValidationMode } = {}): CardValidationResult {

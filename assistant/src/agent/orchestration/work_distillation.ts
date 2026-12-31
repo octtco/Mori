@@ -4,7 +4,7 @@ import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_ga
 import type {
   ChannelDataScope, DataClass, DeliveryFeedbackRecord, MessageRecord, SessionRecord, StoredDataClass, WorkAttemptRecord,
 } from "../../types.ts";
-import { isTruncatedFinishReason } from "../core/rolling_context.ts";
+import { isTruncatedFinishReason } from "../model_wire/conversation.ts";
 import { MarkdownVault } from "../cognition/markdown_vault.ts";
 import { resolveAuthorizedSourceContext } from "../execution/work_sources.ts";
 import type { ArtifactRecord, WorkSessionManager, WorkTaskSpec } from "../execution/work_sessions.ts";

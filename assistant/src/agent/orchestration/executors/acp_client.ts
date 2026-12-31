@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { buildSanitizedChildEnv, spawnManagedProcess, terminateProcessGroup } from "../../../kernel/process_control.ts";
-import type { AcpRawFrameEvent } from "../../observability/acp_frame_recorder.ts";
+import type { AcpRawFrameEvent } from "../../observability/acp_frame_archive.ts";
 
 export const DEFAULT_ACP_HARD_STALL_SEC = 420;
 export const DEFAULT_ACP_SOFT_STALL_SEC = 180;

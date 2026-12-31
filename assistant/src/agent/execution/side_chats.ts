@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { SideChatSpec, ModelRoleSlot, SideChatRecord, StoredDataClass, SideChatPrivacyMode } from "../../types.ts";
 import { resolveSideChatCapabilities, validateSideChatSpec, validSideId } from "../cognition/side_chat_policy.ts";
-import { BindingError, checkBinding, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
+import { BindingError, LiveSlotDescriptorRegistry } from "../providers/slot_registry.ts";
+import { checkBinding, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
 import { LocalModelConflict, LocalModelStore } from "./local_models.ts";
 import type { LocalImageService } from "./local_image_service.ts";
 import { PersonaStore } from "./persona_store.ts";
@@ -10,7 +11,7 @@ import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gate
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { MemoryModule } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
-import { purgeToolReplays } from "../core/tool_replay_store.ts";
+import { purgeToolReplays } from "../replay/tool_replay_store.ts";
 import { deriveSafeTitle } from "../core/context_builder.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";

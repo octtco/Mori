@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { resolveContextWindow } from "../core/rolling_context.ts";
+import { resolveContextWindow } from "../model_wire/token_estimation.ts";
 import type { ModelProjection, ResolvedModelSnapshot, SideChatModelBinding } from "../../types.ts";
-import { LiveSlotDescriptorRegistry } from "../execution/side_chat_model.ts";
+import { LiveSlotDescriptorRegistry } from "./slot_registry.ts";
 import { BUILTIN_PROVIDER_SECRETS, CUSTOM_PROVIDER_SECRET_RE, CredentialBroker, isProviderSecretName, type ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { BudgetLedger, KernelGateway, SlotConfig } from "../../kernel/gateway.ts";

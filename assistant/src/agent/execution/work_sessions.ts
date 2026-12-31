@@ -16,7 +16,7 @@ import { canContinue, checkDeliverable, isReworkEligible, prepareReview, verifyW
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { formatConstraintsForPromptWithMeta, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
-import { isTruncatedFinishReason } from "../core/rolling_context.ts";
+import { isTruncatedFinishReason } from "../model_wire/conversation.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { ExecutionModeIntent } from "./execution_boundary.ts";

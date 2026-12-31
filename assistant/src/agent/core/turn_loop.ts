@@ -6,7 +6,8 @@ import {
 } from "../execution/group_chat_orchestrator.ts";
 import { createInlineImageTagFilter } from "../execution/inline_image_tag.ts";
 import type { LocalImageService } from "../execution/local_image_service.ts";
-import { checkBinding, LiveSlotDescriptorRegistry, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
+import { LiveSlotDescriptorRegistry } from "../providers/slot_registry.ts";
+import { checkBinding, referencedPersonas, streamBoundModel } from "../execution/side_chat_model.ts";
 import { resolveSideChatCapabilities, validateSideChatSpec } from "../cognition/side_chat_policy.ts";
 import { chatOptions, ModelBindingConflictError, type ChatOptions } from "./chat_controls.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -35,13 +36,13 @@ import {
   TURN_CONTEXT_SNAPSHOT_SECURITY_VERSION,
   type ContextMessage, type PersistedTurnContextSnapshot,
 } from "./context_builder.ts";
-import {
-  checkpointItem, compactConversation, estimateTokens, extractTurnContextEnvelope, formatUserMessageEnvelope,
-  isContextOverflowError, isTruncatedFinishReason, modelMessagesFromItems, repairConversationItemEdges,
-  resolveContextWindow, withTurnContext, type CompactionEvent,
-} from "./rolling_context.ts";
+import { checkpointItem, isTruncatedFinishReason, modelMessagesFromItems, repairConversationItemEdges } from "../model_wire/conversation.ts";
+import { compactConversation, type CompactionEvent } from "./rolling_context.ts";
+import { estimateTokens, resolveContextWindow } from "../model_wire/token_estimation.ts";
+import { extractTurnContextEnvelope, formatUserMessageEnvelope, withTurnContext } from "../model_wire/turn_envelope.ts";
+import { isContextOverflowError } from "../providers/http_retry.ts";
 import type { SegmentedContextStore } from "./segmented_context.ts";
-import { removeToolReplay } from "./tool_replay_store.ts";
+import { removeToolReplay } from "../replay/tool_replay_store.ts";
 import { buildToolFactCard, executeToolBatch, formatBrowserHandOffNotice, formatHonestError, ToolRwLock, type ToolRepeatTrackerEntry } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";

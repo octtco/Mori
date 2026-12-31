@@ -7,7 +7,7 @@ import type { DeliveryFeedbackRecord } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { parseVaultMarkdown, serializeVaultMarkdown } from "../cognition/markdown_vault.ts";
-import { formatLocalTimestamp } from "../core/rolling_context.ts";
+import { formatLocalTimestamp } from "../model_wire/time.ts";
 import { getCurrentTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpEffortLevel, AcpExecutionMode } from "./executors/acp_executor.ts";

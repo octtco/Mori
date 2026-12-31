@@ -3,7 +3,8 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { MessageRecord, ModelStreamRequest, PersonaCard, SideChatSpec } from "../../types.ts";
-import { isTruncatedFinishReason, resolveContextWindow } from "../core/rolling_context.ts";
+import { isTruncatedFinishReason } from "../model_wire/conversation.ts";
+import { resolveContextWindow } from "../model_wire/token_estimation.ts";
 import { checkBinding, streamBoundModel, streamLocalPresetInference } from "./side_chat_model.ts";
 import { estimateConservativeMemoryTokens } from "./persona_memory_prompt.ts";
 import {

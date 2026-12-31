@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import type { AuditEventRecord } from "../../types.ts";
-import { formatLocalTimestamp } from "../core/rolling_context.ts";
+import { formatLocalTimestamp } from "../model_wire/time.ts";
 import type { TraceHealthSnapshot, TraceStore } from "./trace_store.ts";
 
 export interface TraceRunRow {

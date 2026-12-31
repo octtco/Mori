@@ -11,7 +11,8 @@ import {
 import { parseVaultMarkdown } from "../cognition/markdown_vault.ts";
 import { discoverLocalModels, smokeTestLocalModel, LocalModelConflict } from "../execution/local_models.ts";
 import { RelayConflict, type RelayHandle } from "../execution/group_chat_orchestrator.ts";
-import { BindingError, checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
+import { BindingError } from "../providers/slot_registry.ts";
+import { checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
 import type { SideChatStateService } from "../orchestration/side_chat_state_service.ts";
 import { SideChatStateCorruptError, SideChatStatePreconditionError, SideChatStateUnavailableError } from "../execution/side_chat_state_store.ts";
 import type { PersonaMemoryService } from "../orchestration/persona_memory_service.ts";
@@ -33,7 +34,7 @@ import {
   VALID_RULE_DECISIONS, VALID_TRUST_PROFILES,
   type PermissionPolicyManager, type PermissionRuleDecision, type TrustProfile,
 } from "../core/permission_policy.ts";
-import { resolveContextWindow } from "../core/rolling_context.ts";
+import { resolveContextWindow } from "../model_wire/token_estimation.ts";
 import {
   SegmentedContextError,
   type ContextCompressionRangeInput,

@@ -1,7 +1,8 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
-import { createToolCallIdMap, parseToolArguments, splitTurnContextEnvelope } from "../core/rolling_context.ts";
+import { createToolCallIdMap, parseToolArguments } from "../model_wire/tool_calls.ts";
+import { splitTurnContextEnvelope } from "../model_wire/turn_envelope.ts";
 import { isDirector, extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
-import { parseSseStream } from "./openai.ts";
+import { parseSseStream } from "./sse.ts";
 
 export interface ChatCompletionsOptions extends ProviderRetryOptions {
   apiKey?: string; model: string; baseUrl?: string;

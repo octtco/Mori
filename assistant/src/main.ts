@@ -1,4 +1,4 @@
-import { LiveSlotDescriptorRegistry } from "./agent/execution/side_chat_model.ts";
+import { LiveSlotDescriptorRegistry } from "./agent/providers/slot_registry.ts";
 import { resolveSideChatCapabilities } from "./agent/cognition/side_chat_policy.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";

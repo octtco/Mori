@@ -31,7 +31,8 @@ import { isSensitiveLocalPath } from "../../tools/local_paths.ts";
 export { classifyAcpShellRisk, isHighConfidenceSecretFilePath } from "../../execution/execution_boundary.ts";
 import { buildWorkNotice, classifyWorkAction } from "../../execution/work_notice.ts";
 import { deriveAcpExecutionOutcome, type AcpActionInfo } from "../../execution/outcome.ts";
-import { AcpFrameRecorder, type AcpRawFrameEvent } from "../../observability/acp_frame_recorder.ts";
+import type { AcpRawFrameEvent } from "../../observability/acp_frame_archive.ts";
+import { AcpFrameRecorder } from "../../observability/acp_frame_recorder.ts";
 import { buildTraceCarrier, getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
 import type { TraceStore } from "../../observability/trace_store.ts";
 import {

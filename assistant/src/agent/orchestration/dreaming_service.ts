@@ -1,5 +1,5 @@
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
-import { causeMetadata, rankCandidates, proposalPriority, type RootCause } from "./evolution_candidates.ts";
+import { causeMetadata, rankCandidates, proposalPriority } from "./evolution_candidates.ts";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -15,13 +15,20 @@ import { redactSecretString } from "../observability/redaction.ts";
 import { getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService, TraceRunRow, TraceSpanRow, TraceTimelineResult } from "../observability/trace_queries.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
-import type { DecisionPointRubric, DecisionPointStore } from "../eval/decision_point_store.ts";
+import type { DecisionPointStore } from "../eval/decision_point_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore } from "./acp_capability_store.ts";
 import type {
-  DreamingAuditAgent,
+  DreamAuditor, DreamDecisionPointCandidate, DreamEvolutionProposalDraft, DreamPainPointClassification,
+  DreamProposalCategory, DreamTracePainPoint, DreamUxFrictionEpisode, DreamUxFrictionSignalKind,
+  DreamUxReflectionFinding, DreamUxReflectionResult,
   DreamingAuditDecisionPointCandidate,
   DreamingAuditResult,
-} from "./dreaming_auditor.ts";
+} from "./dreaming_contracts.ts";
+
+export type {
+  DreamDecisionPointCandidate, DreamEvolutionProposalDraft, DreamPainPointClassification, DreamProposalCategory,
+  DreamTracePainPoint, DreamUxFrictionEpisode, DreamUxFrictionSignalKind, DreamUxReflectionFinding, DreamUxReflectionResult,
+};
 
 export interface DreamGitDiffSummary {
   headSha: string | null;
@@ -38,7 +45,7 @@ export interface DreamingServiceDeps {
   traceStore?: TraceStore;
   gateway?: KernelGateway;
   decisionPointStore?: DecisionPointStore;
-  agenticAuditor?: DreamingAuditAgent;
+  agenticAuditor?: DreamAuditor;
   repoRoot?: string;
   now?: () => Date;
   gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
@@ -63,79 +70,6 @@ export interface DreamPromotedPreference {
   supportCount: number;
 }
 
-export type DreamPainPointClassification =
-  | "config_or_credential_error"
-  | "expected_human_wait"
-  | "provider_transient_error"
-  | "client_connectivity"
-  | "cache_efficiency_issue"
-  | "runtime_bug";
-
-export type DreamUxFrictionSignalKind =
-  | "user_correction_or_frustration"
-  | "high_step_or_empty_tool_loop"
-  | "slow_user_turn"
-  | "builtin_capability_web_lookup"
-  | "defensive_policy_change"
-  | "unacted_delegation_dump"
-  | "repeated_identical_tool_error"
-  | "truncated_claim_mismatch"
-  | "unnecessary_inline_card";
-
-export interface DreamUxFrictionEpisode {
-  id: string;
-  signals: DreamUxFrictionSignalKind[];
-  sessionId: string | null;
-  traceId: string | null;
-  messageId: string | null;
-  at: string;
-  durationMs: number | null;
-  toolCallCount: number;
-  maxToolDurationMs: number | null;
-  toolsUsed: string[];
-  userSnippet: string | null;
-  assistantSnippet: string | null;
-  followUpUserSnippet: string | null;
-  summary: string;
-  severity: number;
-}
-
-export interface DreamUxReflectionFinding {
-  title: string;
-  blindSpot: string;
-  minimalImprovement: string;
-  evidenceRefs: string[];
-  suggestedArea?: string;
-}
-
-export interface DreamDecisionPointCandidate {
-  episodeId: string;
-  title?: string;
-  rubric: Partial<DecisionPointRubric>;
-}
-
-export interface DreamUxReflectionResult {
-  summary: string | null;
-  findings: DreamUxReflectionFinding[];
-  decisionPointCandidates?: DreamDecisionPointCandidate[];
-  truncated?: boolean;
-}
-
-export interface DreamTracePainPoint {
-  key: string;
-  traceId: string;
-  traceIds: string[];
-  errorCode: string;
-  toolName: string | null;
-  spanKind: string;
-  spanName: string;
-  count: number;
-  avgDurationMs: number | null;
-  sampleMessage: string | null;
-  classification?: DreamPainPointClassification;
-  approvalWaitMs?: number | null;
-}
-
 export interface DreamAcpResearchItem {
   agentId: string;
   nodeId: string;
@@ -152,18 +86,6 @@ export interface DreamAcpLowPassItem {
   failedRuns: number;
   reworkCount: number;
   passRate: number;
-}
-
-export type DreamProposalCategory = "memory_or_prompt" | "agent_code_fix" | "acp_routing";
-
-export interface DreamEvolutionProposalDraft extends RootCause {
-  occurrences?: number;
-  title: string;
-  category: DreamProposalCategory;
-  summary: string;
-  rationale: string;
-  evidenceRefs: string[];
-  suggestedFiles: string[];
 }
 
 export interface DreamFeedbackSignal {
@@ -1137,7 +1059,7 @@ export class DreamingService {
   private readonly traceStore?: TraceStore;
   private readonly gateway?: KernelGateway;
   private readonly decisionPointStore?: DecisionPointStore;
-  private readonly agenticAuditor?: DreamingAuditAgent;
+  private readonly agenticAuditor?: DreamAuditor;
   private readonly repoRoot?: string;
   private readonly nowFn: () => Date;
   private readonly gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;

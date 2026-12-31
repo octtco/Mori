@@ -15,8 +15,11 @@ import type {
 import type { ContextContributor } from "../extensions/types.ts";
 import { INLINE_CARDS_PROMPT_SECTION, projectAssistantContentForHistory } from "../cards/inline_cards_service.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
-import { applyTurnContextEnvelope, estimateTokens, formatLocalTimestamp, formatUserMessageEnvelope, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
-import { readToolReplay, removeToolReplay } from "./tool_replay_store.ts";
+import { applyTurnContextEnvelope, formatUserMessageEnvelope } from "../model_wire/turn_envelope.ts";
+import { estimateTokens } from "../model_wire/token_estimation.ts";
+import { formatLocalTimestamp } from "../model_wire/time.ts";
+import { parseToolArguments, reserveToolCallId } from "../model_wire/tool_calls.ts";
+import { readToolReplay, removeToolReplay } from "../replay/tool_replay_store.ts";
 import type { ContextWorkingState } from "./segmented_context.ts";
 
 // --- Image Attachment Storage & Validation ---

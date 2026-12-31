@@ -1,12 +1,6 @@
-import type { DreamEvolutionProposalDraft } from "./dreaming_service.ts";
+import type { DreamEvolutionProposalDraft, RootCause } from "./dreaming_contracts.ts";
 
-export interface RootCause {
-  rootCauseKey?: string;
-  subsystem?: string;
-  failureClass?: string;
-  entrypoint?: string;
-  invariant?: string;
-}
+export type { RootCause };
 
 const normalize = (s: unknown) => typeof s === "string" ? s.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ") : "";
 
