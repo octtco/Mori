@@ -1183,7 +1183,13 @@ describe("Phase 2 — Unified Self-Evolution Pipeline, Strict Structured Review 
     ledger.resolveApproval(approval.id, "approved");
     db.updateSessionTaskSpec(receipt.workSessionId, JSON.stringify(invalidated));
     await expect(selfEvolution.applyApprovedProposal(pB2.id)).rejects.toThrow(/completed review attempt/);
-    expect(selfEvolution.getProposal(pB2.id)?.status).toBe("awaiting_approval");
+    expect(selfEvolution.getProposal(pB2.id)).toMatchObject({
+      status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "cross_review_invalid", retryable: false },
+    });
+    expect(db.listAuditEvents(50).some((ev) => ev.eventType === "evolution.apply_blocked" && ev.payload?.proposalId === pB2.id && ev.payload?.code === "cross_review_invalid" && ev.payload?.retryable === false)).toBe(true);
+    expect(new SelfEvolutionService({ dataDir, repoRoot: repo, db, ledger }).getProposal(pB2.id)).toMatchObject({
+      status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "cross_review_invalid", retryable: false },
+    });
     selfEvolution.rejectProposal(pB2.id, "cleanup B2", { actor: "user" });
     selfEvolution.rejectProposal(pReplay.id, "cleanup B1", { actor: "user" });
 

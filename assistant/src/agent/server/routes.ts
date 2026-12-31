@@ -444,6 +444,20 @@ function scrubWorkingStateForMatchTokens(
   return deps.segmentedContext.scrubWorkingStateByMatchText(null, tokens, reason);
 }
 
+function evolutionApplyPath(proposalId: string): string {
+  return `/api/evolution/proposals/${encodeURIComponent(proposalId)}/apply`;
+}
+
+function evolutionApplyBlockFields(proposalId: string, proposal: ReturnType<SelfEvolutionService["getProposal"]>): { proposal?: NonNullable<ReturnType<SelfEvolutionService["getProposal"]>>; applyBlock?: NonNullable<NonNullable<ReturnType<SelfEvolutionService["getProposal"]>>["applyBlock"]>; retryable?: boolean; applyPath?: string } {
+  const applyBlock = proposal?.applyBlock ?? null;
+  const retryable = proposal?.status === "apply_blocked" && applyBlock?.retryable === true;
+  return {
+    ...(proposal ? { proposal } : {}),
+    ...(applyBlock ? { applyBlock, retryable } : proposal?.status === "apply_blocked" ? { retryable: false } : {}),
+    ...(retryable ? { applyPath: evolutionApplyPath(proposalId) } : {}),
+  };
+}
+
 function resolveSelfEvolutionProposalId(
   pending: ApprovalRequestRecord,
   selfEvolution?: SelfEvolutionService,
@@ -2135,7 +2149,15 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       || pending.details?.kind === SELF_EVOLUTION_APPROVAL_KIND
       || pending.details?.selfEvolutionMerge === true;
     if ((pending.kind === "confirmation" || isSelfEvoApproval) && !pending.toolExecutionId) {
-      if (pending.status !== "pending") { finalizeApprovalTrace("error", { reason: `status_${pending.status}` }); return err(`审批卡状态为 ${pending.status}，无法重复批准。`, 409); }
+      if (pending.status !== "pending") {
+        finalizeApprovalTrace("error", { reason: `status_${pending.status}` });
+        const linked = evoProposalId && deps.selfEvolution ? deps.selfEvolution.getProposal(evoProposalId) : null;
+        if (evoProposalId && linked?.status === "apply_blocked") {
+          const blockFields = evolutionApplyBlockFields(evoProposalId, linked);
+          return json({ error: `审批卡状态为 ${pending.status}，无法重复批准。`, evolutionProposalId: evoProposalId, retryable: blockFields.retryable === true, ...blockFields }, 409);
+        }
+        return err(`审批卡状态为 ${pending.status}，无法重复批准。`, 409);
+      }
       const sess = deps.db.getSession(pending.sessionId);
       let staleReason: string | null = null;
       if (pending.expiresAt && Number.isFinite(Date.parse(pending.expiresAt)) && Date.now() > Date.parse(pending.expiresAt)) {
@@ -2178,9 +2200,17 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
             return json({ approval, proposal: appliedProposal, applied: didApply });
           } catch (applyErr) {
             const safeMsg = redactSecretString(applyErr instanceof Error ? applyErr.message : String(applyErr)).value;
+            const latestProposal = deps.selfEvolution.getProposal(evoProposalId);
+            const blockFields = evolutionApplyBlockFields(evoProposalId, latestProposal);
+            const retryable = blockFields.retryable === true;
             deps.runtime.emit({ type: "inbox.updated", approvalId: id });
-            finalizeApprovalTrace("error", { resolvedStatus: approval.status, evolutionProposalId: evoProposalId, applyError: safeMsg });
-            return json({ error: safeMsg, approval, evolutionProposalId: evoProposalId, applied: false }, 400);
+            finalizeApprovalTrace("error", {
+              resolvedStatus: approval.status, evolutionProposalId: evoProposalId, applied: false,
+              ...(latestProposal ? { proposalStatus: latestProposal.status } : {}),
+              ...(latestProposal?.applyBlock ? { applyBlockCode: latestProposal.applyBlock.code, retryable } : {}),
+              applyError: safeMsg,
+            });
+            return json({ error: safeMsg, approval, evolutionProposalId: evoProposalId, applied: false, retryable, ...blockFields }, 400);
           }
         }
         deps.runtime.emit({ type: "inbox.updated", approvalId: id });
@@ -2189,7 +2219,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           approval,
           evolutionProposalId: evoProposalId,
           applied: false,
-          applyPath: `/api/evolution/proposals/${encodeURIComponent(evoProposalId)}/apply`,
+          applyPath: evolutionApplyPath(evoProposalId),
         });
       }
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
@@ -3158,7 +3188,16 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (evoRetryM && m === "POST") {
     if (!deps.autoEvolutionRunner || !deps.selfEvolution) return err("Auto-evolution runner unavailable.", 503);
     const id = decodeURIComponent(evoRetryM[1]!);
-    if (!deps.selfEvolution.getProposal(id)) return err("Self-evolution proposal not found.", 404);
+    const existingProposal = deps.selfEvolution.getProposal(id);
+    if (!existingProposal) return err("Self-evolution proposal not found.", 404);
+    if (existingProposal.status === "apply_blocked") {
+      const blockFields = evolutionApplyBlockFields(id, existingProposal);
+      const retryable = blockFields.retryable === true;
+      const error = retryable
+        ? `Proposal '${id}' is already approved and blocked during apply; retry via '${evolutionApplyPath(id)}' instead of re-dispatching implementation.`
+        : `Proposal '${id}' is already approved but blocked during apply with a non-retryable failure (${existingProposal.applyBlock?.code ?? "unknown"}); manual intervention is required (inspect and reject or recreate the proposal instead of retrying via /apply).`;
+      return json({ started: false, skippedReason: "invalid_proposal_state", error, retryable, ...blockFields }, 400);
+    }
     const body = await readOptionalJsonObject(req);
     if (body.implementerAgentId !== undefined && (typeof body.implementerAgentId !== "string" || !body.implementerAgentId.trim())) {
       return err("`implementerAgentId` must be a non-empty string.", 400);
@@ -3257,11 +3296,18 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (b.approvalId !== undefined && (typeof b.approvalId !== "string" || !b.approvalId.trim())) {
         return err("`approvalId` must be a non-empty string.", 400);
       }
-      const proposal = await deps.selfEvolution.applyApprovedProposal(
-        id,
-        typeof b.approvalId === "string" ? b.approvalId.trim() : undefined,
-      );
-      return json({ proposal });
+      try {
+        const proposal = await deps.selfEvolution.applyApprovedProposal(
+          id,
+          typeof b.approvalId === "string" ? b.approvalId.trim() : undefined,
+        );
+        return json({ proposal });
+      } catch (applyErr) {
+        const safeMsg = redactSecretString(applyErr instanceof Error ? applyErr.message : String(applyErr)).value;
+        const latestProposal = deps.selfEvolution.getProposal(id);
+        const blockFields = evolutionApplyBlockFields(id, latestProposal);
+        return json({ error: safeMsg, applied: false, ...(latestProposal?.status === "apply_blocked" ? { retryable: blockFields.retryable === true } : {}), ...blockFields }, 400);
+      }
     }
     const b = await readOptionalJsonObject(req);
     if (b.reason !== undefined && typeof b.reason !== "string") {

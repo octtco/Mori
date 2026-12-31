@@ -8,7 +8,7 @@ import { describeWorkSessionNonCompletedReason } from "../src/agent/orchestratio
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "../src/agent/orchestration/evolution_reload.ts";
 import { AcpExecutor } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { createDefaultAcpAgentProfile, DEFAULT_ACP_TIMEOUT_SEC } from "../src/agent/orchestration/executors/acp_registry.ts";
-import { createSelfEvolutionTool } from "../src/agent/orchestration/self_evolution_service.ts";
+import { createSelfEvolutionTool, SelfEvolutionService } from "../src/agent/orchestration/self_evolution_service.ts";
 import type { DreamReport } from "../src/agent/orchestration/dreaming_service.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
@@ -88,6 +88,7 @@ function makeApp(repoRoot: string, options: {
   reviewerVerdict?: "approved" | "changes_requested";
   malformedReview?: boolean;
   postMergeHealthCheck?: (proposal: any) => Promise<{ ok: boolean; detail: string }>;
+  onImplement?: () => void;
 } = {}): BootstrappedAssistant<any> {
   const dataDir = tempDir("alcor-auto-evo-data-");
   const config = { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR };
@@ -101,6 +102,7 @@ function makeApp(repoRoot: string, options: {
     selfEvolutionPostMergeHealthCheck: options.postMergeHealthCheck,
     autoEvolutionSelectAgentPair: () => ({ implementerAgentId: "codex", reviewerAgentId: "claude_code" }),
     autoEvolutionImplementerRunner: async (_proposal, worktreePath) => {
+      options.onImplement?.();
       fs.writeFileSync(path.join(worktreePath, "assistant/src/agent/auto_generated.ts"), "export const generated = true;\n");
       git(worktreePath, ["add", "assistant/src/agent/auto_generated.ts"]);
       git(worktreePath, ["commit", "-m", "auto evolution change"]);
@@ -435,6 +437,219 @@ describe("Phase 2A production reload and post-merge health", () => {
     expect(applied.status).toBe("rolled_back");
     expect(app.db.getState("last_evolution_applied_reload_v1")).toBeNull();
     expect(fs.existsSync(path.join(repo, "assistant/src/agent/rollback.ts"))).toBe(false);
+  });
+
+  test("approval with applyNow=true persists apply_blocked on dirty main, returns applyPath, blocks /retry re-dispatch, and recovers via safe /apply", async () => {
+    const repo = createRepo();
+    let implementCalls = 0;
+    const app = makeApp(repo, { onImplement: () => { implementCalls += 1; } });
+    enableDirectRoster(app);
+    const session = app.db.getOrCreatePrimaryBotSession();
+    const deps = {
+      db: app.db,
+      toolGateway: app.toolGateway,
+      runtime: app.runtime,
+      workSessions: app.workSessions,
+      selfEvolution: app.selfEvolution,
+      autoEvolutionRunner: app.autoEvolutionRunner,
+      traceStore: app.traceStore,
+    } as any;
+
+    const started = app.autoEvolutionRunner.startDirectProposal({
+      title: "Approve applyNow dirty main recovery",
+      summary: "Persist apply_blocked and reuse applyPath",
+      rationale: "Trace recorded approved with dirty_main_working_tree",
+      sessionId: session.id,
+    });
+    expect(started.started).toBe(true);
+    await started.completion;
+    expect(implementCalls).toBe(1);
+
+    const awaiting = app.selfEvolution.getProposal(started.proposal!.id)!;
+    expect(awaiting.status).toBe("awaiting_approval");
+    const approvalId = awaiting.approvalId!;
+    const expectedApplyPath = `/api/evolution/proposals/${encodeURIComponent(awaiting.id)}/apply`;
+
+    // Dirty a tracked file in main repo before approving with applyNow=true.
+    fs.writeFileSync(path.join(repo, "assistant/src/agent/placeholder.ts"), "export const placeholder = false;\n");
+
+    const approveUrl = `http://localhost/api/approvals/${encodeURIComponent(approvalId)}/resolve`;
+    const approveRes = await handleApiRequest(
+      new Request(approveUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "approve", applyNow: true }),
+      }),
+      new URL(approveUrl),
+      deps,
+    );
+    expect(approveRes.status).toBe(400);
+    const approveBody = await approveRes.json() as any;
+    expect(approveBody.approval.status).toBe("approved");
+    expect(approveBody.applied).toBe(false);
+    expect(approveBody.retryable).toBe(true);
+    expect(approveBody.applyPath).toBe(expectedApplyPath);
+    expect(approveBody.applyBlock).toMatchObject({ code: "dirty_main_working_tree", retryable: true });
+    expect(approveBody.proposal).toMatchObject({
+      id: awaiting.id,
+      status: "apply_blocked",
+      requiresManualIntervention: true,
+      applyBlock: { code: "dirty_main_working_tree", retryable: true },
+    });
+
+    // Listing by status=apply_blocked surfaces the persisted proposal.
+    const listUrl = "http://localhost/api/evolution/proposals?status=apply_blocked";
+    const listRes = await handleApiRequest(new Request(listUrl, { method: "GET" }), new URL(listUrl), deps);
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json() as any;
+    expect(listBody.proposals.map((p: any) => p.id)).toContain(awaiting.id);
+
+    // Duplicate approve returns 409 and still exposes recovery applyPath without re-approving.
+    const dupRes = await handleApiRequest(
+      new Request(approveUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "approve", applyNow: true }),
+      }),
+      new URL(approveUrl),
+      deps,
+    );
+    expect(dupRes.status).toBe(409);
+    const dupBody = await dupRes.json() as any;
+    expect(dupBody.applyPath).toBe(expectedApplyPath);
+    expect(dupBody.proposal.status).toBe("apply_blocked");
+
+    // Calling /retry must NOT re-dispatch an implementation task and points back to applyPath.
+    const retryUrl = `http://localhost/api/evolution/proposals/${encodeURIComponent(awaiting.id)}/retry`;
+    const retryRes = await handleApiRequest(new Request(retryUrl, { method: "POST" }), new URL(retryUrl), deps);
+    expect(retryRes.status).toBe(400);
+    const retryBody = await retryRes.json() as any;
+    expect(retryBody).toMatchObject({
+      started: false,
+      skippedReason: "invalid_proposal_state",
+      retryable: true,
+      applyPath: expectedApplyPath,
+    });
+    expect(implementCalls).toBe(1);
+
+    // Retrying applyPath while main is still dirty stays apply_blocked and returns structured block info.
+    const applyUrl = `http://localhost${expectedApplyPath}`;
+    const stillDirtyRes = await handleApiRequest(new Request(applyUrl, { method: "POST" }), new URL(applyUrl), deps);
+    expect(stillDirtyRes.status).toBe(400);
+    const stillDirtyBody = await stillDirtyRes.json() as any;
+    expect(stillDirtyBody).toMatchObject({
+      applied: false,
+      retryable: true,
+      applyPath: expectedApplyPath,
+      applyBlock: { code: "dirty_main_working_tree", retryable: true },
+    });
+
+    // Clean main working tree and retry via applyPath -> succeeds without re-running implementer!
+    git(repo, ["checkout", "--", "assistant/src/agent/placeholder.ts"]);
+    const recoveredRes = await handleApiRequest(new Request(applyUrl, { method: "POST" }), new URL(applyUrl), deps);
+    expect(recoveredRes.status).toBe(200);
+    const recoveredBody = await recoveredRes.json() as any;
+    expect(recoveredBody.proposal).toMatchObject({
+      id: awaiting.id,
+      status: "applied",
+      applyBlock: null,
+      failureReason: null,
+      requiresManualIntervention: false,
+    });
+    expect(fs.existsSync(path.join(repo, "assistant/src/agent/auto_generated.ts"))).toBe(true);
+    expect(implementCalls).toBe(1);
+  });
+
+  test("F1/F2/F5 routes: first applyNow gate failure persists non-retryable apply_blocked across restart, blocks /apply & /retry, and redacts dynamic secrets", async () => {
+    const postApi = (url: string, deps: any, body?: unknown) => handleApiRequest(
+      new Request(url, { method: "POST", ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}) }),
+      new URL(url), deps,
+    );
+    const makeDeps = (app: BootstrappedAssistant<any>, selfEvolution = app.selfEvolution) => ({
+      db: app.db, toolGateway: app.toolGateway, runtime: app.runtime, workSessions: app.workSessions,
+      selfEvolution, autoEvolutionRunner: app.autoEvolutionRunner, traceStore: app.traceStore,
+    }) as any;
+
+    // 1. F1 + F2 on routes: first applyNow=true cross-review gate failure persists non-retryable apply_blocked across restart.
+    const repo1 = createRepo();
+    const app1 = makeApp(repo1);
+    enableDirectRoster(app1);
+    const deps1 = makeDeps(app1);
+    const started1 = app1.autoEvolutionRunner.startDirectProposal({
+      title: "Route F1/F2 applyNow block", summary: "Invalidate review before first applyNow", rationale: "F1/F2 route regression",
+      sessionId: app1.db.getOrCreatePrimaryBotSession().id,
+    });
+    await started1.completion;
+    const awaiting1 = app1.selfEvolution.getProposal(started1.proposal!.id)!;
+    const headBefore1 = git(repo1, ["rev-parse", "HEAD"]);
+    const revSessId = awaiting1.crossReview!.workSessionId!;
+    const tampered = JSON.parse(app1.db.getSession(revSessId)!.taskSpecJson!);
+    tampered.lastFinalMessageText = JSON.stringify({ version: 1, summary: "bad", findings: [{ id: "B1", severity: "blocker", file: "x.ts", issue: "bad", evidence: "x" }] });
+    app1.db.updateSessionTaskSpec(revSessId, JSON.stringify(tampered));
+
+    const approveUrl1 = `http://localhost/api/approvals/${encodeURIComponent(awaiting1.approvalId!)}/resolve`;
+    const approveRes1 = await postApi(approveUrl1, deps1, { action: "approve", applyNow: true });
+    expect(approveRes1.status).toBe(400);
+    const approveBody1 = await approveRes1.json() as any;
+    expect(approveBody1).toMatchObject({
+      approval: { status: "approved" }, applied: false, retryable: false,
+      applyBlock: { code: "cross_review_invalid", retryable: false },
+      proposal: { status: "apply_blocked", requiresManualIntervention: true, applyBlock: { code: "cross_review_invalid", retryable: false } },
+    });
+    expect(approveBody1.applyPath).toBeUndefined();
+
+    const dupRes1 = await postApi(approveUrl1, deps1, { action: "approve", applyNow: true });
+    expect(dupRes1.status).toBe(409);
+    const dupBody1 = await dupRes1.json() as any;
+    expect(dupBody1.retryable).toBe(false);
+    expect(dupBody1.applyPath).toBeUndefined();
+
+    const retryRes1 = await postApi(`http://localhost/api/evolution/proposals/${encodeURIComponent(awaiting1.id)}/retry`, deps1);
+    expect(retryRes1.status).toBe(400);
+    const retryBody1 = await retryRes1.json() as any;
+    expect(retryBody1).toMatchObject({ started: false, skippedReason: "invalid_proposal_state", retryable: false });
+    expect(retryBody1.applyPath).toBeUndefined();
+    expect(String(retryBody1.error)).toMatch(/manual intervention/i);
+    expect(String(retryBody1.error)).not.toMatch(/retry via '\/api\/evolution\/proposals\//i);
+
+    const applyUrl1 = `http://localhost/api/evolution/proposals/${encodeURIComponent(awaiting1.id)}/apply`;
+    const directRes1 = await postApi(applyUrl1, deps1);
+    expect(directRes1.status).toBe(400);
+    const directBody1 = await directRes1.json() as any;
+    expect(directBody1).toMatchObject({ applied: false, retryable: false, applyBlock: { code: "cross_review_invalid", retryable: false } });
+    expect(directBody1.applyPath).toBeUndefined();
+    expect(git(repo1, ["rev-parse", "HEAD"])).toBe(headBefore1);
+
+    const reloaded1 = new SelfEvolutionService({ dataDir: app1.config.dataDir, repoRoot: repo1, db: app1.db, ledger: app1.toolGateway.ledger });
+    expect(reloaded1.getProposal(awaiting1.id)).toMatchObject({ status: "apply_blocked", applyBlock: { code: "cross_review_invalid", retryable: false } });
+    const reloadedRes1 = await postApi(applyUrl1, makeDeps(app1, reloaded1));
+    expect(reloadedRes1.status).toBe(400);
+    expect((await reloadedRes1.json() as any).retryable).toBe(false);
+
+    // 2. F5 on routes: dynamic secret in Git merge stderr is redacted across HTTP response and audit events.
+    const canary = "route-dyn-canary-secret-441209";
+    const repo2 = createRepo();
+    const app2 = makeApp(repo2);
+    enableDirectRoster(app2);
+    (app2.selfEvolution as any).getDynamicSecrets = () => [canary];
+    const started2 = app2.autoEvolutionRunner.startDirectProposal({
+      title: "Route F5 dynamic secret", summary: "Verify HTTP and audit redaction", rationale: "F5 route regression",
+      sessionId: app2.db.getOrCreatePrimaryBotSession().id,
+    });
+    await started2.completion;
+    const awaiting2 = app2.selfEvolution.getProposal(started2.proposal!.id)!;
+    fs.writeFileSync(path.join(repo2, ".git/hooks/pre-merge-commit"), `#!/bin/sh\necho "fatal: leaked ${canary}" >&2\nexit 1\n`, { mode: 0o755 });
+    const approveRes2 = await postApi(`http://localhost/api/approvals/${encodeURIComponent(awaiting2.approvalId!)}/resolve`, makeDeps(app2), { action: "approve", applyNow: true });
+    expect(approveRes2.status).toBe(400);
+    const bodyText2 = await approveRes2.text();
+    expect(bodyText2).toContain("[REDACTED:LIVE_SECRET]");
+    expect(bodyText2).not.toContain(canary);
+    const audits2 = app2.db.listAuditEvents(50);
+    for (const type of ["evolution.merge_failed", "evolution.apply_blocked"]) {
+      const ev = audits2.find((item) => item.eventType === type);
+      expect(ev).toBeTruthy();
+      expect(JSON.stringify(ev)).not.toContain(canary);
+    }
   });
 
   test("default ACP timeout is 1800s and non-completed evolution sessions surface underlying failure reasons", () => {

@@ -26,6 +26,7 @@ export const SELF_EVOLUTION_STATUSES = [
   "verifying",
   "reviewing",
   "awaiting_approval",
+  "apply_blocked",
   "needs_attention",
   "merging",
   "applied",
@@ -36,6 +37,22 @@ export const SELF_EVOLUTION_STATUSES = [
 ] as const;
 
 export type SelfEvolutionStatus = (typeof SELF_EVOLUTION_STATUSES)[number];
+
+export const SELF_EVOLUTION_APPLY_BLOCK_CODES = [
+  "dirty_main_working_tree", "main_repo_status_failed", "main_head_read_failed", "git_merge_failed", "git_merge_cleanup_failed",
+  "evolution_branch_missing", "evolution_worktree_missing", "toctou_worktree_head_mismatch", "toctou_dirty_worktree",
+  "toctou_binding_hash_mismatch", "toctou_commit_drift", "pre_merge_path_fence_blocked",
+  "cross_review_invalid", "verify_gate_invalid", "metadata_missing", "approval_invalid",
+] as const;
+
+export type SelfEvolutionApplyBlockCode = (typeof SELF_EVOLUTION_APPLY_BLOCK_CODES)[number];
+
+export interface SelfEvolutionApplyBlock {
+  code: SelfEvolutionApplyBlockCode;
+  reason: string;
+  retryable: boolean;
+  blockedAt: string;
+}
 
 export type SelfEvolutionAttentionCode =
   | "diff_budget_exceeded"
@@ -194,6 +211,7 @@ export interface SelfEvolutionProposal {
   mergedCommitSha: string | null;
   rollbackReason: string | null;
   rollbackBlockedReason: string | null;
+  applyBlock?: SelfEvolutionApplyBlock | null;
   requiresManualIntervention: boolean;
   attentionCode?: SelfEvolutionAttentionCode | null;
   attentionReason?: string | null;
@@ -276,10 +294,20 @@ function clearManualIntervention(proposal: SelfEvolutionProposal): boolean {
   return changed;
 }
 
+function normalizeApplyBlock(raw: unknown): SelfEvolutionApplyBlock | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const c = raw as Partial<SelfEvolutionApplyBlock>;
+  if (typeof c.code !== "string" || !(SELF_EVOLUTION_APPLY_BLOCK_CODES as readonly string[]).includes(c.code)
+    || typeof c.reason !== "string" || !c.reason.trim() || typeof c.retryable !== "boolean"
+    || typeof c.blockedAt !== "string" || !c.blockedAt.trim()) return null;
+  return { code: c.code as SelfEvolutionApplyBlockCode, reason: c.reason, retryable: c.retryable, blockedAt: c.blockedAt };
+}
+
 function cloneProposal(p: SelfEvolutionProposal): SelfEvolutionProposal {
   return {
     ...p,
     ...(p.diffBudget && { diffBudget: structuredClone(p.diffBudget) }),
+    applyBlock: p.applyBlock ? { ...p.applyBlock } : null,
     evidenceRefs: [...p.evidenceRefs],
     targetFiles: [...p.targetFiles],
     changedFiles: [...p.changedFiles],
@@ -537,19 +565,29 @@ export function validateEvolutionPatchPaths(paths: readonly string[]): PathFence
 
 // --- Git & Worktree Inspection Helpers ---
 
-function runGitText(cwd: string, args: string[], extraEnv?: Record<string, string>): { ok: boolean; status: number; stdout: string; stderr: string } {
-  const res = spawnSync("git", args, {
-    cwd,
-    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
-    encoding: "utf8",
-    maxBuffer: GIT_MAX_BUFFER,
-  });
+function runGitText(cwd: string, args: string[], extraEnv?: Record<string, string>) {
+  const res = spawnSync("git", args, { cwd, env: extraEnv ? { ...process.env, ...extraEnv } : process.env, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER });
+  const exitCode = typeof res.status === "number" ? res.status : null;
+  const signal = res.signal ?? null;
+  const spawnError = res.error ? res.error.message : null;
   return {
-    ok: res.status === 0 && !res.error,
-    status: res.status ?? (res.error ? 1 : 0),
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? (res.error ? res.error.message : ""),
+    ok: exitCode === 0 && !spawnError && !signal,
+    status: exitCode ?? (spawnError || signal ? 1 : 0),
+    exitCode, signal, spawnError, stdout: res.stdout ?? "",
+    stderr: res.stderr || spawnError || (signal ? `git terminated by signal ${signal}` : ""),
   };
+}
+
+type MergeHeadCheck = { state: "present"; sha: string } | { state: "absent" } | { state: "error"; detail: string };
+
+function inspectMergeHead(cwd: string): MergeHeadCheck {
+  const res = runGitText(cwd, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+  if (res.ok) {
+    const sha = res.stdout.trim();
+    return GIT_SHA_RE.test(sha) ? { state: "present", sha } : { state: "error", detail: `invalid MERGE_HEAD output '${sha}'` };
+  }
+  if (!res.spawnError && !res.signal && res.exitCode === 1 && !res.stdout.trim() && !res.stderr.trim()) return { state: "absent" };
+  return { state: "error", detail: res.stderr.trim() || res.stdout.trim() || res.spawnError || (res.signal ? `signal ${res.signal}` : `exit status ${res.exitCode ?? res.status}`) };
 }
 
 function runGitBuffer(cwd: string, args: string[]): { ok: boolean; status: number; stdout: Buffer; stderr: string } {
@@ -920,6 +958,10 @@ export class SelfEvolutionService {
     }
   }
 
+  private redactText(raw: string): string {
+    return redactSecretString(raw, this.readDynamicSecrets()).value;
+  }
+
   private nowIso(): string {
     return this.now().toISOString();
   }
@@ -937,6 +979,10 @@ export class SelfEvolutionService {
         }
         const cloned = cloneProposal(item);
         cloned.rollbackBlockedReason = typeof cloned.rollbackBlockedReason === "string" ? cloned.rollbackBlockedReason : null;
+        cloned.applyBlock = normalizeApplyBlock(cloned.applyBlock);
+        if (cloned.applyBlock) {
+          cloned.applyBlock.reason = redactSecretString(cloned.applyBlock.reason, this.readDynamicSecrets()).value;
+        }
         if (cloned.status === "rejected" || cloned.status === "applied" || cloned.status === "rolled_back") {
           if (clearManualIntervention(cloned)) repaired = true;
         } else {
@@ -1082,7 +1128,7 @@ export class SelfEvolutionService {
 
   public mergeOpenEvidence(key: string, refs: readonly string[]): SelfEvolutionProposal | undefined {
     for (const p of this.proposals.values()) {
-      if (!["draft", "implementing", "verifying", "reviewing", "awaiting_approval", "needs_attention", "merging"].includes(p.status)
+      if (!["draft", "implementing", "verifying", "reviewing", "awaiting_approval", "apply_blocked", "needs_attention", "merging"].includes(p.status)
         || rootCauseKey(p) !== key) continue;
       const merged = [...new Set([...p.evidenceRefs, ...refs])];
       if (merged.length !== p.evidenceRefs.length) {
@@ -1191,6 +1237,7 @@ export class SelfEvolutionService {
       mergedCommitSha: null,
       rollbackReason: null,
       rollbackBlockedReason: null,
+      applyBlock: null,
       requiresManualIntervention: false,
       rejectionReason: null,
       failureReason: null,
@@ -2114,149 +2161,210 @@ export class SelfEvolutionService {
     }
 
     const proposal = this.requireProposal(proposalId);
-    if (proposal.status !== "awaiting_approval") {
-      throw new Error(`Cannot apply proposal '${proposalId}' in status '${proposal.status}' (must be 'awaiting_approval').`);
+    if (proposal.status !== "awaiting_approval" && proposal.status !== "apply_blocked") {
+      throw new Error(`Cannot apply proposal '${proposalId}' in status '${proposal.status}' (must be 'awaiting_approval' or 'apply_blocked').`);
     }
-    if (!proposal.verifyPassed || !proposal.pathFencePassed || proposal.pathFenceViolations.length > 0) {
-      throw new Error(`Proposal '${proposalId}' has not completed verification and path fence gates.`);
-    }
-    this.assertMergeReadyCrossReview(proposal, "apply");
-    const implementerAgentId = proposal.implementerAgentId?.trim() ?? "";
-    const reviewerAgentId = proposal.crossReview!.reviewerAgentId?.trim() ?? "";
-    if (
-      !implementerAgentId
-      || !reviewerAgentId
-      || implementerAgentId.toLowerCase() === reviewerAgentId.toLowerCase()
-      || proposal.crossReview!.allowSameAgentFallback
-    ) {
-      throw new Error(
-        `Proposal '${proposalId}' failed independent cross-model review verification before apply (implementer='${implementerAgentId}', reviewer='${reviewerAgentId}').`,
-      );
-    }
-    if (!proposal.baseCommitSha || !proposal.headSha || !proposal.patchSha256 || !proposal.branchName) {
-      throw new Error(`Proposal '${proposalId}' is missing required commit or patch hash metadata.`);
+    const wasApplyBlocked = proposal.status === "apply_blocked";
+    let auditedApprovalId: string | null = proposal.approvalId;
+    const blockApply = (
+      code: SelfEvolutionApplyBlockCode,
+      reason: string,
+      retryable: boolean,
+      extraAudit?: Record<string, unknown>,
+    ): Error => {
+      const now = this.nowIso();
+      const safeReason = this.redactText(reason);
+      proposal.status = "apply_blocked";
+      proposal.applyBlock = { code, reason: safeReason, retryable, blockedAt: now };
+      proposal.failureReason = safeReason;
+      proposal.requiresManualIntervention = true;
+      proposal.updatedAt = now;
+      this.saveProposals();
+      this.emitAudit("evolution.apply_blocked", {
+        proposalId: proposal.id, approvalId: auditedApprovalId, code, reason: safeReason, retryable, ...(extraAudit ?? {}),
+      }, proposal.sessionId, "system");
+      return new Error(safeReason);
+    };
+
+    const explicitApprovalId = (typeof approvalId === "string" && approvalId.trim()) ? approvalId.trim() : null;
+    if (proposal.approvalId && explicitApprovalId && explicitApprovalId !== proposal.approvalId) {
+      throw new Error(`Approval '${explicitApprovalId}' does not match proposal '${proposalId}' linked approval '${proposal.approvalId}'.`);
     }
 
-    const effectiveApprovalId = (typeof approvalId === "string" && approvalId.trim()) ? approvalId.trim() : proposal.approvalId;
-    if (!effectiveApprovalId) {
-      throw new Error(`Proposal '${proposalId}' has no linked Inbox approvalId.`);
+    if (wasApplyBlocked) {
+      const validBlock = normalizeApplyBlock(proposal.applyBlock);
+      if (!validBlock || validBlock.retryable !== true) {
+        const blockDetail = validBlock
+          ? `${validBlock.code}: ${validBlock.reason}`
+          : (proposal.failureReason ?? "missing valid retryable applyBlock record");
+        throw new Error(this.redactText(
+          `Cannot retry apply for proposal '${proposalId}': proposal is blocked with a non-retryable apply failure (${blockDetail}). Manual intervention is required; inspect and reject or recreate the proposal instead of calling /apply.`,
+        ));
+      }
     }
-    if (proposal.approvalId && effectiveApprovalId !== proposal.approvalId) {
-      throw new Error(`Approval '${effectiveApprovalId}' does not match proposal '${proposalId}' linked approval '${proposal.approvalId}'.`);
+
+    // Confirm linked Inbox approval is valid and approved before running post-approval apply gates.
+    const failApprovalGate = (message: string): Error => (
+      wasApplyBlocked ? blockApply("approval_invalid", message, false) : new Error(message)
+    );
+    const effectiveApprovalId = explicitApprovalId ?? proposal.approvalId;
+    if (!effectiveApprovalId) {
+      throw failApprovalGate(`Proposal '${proposalId}' has no linked Inbox approvalId.`);
     }
 
     const approval = this.ledger.getApproval(effectiveApprovalId);
     if (!approval) {
-      throw new Error(`Linked Inbox approval not found: ${effectiveApprovalId}`);
+      throw failApprovalGate(`Linked Inbox approval not found: ${effectiveApprovalId}`);
     }
     const isSelfEvoApproval = approval.details?.selfEvolutionMerge === true
       || approval.details?.approvalKind === SELF_EVOLUTION_APPROVAL_KIND
       || (approval.kind as string) === SELF_EVOLUTION_APPROVAL_KIND;
     if (!isSelfEvoApproval || approval.details?.proposalId !== proposal.id) {
-      throw new Error(`Approval '${effectiveApprovalId}' is not bound to self-evolution proposal '${proposal.id}'.`);
+      throw failApprovalGate(`Approval '${effectiveApprovalId}' is not bound to self-evolution proposal '${proposal.id}'.`);
     }
     if (approval.status !== "approved") {
-      throw new Error(`Proposal '${proposalId}' cannot be applied because approval '${effectiveApprovalId}' status is '${approval.status}' (expected 'approved').`);
+      throw failApprovalGate(
+        `Proposal '${proposalId}' cannot be applied because approval '${effectiveApprovalId}' status is '${approval.status}' (expected 'approved').`,
+      );
+    }
+    auditedApprovalId = effectiveApprovalId;
+
+    // Approval is confirmed; any post-approval gate failure uniformly persists non-retryable apply_blocked.
+    if (!proposal.verifyPassed || !proposal.pathFencePassed || proposal.pathFenceViolations.length > 0) {
+      throw blockApply("verify_gate_invalid", `Proposal '${proposalId}' has not completed verification and path fence gates.`, false);
+    }
+    try {
+      this.assertMergeReadyCrossReview(proposal, "apply");
+    } catch (reviewErr) {
+      throw blockApply("cross_review_invalid", reviewErr instanceof Error ? reviewErr.message : String(reviewErr), false);
+    }
+    const implementerAgentId = proposal.implementerAgentId?.trim() ?? "";
+    const reviewerAgentId = proposal.crossReview!.reviewerAgentId?.trim() ?? "";
+    if (!implementerAgentId || !reviewerAgentId || implementerAgentId.toLowerCase() === reviewerAgentId.toLowerCase() || proposal.crossReview!.allowSameAgentFallback) {
+      throw blockApply(
+        "cross_review_invalid",
+        `Proposal '${proposalId}' failed independent cross-model review verification before apply (implementer='${implementerAgentId}', reviewer='${reviewerAgentId}').`,
+        false,
+      );
+    }
+    if (!proposal.baseCommitSha || !proposal.headSha || !proposal.patchSha256 || !proposal.branchName) {
+      throw blockApply("metadata_missing", `Proposal '${proposalId}' is missing required commit or patch hash metadata.`, false);
     }
 
     // TOCTOU anti-swap defense: recompute live branch tip & patchSha256 and compare against approved bindingHash.
     const liveBranchRes = runGitText(this.repoRoot, ["rev-parse", "--verify", `refs/heads/${proposal.branchName}`]);
-    if (!liveBranchRes.ok) {
-      throw new Error(`Evolution branch '${proposal.branchName}' no longer exists; refusing to apply.`);
-    }
+    if (!liveBranchRes.ok) throw blockApply("evolution_branch_missing", `Evolution branch '${proposal.branchName}' no longer exists; refusing to apply.`, false);
     const currentHeadSha = liveBranchRes.stdout.trim();
-    if (!GIT_SHA_RE.test(currentHeadSha)) {
-      throw new Error(`Invalid evolution branch tip SHA: '${currentHeadSha}'`);
+    if (!GIT_SHA_RE.test(currentHeadSha)) throw blockApply("evolution_branch_missing", `Invalid evolution branch tip SHA: '${currentHeadSha}'`, false);
+
+    // Require the managed isolated worktree to exist and be inspectable so HEAD, dirty, and symlink checks are never skipped.
+    const worktreePath = proposal.worktreePath;
+    if (!worktreePath || !this.isManagedWorktreePath(worktreePath)) {
+      throw blockApply("evolution_worktree_missing", `Evolution worktree path is missing or outside managed worktrees directory for proposal '${proposal.id}'.`, false);
+    }
+    let worktreeRealPath: string;
+    try {
+      const wtStat = fs.lstatSync(worktreePath);
+      if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) throw new Error("worktree path is not a regular directory");
+      worktreeRealPath = fs.realpathSync(worktreePath);
+      if (!worktreeRealPath.startsWith(`${fs.realpathSync(this.worktreesDir)}${path.sep}`)) throw new Error("worktree escapes managed worktrees directory");
+    } catch (wtErr) {
+      throw blockApply("evolution_worktree_missing", `Evolution worktree '${worktreePath}' is missing or inaccessible (${wtErr instanceof Error ? wtErr.message : String(wtErr)}).`, false);
+    }
+    const wtTopRes = runGitText(worktreePath, ["rev-parse", "--show-toplevel"]);
+    let wtTopReal: string | null = null;
+    try { if (wtTopRes.ok && wtTopRes.stdout.trim()) wtTopReal = fs.realpathSync(wtTopRes.stdout.trim()); } catch { wtTopReal = null; }
+    if (!wtTopRes.ok || wtTopReal !== worktreeRealPath) {
+      throw blockApply("evolution_worktree_missing", `Evolution worktree '${worktreePath}' is not an inspectable git worktree root.`, false);
     }
 
-    if (proposal.worktreePath && fs.existsSync(proposal.worktreePath)) {
-      const wtHeadRes = runGitText(proposal.worktreePath, ["rev-parse", "--verify", "HEAD"]);
-      const wtStatusRes = runGitText(proposal.worktreePath, ["status", "--porcelain=v1", "-uall"]);
-      if (!wtHeadRes.ok || wtHeadRes.stdout.trim() !== currentHeadSha) {
-        this.emitAudit("evolution.toctou_blocked", {
-          proposalId: proposal.id,
-          approvalId: effectiveApprovalId,
-          reason: "worktree_head_mismatch",
-          expectedHeadSha: proposal.headSha,
-          branchHeadSha: currentHeadSha,
-        }, proposal.sessionId, "system");
-        throw new Error("TOCTOU guard: evolution worktree HEAD does not match branch tip (bindingHash integrity compromised).");
-      }
-      if (!wtStatusRes.ok || wtStatusRes.stdout.trim().length > 0) {
-        this.emitAudit("evolution.toctou_blocked", {
-          proposalId: proposal.id,
-          approvalId: effectiveApprovalId,
-          reason: "dirty_worktree_post_approval",
-        }, proposal.sessionId, "system");
-        throw new Error("TOCTOU guard: evolution worktree contains uncommitted files after approval (bindingHash integrity compromised).");
-      }
+    const wtHeadRes = runGitText(worktreePath, ["rev-parse", "--verify", "HEAD"]);
+    const wtStatusRes = runGitText(worktreePath, ["status", "--porcelain=v1", "-uall"]);
+    if (!wtHeadRes.ok || wtHeadRes.stdout.trim() !== currentHeadSha) {
+      this.emitAudit("evolution.toctou_blocked", {
+        proposalId: proposal.id, approvalId: effectiveApprovalId, reason: "worktree_head_mismatch",
+        expectedHeadSha: proposal.headSha, branchHeadSha: currentHeadSha,
+      }, proposal.sessionId, "system");
+      throw blockApply("toctou_worktree_head_mismatch", "TOCTOU guard: evolution worktree HEAD does not match branch tip (bindingHash integrity compromised).", false);
+    }
+    if (!wtStatusRes.ok || wtStatusRes.stdout.trim().length > 0) {
+      this.emitAudit("evolution.toctou_blocked", {
+        proposalId: proposal.id, approvalId: effectiveApprovalId, reason: "dirty_worktree_post_approval",
+      }, proposal.sessionId, "system");
+      throw blockApply("toctou_dirty_worktree", "TOCTOU guard: evolution worktree contains uncommitted files after approval (bindingHash integrity compromised).", false);
     }
 
-    const currentPatchSha256 = computePatchSha256(this.repoRoot, proposal.baseCommitSha, currentHeadSha);
+    let currentPatchSha256: string;
+    try {
+      currentPatchSha256 = computePatchSha256(this.repoRoot, proposal.baseCommitSha, currentHeadSha);
+    } catch (diffErr) {
+      throw blockApply("toctou_binding_hash_mismatch", diffErr instanceof Error ? diffErr.message : String(diffErr), false);
+    }
     if (approval.bindingHash !== currentPatchSha256 || proposal.patchSha256 !== currentPatchSha256) {
       this.emitAudit("evolution.toctou_blocked", {
-        proposalId: proposal.id,
-        approvalId: effectiveApprovalId,
-        approvedBindingHash: approval.bindingHash,
-        recordedPatchSha256: proposal.patchSha256,
-        currentPatchSha256,
-        recordedHeadSha: proposal.headSha,
-        currentHeadSha,
+        proposalId: proposal.id, approvalId: effectiveApprovalId, approvedBindingHash: approval.bindingHash,
+        recordedPatchSha256: proposal.patchSha256, currentPatchSha256, recordedHeadSha: proposal.headSha, currentHeadSha,
       }, proposal.sessionId, "system");
-      throw new Error(
+      throw blockApply(
+        "toctou_binding_hash_mismatch",
         `TOCTOU bindingHash mismatch: approved bindingHash '${approval.bindingHash}' does not match current commit patchSha256 '${currentPatchSha256}'. Refusing to merge.`,
+        false,
       );
     }
 
     if (currentHeadSha !== proposal.headSha) {
       this.emitAudit("evolution.toctou_blocked", {
-        proposalId: proposal.id,
-        approvalId: effectiveApprovalId,
-        recordedHeadSha: proposal.headSha,
-        currentHeadSha,
+        proposalId: proposal.id, approvalId: effectiveApprovalId, recordedHeadSha: proposal.headSha, currentHeadSha,
       }, proposal.sessionId, "system");
-      throw new Error(
+      throw blockApply(
+        "toctou_commit_drift",
         `TOCTOU commit drift: approved headSha '${proposal.headSha}' does not match current branch tip '${currentHeadSha}'. Refusing to merge.`,
+        false,
       );
     }
 
     // Re-validate red-line path fence + git modes on exact commit diff BEFORE merging.
     const commitFilesRes = runGitText(this.repoRoot, ["diff", "-z", "--name-only", "--no-renames", `${proposal.baseCommitSha}..${currentHeadSha}`]);
     if (!commitFilesRes.ok) {
-      throw new Error(`Failed to inspect exact commit diff before merge: ${commitFilesRes.stderr.trim()}`);
+      throw blockApply("pre_merge_path_fence_blocked", `Failed to inspect exact commit diff before merge: ${commitFilesRes.stderr.trim()}`, false);
     }
     const commitFiles = parseNulSeparatedPaths(commitFilesRes.stdout);
     const fence = validateEvolutionPatchPaths(commitFiles);
     const modeViolations = inspectGitDiffModeViolations(this.repoRoot, [`${proposal.baseCommitSha}..${currentHeadSha}`]);
-    const wtSymlinkViolations = proposal.worktreePath && fs.existsSync(proposal.worktreePath)
-      ? inspectWorktreeSymlinkViolations(proposal.worktreePath, commitFiles)
-      : [];
-    const combinedViolations = deduplicateViolations([...fence.violations, ...modeViolations, ...wtSymlinkViolations]);
+    const wtSymlinkViolations = inspectWorktreeSymlinkViolations(worktreePath, commitFiles);
+    const combinedViolations = deduplicateViolations([...fence.violations, ...modeViolations, ...wtSymlinkViolations])
+      .map((v) => ({ ...v, reason: this.redactText(v.reason) }));
 
     if (commitFiles.length === 0 || combinedViolations.length > 0) {
       this.emitAudit("evolution.path_fence_blocked", {
-        proposalId: proposal.id,
-        stage: "pre_merge",
-        violations: combinedViolations,
+        proposalId: proposal.id, stage: "pre_merge", violations: combinedViolations,
       }, proposal.sessionId, "system");
-      throw new Error(
+      throw blockApply(
+        "pre_merge_path_fence_blocked",
         `Pre-merge red-line path fence rejected commit ${currentHeadSha}: ${combinedViolations.map((v) => `${v.rawPath} (${v.code})`).join(", ") || "empty diff"}`,
+        false,
       );
     }
 
     // Refuse to merge if main repoRoot has uncommitted tracked changes (or ongoing merge/rebase) without mutating repo.
     const mainStatusRes = runGitText(this.repoRoot, ["status", "--porcelain", "--untracked-files=no"]);
     if (!mainStatusRes.ok) {
-      throw new Error(`Failed to check main repository status: ${mainStatusRes.stderr.trim()}`);
+      throw blockApply("main_repo_status_failed", `Failed to check main repository status: ${mainStatusRes.stderr.trim()}`, true);
     }
-    const mergeHeadCheck = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
-    if (mainStatusRes.stdout.trim().length > 0 || mergeHeadCheck.ok) {
-      throw new Error("dirty_main_working_tree: Main repository has uncommitted tracked changes or an unfinished merge; refusing to merge without mutating repo.");
+    const mergeHeadCheck = inspectMergeHead(this.repoRoot);
+    if (mergeHeadCheck.state === "error") throw blockApply("main_repo_status_failed", `Failed to inspect main repository MERGE_HEAD: ${mergeHeadCheck.detail}`, true, { mergeHeadCheckFailed: true });
+    if (mainStatusRes.stdout.trim().length > 0 || mergeHeadCheck.state === "present") {
+      throw blockApply(
+        "dirty_main_working_tree",
+        "dirty_main_working_tree: Main repository has uncommitted tracked changes or an unfinished merge; refusing to merge without mutating repo.",
+        true,
+        { mergeInProgress: mergeHeadCheck.state === "present" },
+      );
     }
 
     const preMergeHeadRes = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
     if (!preMergeHeadRes.ok || !GIT_SHA_RE.test(preMergeHeadRes.stdout.trim())) {
-      throw new Error(`Failed to read main repository HEAD before merge: ${preMergeHeadRes.stderr.trim()}`);
+      throw blockApply("main_head_read_failed", `Failed to read main repository HEAD before merge: ${preMergeHeadRes.stderr.trim()}`, true);
     }
     const preMergeHeadSha = preMergeHeadRes.stdout.trim();
 
@@ -2273,27 +2381,63 @@ export class SelfEvolutionService {
         this.buildGitMergeEnv(),
       );
       if (!mergeRes.ok) {
-        // Abort conflicted merge safely without clobbering pre-existing untracked files.
-        const inMerge = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
-        if (inMerge.ok) {
-          runGitText(this.repoRoot, ["merge", "--abort"]);
+        const safeMergeErr = this.redactText(mergeRes.stderr.trim() || mergeRes.stdout.trim() || `git merge exited with status ${mergeRes.status}`);
+        const preHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
+        const inMerge = inspectMergeHead(this.repoRoot);
+        let attemptedAbort = false;
+        let mergeAbortOk = true;
+        let safeAbortErr: string | null = null;
+        let safeMergeHeadErr: string | null = null;
+        let cleanupFailureCause: string | null = !preHead.ok ? "head_unreadable" : preHead.stdout.trim() !== preMergeHeadSha ? "concurrent_head_moved" : null;
+        if (!cleanupFailureCause) {
+          if (inMerge.state === "error") { safeMergeHeadErr = this.redactText(inMerge.detail); cleanupFailureCause = "merge_head_check_failed"; }
+          else if (inMerge.state === "present") {
+            if (inMerge.sha !== currentHeadSha) cleanupFailureCause = "unexpected_merge_head";
+            else {
+              attemptedAbort = true;
+              const abortRes = runGitText(this.repoRoot, ["merge", "--abort"]);
+              mergeAbortOk = abortRes.ok;
+              if (!abortRes.ok) {
+                safeAbortErr = this.redactText(abortRes.stderr.trim() || abortRes.stdout.trim() || `git merge --abort exited with status ${abortRes.status}`);
+                cleanupFailureCause = "merge_abort_failed";
+              }
+            }
+          }
         }
-        const postFailHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
-        if (postFailHead.ok && postFailHead.stdout.trim() !== preMergeHeadSha) {
-          runGitText(this.repoRoot, ["reset", "--hard", preMergeHeadSha]);
+        const postHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
+        const postHeadSha = postHead.ok ? postHead.stdout.trim() : null;
+        const postMergeHead = inspectMergeHead(this.repoRoot);
+        const postStatus = runGitText(this.repoRoot, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
+        if (!cleanupFailureCause) {
+          if (!postHead.ok || postHeadSha !== preMergeHeadSha) cleanupFailureCause = !postHead.ok ? "head_unreadable" : "concurrent_head_moved";
+          else if (postMergeHead.state === "present") cleanupFailureCause = "merge_head_persists";
+          else if (postMergeHead.state === "error") { safeMergeHeadErr = this.redactText(postMergeHead.detail); cleanupFailureCause = "merge_head_check_failed"; }
+          else if (!postStatus.ok) cleanupFailureCause = "post_cleanup_status_failed";
+          else if (postStatus.stdout.trim().length > 0) cleanupFailureCause = "dirty_tracked_after_cleanup";
         }
-        const mergeErr = mergeRes.stderr.trim() || mergeRes.stdout.trim() || "git merge failed";
-        proposal.status = "failed";
-        proposal.failureReason = `Git merge failed: ${mergeErr}`;
-        proposal.updatedAt = this.nowIso();
-        this.saveProposals();
-        this.emitAudit("evolution.merge_failed", {
-          proposalId: proposal.id,
-          preMergeHeadSha,
-          headSha: currentHeadSha,
-          error: mergeErr,
-        }, proposal.sessionId, "system");
-        throw new Error(`Git merge failed for proposal '${proposal.id}': ${mergeErr}`);
+        const cleanupVerified = cleanupFailureCause === null;
+        const cleanupMeta = {
+          preMergeHeadSha, headSha: currentHeadSha, cleanupVerified,
+          ...(cleanupFailureCause ? { cleanupFailureCause } : {}),
+          ...(postHeadSha && postHeadSha !== preMergeHeadSha ? { postFailHeadSha: postHeadSha } : {}),
+          ...(attemptedAbort ? { mergeAbortOk } : {}),
+          ...(safeAbortErr ? { mergeAbortError: safeAbortErr } : {}),
+          ...(safeMergeHeadErr ? { mergeHeadError: safeMergeHeadErr } : {}),
+        };
+        this.emitAudit("evolution.merge_failed", { proposalId: proposal.id, error: safeMergeErr, ...cleanupMeta }, proposal.sessionId, "system");
+        if (!cleanupVerified) {
+          const detailMap: Record<string, string> = {
+            concurrent_head_moved: `main HEAD unexpectedly moved from ${preMergeHeadSha} to ${postHeadSha ?? "unknown"} (refused git reset --hard)`,
+            merge_abort_failed: `git merge --abort failed (${safeAbortErr ?? "unknown error"})`,
+            unexpected_merge_head: `MERGE_HEAD (${inMerge.state === "present" ? inMerge.sha : "unknown"}) does not match ${currentHeadSha}`,
+            merge_head_persists: "MERGE_HEAD still exists after merge cleanup",
+            merge_head_check_failed: `failed to inspect MERGE_HEAD (${safeMergeHeadErr ?? "unknown error"})`,
+            dirty_tracked_after_cleanup: "main working tree still has dirty or conflicted tracked files",
+          };
+          const detail = detailMap[cleanupFailureCause!] ?? `unverified repository state (${cleanupFailureCause})`;
+          throw blockApply("git_merge_cleanup_failed", `Git merge failed for proposal '${proposal.id}' and safe repository recovery could not be verified (${detail}; merge error: ${safeMergeErr}). Manual intervention required.`, false, cleanupMeta);
+        }
+        throw blockApply("git_merge_failed", `Git merge failed for proposal '${proposal.id}': ${safeMergeErr}`, true, cleanupMeta);
       }
 
       const persistRollbackFailed = (params: {
@@ -2304,12 +2448,16 @@ export class SelfEvolutionService {
         eventType: "evolution.rollback_blocked" | "evolution.rollback_failed";
         extraAudit?: Record<string, unknown>;
       }): SelfEvolutionProposal => {
+        const safeRollbackReason = this.redactText(params.rollbackReason);
+        const safeFailureReason = this.redactText(params.failureReason);
+        const safeBlockedReason = params.blockedReason ? this.redactText(params.blockedReason) : null;
         proposal.status = "rollback_failed";
         proposal.mergedCommitSha = params.mergedSha;
-        proposal.rollbackReason = params.rollbackReason;
-        proposal.rollbackBlockedReason = params.blockedReason ?? null;
+        proposal.rollbackReason = safeRollbackReason;
+        proposal.rollbackBlockedReason = safeBlockedReason;
+        proposal.applyBlock = null;
         proposal.requiresManualIntervention = true;
-        proposal.failureReason = params.failureReason;
+        proposal.failureReason = safeFailureReason;
         proposal.updatedAt = this.nowIso();
         this.saveProposals();
         this.emitAudit(params.eventType, {
@@ -2317,8 +2465,8 @@ export class SelfEvolutionService {
           approvalId: effectiveApprovalId,
           preMergeHeadSha,
           failedMergedCommitSha: params.mergedSha,
-          rollbackReason: params.rollbackReason,
-          failureReason: params.failureReason,
+          rollbackReason: safeRollbackReason,
+          failureReason: safeFailureReason,
           requiresManualIntervention: true,
           ...(params.extraAudit ?? {}),
         }, proposal.sessionId, "system");
@@ -2350,8 +2498,8 @@ export class SelfEvolutionService {
           }
 
           const liveStatusRes = runGitText(this.repoRoot, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
-          const liveMergeHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
-          const hasDirtyTrackedFiles = !liveStatusRes.ok || liveStatusRes.stdout.trim().length > 0 || liveMergeHead.ok;
+          const liveMergeHead = inspectMergeHead(this.repoRoot);
+          const hasDirtyTrackedFiles = !liveStatusRes.ok || liveStatusRes.stdout.trim().length > 0 || liveMergeHead.state !== "absent";
           if (hasDirtyTrackedFiles) {
             const blockedReason = "Automatic rollback blocked to preserve concurrent user edits in tracked files during post-merge health check. Manual intervention required.";
             return persistRollbackFailed({
@@ -2364,7 +2512,7 @@ export class SelfEvolutionService {
                 expectedPostMergeHeadSha: params.expectedPostMergeHeadSha,
                 liveHeadSha,
                 hasDirtyTrackedFiles: true,
-                blockCause: liveMergeHead.ok ? "concurrent_merge" : "dirty_tracked_files",
+                blockCause: liveMergeHead.state === "present" ? "concurrent_merge" : liveMergeHead.state === "error" ? "merge_head_check_failed" : "dirty_tracked_files",
               },
             });
           }
@@ -2372,7 +2520,7 @@ export class SelfEvolutionService {
 
         const resetRes = runGitText(this.repoRoot, ["reset", "--hard", preMergeHeadSha]);
         if (!resetRes.ok) {
-          const resetErr = resetRes.stderr.trim() || resetRes.stdout.trim() || `git reset --hard ${preMergeHeadSha} exited with status ${resetRes.status}`;
+          const resetErr = this.redactText(resetRes.stderr.trim() || resetRes.stdout.trim() || `git reset --hard ${preMergeHeadSha} exited with status ${resetRes.status}`);
           return persistRollbackFailed({
             rollbackReason: params.rollbackReason,
             failureReason: `Automatic git reset --hard ${preMergeHeadSha} failed: ${resetErr}`,
@@ -2390,6 +2538,7 @@ export class SelfEvolutionService {
         proposal.mergedCommitSha = null;
         proposal.rollbackReason = params.rollbackReason;
         proposal.rollbackBlockedReason = null;
+        proposal.applyBlock = null;
         clearManualIntervention(proposal);
         const savedPatch = this.saveRecoveryPatchIfPresent(proposal);
         if (savedPatch) {
@@ -2475,6 +2624,7 @@ export class SelfEvolutionService {
       proposal.mergedCommitSha = postMergeHeadSha;
       proposal.rollbackReason = null;
       proposal.rollbackBlockedReason = null;
+      proposal.applyBlock = null;
       clearManualIntervention(proposal);
       proposal.failureReason = null;
       proposal.updatedAt = this.nowIso();
