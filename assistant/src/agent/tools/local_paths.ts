@@ -82,6 +82,7 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   ".alcor-undo",
   "persona_memory",
   "side_chat_images",
+  "side_chat_states",
   "tool_replay",
   "tool_spills",
 ]);

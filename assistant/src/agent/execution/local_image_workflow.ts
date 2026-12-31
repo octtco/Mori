@@ -12,14 +12,12 @@ const presets: Record<Style, { loras: [string, number][]; suffix: string }> = {
   wai_dramatic: { loras: [[light, 0.50], [detail, 0.55]], suffix: ", s1_dram" },
   wai_raw: { loras: [], suffix: "" },
 };
-const negative = "bad quality, worst quality, worst detail, sketch, censored, mosaic censoring, bar censor, split screen, panel, multiple views, extra person, duplicate, bad anatomy, bad hands, mutated hands, extra digits, fewer digits, signature, watermark, text, english text, chinese text, japanese text, speech bubble, subtitle, dialogue, comic, logo, username, cropped, head out of frame, out of frame, blurry, 3d, realistic, photorealistic, western art style, semi-realistic face, heavy makeup, thick lipstick, dark eyeshadow, prominent nose bridge, harsh nose shadow, flat lighting, dull colors";
+const negative = "bad quality, worst quality, worst detail, sketch, censored, mosaic censoring, bar censor, split screen, panel, multiple views, extra person, duplicate, bad anatomy, bad hands, mutated hands, extra digits, fewer digits, signature, watermark, text, english text, chinese text, japanese text, speech bubble, subtitle, dialogue, comic, logo, username, cropped, head out of frame, out of frame, blurry, 3d, realistic, photorealistic, western art style, semi-realistic face, heavy makeup, thick lipstick, dark eyeshadow, prominent nose bridge, harsh nose shadow, flat lighting, dull colors, washed out, foggy, hazy";
 const adultNegativeExtra = ", childlike, loli, young girl, baby face, chibi, oversized moe eyes";
-const matureNegativeExtra = ", childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes, round face, chubby cheeks, wide eyes, big eyes, blunt bangs, full bangs, cute, kawaii, teenage";
-const vnPositivePrefix = "masterpiece, best quality, amazing quality, refined Japanese anime art style, high-budget Japanese visual novel CG, ";
-const vnMatureFaceTokens = "slender sculpted oval face, delicate mature anime face, subtle small anime nose, slender arched eyebrows, long dark eyelashes, soft natural lips, defined collarbones";
-const vnDefaultFaceTokens = "delicate anime face, subtle small anime nose, slender eyebrows, long eyelashes, soft natural lips";
-const vnLightingPolish = ", glossy hair highlights, subtle skin sheen, cinematic rim lighting, atmospheric depth";
-const vnWarmAmbient = ", warm golden ambient light";
+const matureNegativeExtra = ", childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes, round face, chubby cheeks, wide eyes, big eyes, cute, kawaii, teenage, bare forehead, receding hairline, stiff pose";
+const vnStyleTail = ", refined Japanese anime art style, high-budget Japanese visual novel CG, crisp lineart, glossy hair highlights, subtle skin sheen, rich deep shadows, cinematic rim lighting";
+const vnMatureFaceBoost = ", slender sculpted oval face, delicate mature anime face, subtle small anime nose, slender arched eyebrows, long dark eyelashes, soft natural lips, defined collarbones";
+const vnDefaultFaceBoost = ", delicate anime face, subtle small anime nose, slender eyebrows, long eyelashes, soft natural lips";
 
 export function isImageStyle(value: unknown): value is LocalImageSettings["defaultStyle"] {
   return typeof value === "string" && (value === "auto" || Object.hasOwn(presets, value));
@@ -30,6 +28,7 @@ export interface TranslationInput {
   mode: "chat_only" | "group_chat";
   speaker?: { name: string; appearance?: string };
   otherPersonas?: Array<{ name: string; appearance?: string }>;
+  currentState?: string;
   previousScene?: string;
   previousLocation?: string;
   stillNude?: boolean;
@@ -45,10 +44,10 @@ const slotTranslationRules = `Fill ONLY the fixed JSON slots for THIS TURN'S sin
 First-person "我" depicts Speaker. Focus strictly on the NEW action, posture and location in UserMessage and AssistantReply (or Scene).
 people_count is the integer number of visible people. Set male_presence="partial_pov" when the user's hands, arms, hips, or body are partially in frame during physical/sexual interaction (do NOT add an extra full person); use "none" for solo portraits; use "full_body" only if a second full person is explicitly visible.
 Fill each English tag slot concisely with comma-separated Danbooru tags using spaces between words (max 5 tags per slot, ZERO Chinese, ZERO repetition, ZERO category prefixes):
-- clothing: ONLY what Speaker is wearing right now (or nude/topless/undressed state).
-- action: ONLY THIS TURN'S single core pose/act (repeat 2-3 close Danbooru synonyms of that SAME single act; NEVER mix unrelated acts). For consenting adult explicit acts, be 100% literal and direct, never soften or euphemize.
+- clothing: ONLY what Speaker is wearing right now (or nude/topless/undressed state), including fabric sheen/lace/accessories when mentioned.
+- action: ONLY THIS TURN'S single core pose/act with natural hand placement and body angle (repeat 2-3 close Danbooru synonyms of that SAME single act; NEVER mix unrelated acts). For consenting adult explicit acts, be 100% literal and direct, never soften or euphemize.
 - expression: REQUIRED. Concrete Danbooru facial expression, gaze direction, eye state, mouth state, and blush/sweat/tears/saliva ONLY (avoid abstract words like glowing/intense).
-- background: REQUIRED. Exact room/location, furniture, water/tiles/bed/props, and lighting.
+- background: REQUIRED. Exact room/location, furniture, water/tiles/bed/props, and rich lighting contrast (e.g. warm lamp light vs cool night window).
 framing: choose "close_up" (face/intimate focal point), "medium" (upper body + action), "full_body" (full posture/room), or "landscape" (wide multi-person).
 Never invent unstated clothes, props, weather, locations, or extra people. Output ONLY valid JSON, no markdown or commentary.`;
 
@@ -94,6 +93,9 @@ function translationMessages(input: DirectorTranslationInput, director: boolean)
   const regional = input.mode === "group_chat" && castSize >= 3;
   let system = regional ? groupTranslationPrompt : translationPrompt;
   if (director) system = systemPrompt(true, regional);
+  if (input.currentState) {
+    system += "\nUse CurrentState only for continuity. The current turn takes precedence over earlier events.";
+  }
   if (input.previousLocation?.trim() || input.stillNude) {
     system += "\nUse PreviousLocation/StillNude ONLY if the current text does not specify a new location or putting clothes back on. Action, pose, expression and scene_zh MUST come 100% from THIS turn.";
   }
@@ -105,6 +107,7 @@ function translationMessages(input: DirectorTranslationInput, director: boolean)
     speaker && "Speaker: " + speaker.name,
     speaker?.appearance && "SpeakerAppearance: " + speaker.appearance,
     others && "OtherCharacters: " + others,
+    input.currentState && "CurrentState: " + input.currentState,
     input.previousLocation?.trim() && "PreviousLocation: " + input.previousLocation.trim(),
     input.stillNude && "StillNude: true",
     director && input.explicitDrawRequest && "ExplicitDrawRequest: true",
@@ -178,7 +181,7 @@ function canvas(count: number, wide: boolean, full: boolean) {
   if (count >= 4) return { width: 1344, height: 704, scale: 1.35 };
   if (count === 3) return { width: 1280, height: 704, scale: 1.4 };
   if (count === 2 || wide) return { width: 1024, height: 704, scale: 1.4 };
-  if (full) return { width: 768, height: 1152, scale: 1.4 };
+  if (full) return { width: 768, height: 1344, scale: 1.35 };
   return { width: 832, height: 1216, scale: 0 };
 }
 
@@ -278,11 +281,11 @@ function buildLockedAppearanceTags(appearance: string, maturePortrait: boolean):
   else if (/长发/.test(appearance)) add("long hair");
   else if (/短发/.test(appearance)) add("short hair");
   if (/半扎/.test(appearance)) add("half updo");
-  if (/偏分/.test(appearance)) add("side-parted swept bangs");
+  if (/偏分/.test(appearance)) add("swept bangs", "hair between eyes", "side-parted swept bangs");
   else if (/刘海/.test(appearance)) add("bangs");
   if (/(?:挑染?柔粉|挑染?浅粉|粉挑染)/.test(appearance)) add("pink inner hair");
   if (eye) add(eye.tag);
-  if (maturePortrait && /(?:狭长|锐利|妩媚)/.test(appearance)) add("narrow alluring eyes");
+  if (maturePortrait && /(?:狭长|锐利|妩媚)/.test(appearance)) add("narrow alluring eyes", "long dark eyelashes");
   if (/(?:金丝.*眼镜|半框眼镜|细框眼镜|眼镜)/.test(appearance)) add("glasses", "semi-rimless eyewear");
   if (/眼下小?痣|泪痣/.test(appearance)) add("mole under eye");
   if (/红山茶花发夹/.test(appearance)) add("red camellia hairclip");
@@ -720,10 +723,11 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     suffix = preset.suffix;
   }
   const negativeText = maturePortrait ? negative + matureNegativeExtra : adultPortrait ? negative + adultNegativeExtra : negative;
-  const stylePrefix = style === "wai_raw" ? "masterpiece, best quality, amazing quality, " : vnPositivePrefix;
-  const faceTokens = style === "wai_raw" ? "" : (maturePortrait && !explicitSkinMode ? vnMatureFaceTokens + ", " : vnDefaultFaceTokens + ", ");
-  const addWarmBalance = style !== "wai_raw" && style !== "wai_day" && !/\b(?:warm|golden|candlelight|fireplace|sunset|amber light)\b/i.test(tags);
-  const stylePolish = style === "wai_raw" ? "" : vnLightingPolish + (addWarmBalance ? vnWarmAmbient : "");
+  const faceBoost = style === "wai_raw" ? "" : (maturePortrait && !explicitSkinMode ? vnMatureFaceBoost : vnDefaultFaceBoost);
+  const angleBoost = style !== "wai_raw" && !explicitSkinMode && count <= 1 && !/\b(?:close-up|from behind|back|doggystyle|lying|sitting|kneeling|three-quarter)\b/i.test(tags)
+    ? ", slight three-quarter view, graceful relaxed pose"
+    : "";
+  const stylePolish = style === "wai_raw" ? "" : faceBoost + angleBoost + vnStyleTail;
   const workflow: Record<string, Node> = {};
   const add = (id: number, class_type: string, inputs: Node["inputs"]) => {
     workflow[id] = { class_type, inputs };
@@ -736,7 +740,7 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     clip = [model[0], 1];
   }
   const encode = (id: number, text: string) => add(id, "CLIPTextEncode", {
-    clip, text: stylePrefix + faceTokens + text + stylePolish + suffix,
+    clip, text: "masterpiece, best quality, amazing quality, " + text + stylePolish + suffix,
   });
   const global = encode(6, tags);
   let positive = global;

@@ -2,7 +2,7 @@ import type { MemoryReference, MemoryUpdate } from "../../types.ts";
 import type { EventVisibility, GroupRelayMetadata, SideChatSpec } from "../../types.ts";
 import {
   buildBatonRequest, GroupChatOrchestrator, hasExplicitDrawIntent, illustrationBudget,
-  type BatonContext, type BatonResult, type PersonaMemoryBudgetRequest, type Scene,
+  type BatonContext, type BatonResult, type Scene,
 } from "../execution/group_chat_orchestrator.ts";
 import { createInlineImageTagFilter } from "../execution/inline_image_tag.ts";
 import type { LocalImageService } from "../execution/local_image_service.ts";
@@ -133,6 +133,7 @@ export class SessionConcurrencyController {
 // --- Core Assistant Runtime Turn Loop ---
 
 export interface PersonaMemoryRuntimeHooks {
+  readSideChatState?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
   readPersonaMemory?: (params: {
     personaId: string;
     session: SessionRecord;
@@ -154,6 +155,7 @@ export interface RuntimeOptions {
   localImageService?: LocalImageService;
   readGlobalMemory?: (session: SessionRecord, query: string, allowRestricted: boolean) => string;
   readPersonaMemory?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
+  readSideChatState?: PersonaMemoryRuntimeHooks["readSideChatState"];
   onMessagesSupersededSync?: PersonaMemoryRuntimeHooks["onMessagesSupersededSync"];
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
   traceStore?: TraceStore;
@@ -883,6 +885,7 @@ export class AssistantRuntime {
 
   public setPersonaMemoryHooks(hooks: PersonaMemoryRuntimeHooks): void {
     this.opts.readPersonaMemory = hooks.readPersonaMemory;
+    this.opts.readSideChatState = hooks.readSideChatState;
     this.opts.onMessagesSupersededSync = hooks.onMessagesSupersededSync;
   }
 
@@ -920,17 +923,22 @@ export class AssistantRuntime {
       const relayMeta = baton;
       const speakerId = relayMeta?.speakerPersonaId ?? spec.personaId ?? "";
       // Always re-read latest side-chat spec from DB so mid-relay privacy/memory toggles apply to the very next baton.
-      const liveSession = this.db.getSession(session.id) ?? session;
-      const liveSpec = resolveSideChatCapabilities(liveSession).spec ?? spec;
+      const liveSession = this.db.getSession(session.id);
+      const liveSpec = resolveSideChatCapabilities(liveSession).spec;
+      if (!liveSession || !liveSpec) throw new Error("Side chat unavailable.");
       const profile = liveSpec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
-      const readPersonaMemory = this.opts.readPersonaMemory;
+      const { readPersonaMemory, readSideChatState } = this.opts;
+      const speaker = { personaId: speakerId, session: liveSession, spec: liveSpec };
       batonContext = {
         kind: "persona",
         speakerId,
         profile,
         baton: relayMeta,
+        readState: speakerId && readSideChatState
+          ? budget => readSideChatState({ ...speaker, ...budget })
+          : undefined,
         readMemory: speakerId && readPersonaMemory
-          ? (budget: PersonaMemoryBudgetRequest) => readPersonaMemory({ personaId: speakerId, session: liveSession, spec: liveSpec, ...budget })
+          ? budget => readPersonaMemory({ ...speaker, ...budget })
           : undefined,
       };
     }

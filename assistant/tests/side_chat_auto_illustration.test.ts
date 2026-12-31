@@ -407,10 +407,10 @@ describe("local image boundaries", () => {
     expect(sanitizeTags("1girl, 1boy, solo, ALONE, blue, BLUE", 1)).toBe("1girl, 1boy, blue");
     expect(sanitizeTags("2girls, solo, alone", 1)).toBe("2girls");
     for (const [count, sceneZh, style, width, height, loras] of [
-      [1, "近景", "wai", 832, 1216, 3], [1, "白天", "wai_day", 768, 1152, 2],
+      [1, "近景", "wai", 832, 1216, 3], [1, "白天", "wai_day", 768, 1344, 2],
       [2, "雨夜", "wai_night", 1024, 704, 3], [1, "丝绒", "wai_glossy", 832, 1216, 2],
       [1, "烛火", "wai_dramatic", 832, 1216, 2], [4, "四人", "wai_raw", 1344, 704, 0],
-      [1, "全身", "wai", 768, 1152, 3], [1, "横构图", "wai", 1024, 704, 3],
+      [1, "全身", "wai", 768, 1344, 3], [1, "横构图", "wai", 1024, 704, 3],
     ] as const) {
       const plan = planImage(JSON.stringify({ char_count: count, tags: "smile", framing: sceneZh === "横构图" ? "landscape" : "portrait" }),
         sceneZh, style === "wai_raw" ? style : "auto");
@@ -444,7 +444,7 @@ describe("local image boundaries", () => {
     );
     expect(jiangYaoPlan).toMatchObject({ shouldDraw: true, style: "wai_night", maturePortrait: true });
     if (jiangYaoPlan.shouldDraw) {
-      expect(jiangYaoPlan.tags).toContain("black hair, long hair, wavy hair, glossy wavy hair draped over one shoulder, side-parted swept bangs, purple eyes, narrow alluring eyes");
+      expect(jiangYaoPlan.tags).toContain("black hair, long hair, wavy hair, glossy wavy hair draped over one shoulder, swept bangs, hair between eyes, side-parted swept bangs, purple eyes, narrow alluring eyes, long dark eyelashes");
       expect(jiangYaoPlan.tags).toContain("modern luxury apartment interior");
       expect(jiangYaoPlan.tags).not.toContain("moon bay mansion");
       const graph = buildImageWorkflow(jiangYaoPlan, 77);
@@ -460,7 +460,7 @@ describe("local image boundaries", () => {
       "林舒端茶微笑", "auto",
       { expectedSolo: true, speakerAppearance: "成年冻龄温润高挑御姐，偏分及腰深栗茶棕长直发、含水暖琥珀桃花眼，高挑丰腴巨乳细腰大长腿" },
     );
-    expect(linShuPlan.tags).toContain("brown hair, long straight hair, side-parted swept bangs, amber eyes");
+    expect(linShuPlan.tags).toContain("brown hair, long straight hair, swept bangs, hair between eyes, side-parted swept bangs, amber eyes");
 
     const wenNingPlan = planImage(
       JSON.stringify({ people_count: 1, framing: "medium", clothing: "black sleeveless turtleneck", action: "holding notebook", expression: "calm smirk", background: "corridor" }),

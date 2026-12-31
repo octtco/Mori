@@ -573,32 +573,20 @@ export class SideChatManager {
         throw new SideChatConflictError("旁聊设置已在其他设备更新，请刷新后再保存。");
       }
     }
-    const currentPrivacyVal = side.allowCrossSessionPersonaMemory !== false;
-    if (rawPatch.allowCrossSessionPersonaMemory !== undefined) {
-      if (typeof rawPatch.allowCrossSessionPersonaMemory !== "boolean") {
-        throw new Error("Invalid allowCrossSessionPersonaMemory.");
-      }
-      if (rawPatch.allowCrossSessionPersonaMemory !== currentPrivacyVal) {
-        if (typeof expectedAllowCrossSessionPersonaMemory !== "boolean") {
-          throw new SideChatConflictError("变更群聊隐私记忆开关必须提供当前预期状态（expectedAllowCrossSessionPersonaMemory），请刷新后重试。");
-        }
-        if (currentPrivacyVal !== expectedAllowCrossSessionPersonaMemory) {
-          throw new SideChatConflictError("群聊隐私记忆开关已在其他设备变更，请刷新后确认。");
-        }
-      } else if (expectedAllowCrossSessionPersonaMemory !== undefined) {
-        if (typeof expectedAllowCrossSessionPersonaMemory !== "boolean") {
-          throw new Error("Invalid expectedAllowCrossSessionPersonaMemory.");
-        }
-        if (currentPrivacyVal !== expectedAllowCrossSessionPersonaMemory) {
-          throw new SideChatConflictError("群聊隐私记忆开关已在其他设备变更，请刷新后确认。");
-        }
-      }
-    } else if (expectedAllowCrossSessionPersonaMemory !== undefined) {
+    const current = side.allowCrossSessionPersonaMemory !== false;
+    const next = rawPatch.allowCrossSessionPersonaMemory;
+    if (next !== undefined && typeof next !== "boolean") {
+      throw new Error("Invalid allowCrossSessionPersonaMemory.");
+    }
+    if (next !== undefined && next !== current && typeof expectedAllowCrossSessionPersonaMemory !== "boolean") {
+      throw new SideChatConflictError("变更旁聊隐私记忆开关必须提供当前预期状态（expectedAllowCrossSessionPersonaMemory），请刷新后重试。");
+    }
+    if (expectedAllowCrossSessionPersonaMemory !== undefined) {
       if (typeof expectedAllowCrossSessionPersonaMemory !== "boolean") {
         throw new Error("Invalid expectedAllowCrossSessionPersonaMemory.");
       }
-      if (currentPrivacyVal !== expectedAllowCrossSessionPersonaMemory) {
-        throw new SideChatConflictError("群聊隐私记忆开关已在其他设备变更，请刷新后确认。");
+      if (current !== expectedAllowCrossSessionPersonaMemory) {
+        throw new SideChatConflictError("旁聊隐私记忆开关已在其他设备变更，请刷新后确认。");
       }
     }
     const { topic, ...options } = rawPatch;

@@ -169,6 +169,7 @@ export const SYNC_DOMAIN_POLICY: Readonly<Record<string, SyncEntityClass>> = {
   "tool_spills": "device_local_only",
   "tool_replay": "device_local_only",
   "side_chat_images": "device_local_only",
+  "side_chat_states": "device_local_only",
   "keychain_secrets": "device_local_only",
   "local_device_identity": "device_local_only",
 } as const;
@@ -602,7 +603,7 @@ export interface SideChatSpec {
   maxAutoReplies?: number;             // 仅 group_chat（默认 4，范围 2..6）
   illustrationMode?: "off" | "model";
   directorMode?: GroupDirectorMode;    // 仅 group_chat（默认 "auto"）
-  allowCrossSessionPersonaMemory?: boolean; // 仅 group_chat（默认 true，关闭后不参考其他会话角色记忆）
+  allowCrossSessionPersonaMemory?: boolean; // 仅定制人设 chat_only / group_chat（默认 true，关闭后不参考其他会话角色记忆）
 }
 
 export type LocalModelPreset = Omit<Extract<SideChatModelBinding, { kind: "local_preset" }>, "kind">;

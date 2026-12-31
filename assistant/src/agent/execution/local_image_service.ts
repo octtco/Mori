@@ -145,7 +145,24 @@ interface HistoryItem { status?: { status_str?: string; completed?: boolean }; o
 export class LocalImageService {
   private queue = Promise.resolve();
   private readonly previewJobs = new Map<string, Promise<Preview | null>>();
-  private readonly jobs = new Map<string, { sessionId: string; messageId: string; controller: AbortController; directorText?: string }>();
+  private readonly jobs = new Map<string, { sessionId: string; messageId: string; controller: AbortController; promptText: string }>();
+  private readSessionState?: (sessionId: string) => string | undefined;
+
+  setSessionStateReader(reader: (sessionId: string) => string | undefined) {
+    this.readSessionState = reader;
+  }
+
+  async requestStateExtraction(instructions: string, input: string, signal: AbortSignal) {
+    const settings = this.getSettings();
+    if (!settings.enabled) return null;
+    const response = await this.request(settings.promptLlmUrl, AbortSignal.any([signal, AbortSignal.timeout(25_000)]), {
+      model: settings.promptModel, temperature: 0.1, max_tokens: 768, stream: false,
+      messages: [{ role: "system", content: instructions }, { role: "user", content: input }],
+    });
+    const result = await response.json() as { choices: { message: { content: string }; finish_reason?: string }[] };
+    const choice = result.choices[0];
+    return choice?.finish_reason === "length" ? null : choice?.message.content ?? null;
+  }
 
   constructor(private readonly db: KernelDatabase, private readonly emit: (event: RuntimeEvent) => void,
     private readonly fetchImpl: ImageFetch = directFetch, private readonly transcode = transcodePreview) {}
@@ -350,7 +367,7 @@ export class LocalImageService {
     }
     if (input.matchTokens.length) {
       for (const job of this.jobs.values()) {
-        if (input.matchTokens.some(t => t && job.directorText?.includes(t))) sessions.add(job.sessionId);
+        if (input.matchTokens.some(t => t && job.promptText.includes(t))) sessions.add(job.sessionId);
       }
       const rows = this.db.raw.query<{ session_id: string; content: string; images: string }, []>(
         `SELECT session_id, content, json_extract(metadata_json, '$.generatedImages') AS images
@@ -431,6 +448,7 @@ export class LocalImageService {
     const translationInput: DirectorTranslationInput = {
       sceneZh, mode: spec.mode === "group_chat" ? "group_chat" : "chat_only", speaker,
       otherPersonas: personas.filter(p => p !== speaker),
+      currentState: this.readSessionState?.(sessionId),
       ...(previousLocation && { previousLocation }),
       ...(stillNude && { stillNude }),
       ...(director
@@ -442,7 +460,7 @@ export class LocalImageService {
     checkSecrets(messages[1]!.content);
     const id = crypto.randomUUID();
     const controller = new AbortController();
-    this.jobs.set(id, { controller, sessionId, messageId, directorText: director ? messages[1]!.content : undefined });
+    this.jobs.set(id, { controller, sessionId, messageId, promptText: messages[1]!.content });
     const append = (target: MessageRecord, image: Pick<MessageGeneratedImage, "sceneZh" | "style" | "status" | "error">) =>
       this.publish(target, [...(target.metadata.generatedImages ?? []), { id, seed, createdAt: new Date().toISOString(), ...image }]);
     let updated = message;

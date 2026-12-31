@@ -138,7 +138,8 @@ function extractModelWindow(spec: SideChatSpec): number {
   return 8192;
 }
 
-async function runBoundDistillInference(params: {
+export async function runBoundDistillInference(params: {
+  cacheLane?: "persona_memory" | "side_chat_state";
   db: KernelDatabase;
   gateway: KernelGateway;
   sessionId: string;
@@ -147,7 +148,7 @@ async function runBoundDistillInference(params: {
   userPrompt: string;
   signal: AbortSignal;
 }): Promise<string | null> {
-  const { db, gateway, sessionId, spec, instructions, userPrompt, signal } = params;
+  const { db, gateway, sessionId, spec, instructions, userPrompt, signal, cacheLane = "persona_memory" } = params;
   checkBinding(db, gateway, sessionId, spec);
   if (containsSecret(instructions) || containsSecret(userPrompt)) return null;
 
@@ -165,7 +166,7 @@ async function runBoundDistillInference(params: {
       messages: [{ role: "user", content: userPrompt, dataClass: "restricted" }],
       maxOutputTokens,
       signal,
-      cacheLane: "persona_memory",
+      cacheLane,
     });
     for await (const chunk of stream) {
       signal.throwIfAborted();
@@ -194,7 +195,7 @@ async function runBoundDistillInference(params: {
       allowRestrictedModelEgress: false,
       queryPreview: "",
       signal,
-      metadata: { cacheLane: "persona_memory" },
+      metadata: { cacheLane },
     };
     for await (const chunk of streamBoundModel(db, gateway, req, undefined)) {
       signal.throwIfAborted();
@@ -212,7 +213,7 @@ async function runBoundDistillInference(params: {
 
   signal.throwIfAborted();
   if (!completed || isTruncatedFinishReason(finishReason)) return null;
-  if (containsSecret(text)) return null;
+  if (cacheLane === "persona_memory" && containsSecret(text)) return null;
   return text;
 }
 

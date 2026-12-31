@@ -75,10 +75,7 @@ function validateParticipants({ mode, participantPersonaIds: ids, directorMode, 
     if (maxAutoReplies !== undefined && !integer(maxAutoReplies, 2, 6)) {
       throw new Error("Invalid reply budget.");
     }
-    if (allowCrossSessionPersonaMemory !== undefined && typeof allowCrossSessionPersonaMemory !== "boolean") {
-      throw new Error("Invalid cross-session persona memory option.");
-    }
-  } else if (ids !== undefined || directorMode !== undefined || maxAutoReplies !== undefined || allowCrossSessionPersonaMemory !== undefined) {
+  } else if (ids !== undefined || directorMode !== undefined || maxAutoReplies !== undefined) {
     throw new Error("Group settings require group_chat.");
   }
   if (personaId !== undefined && (mode !== "chat_only" || (personaId !== null && !validSideId(personaId)))) {
@@ -87,6 +84,15 @@ function validateParticipants({ mode, participantPersonaIds: ids, directorMode, 
   if (includeUserProfile !== undefined && (typeof includeUserProfile !== "boolean" || (!personaId && !ids))) {
     throw new Error("Invalid profile option.");
   }
+  if (allowCrossSessionPersonaMemory !== undefined && (typeof allowCrossSessionPersonaMemory !== "boolean" || (!personaId && !ids))) {
+    throw new Error("Invalid cross-session persona memory option.");
+  }
+}
+
+export function eligiblePersonaIdsForSpec(spec: SideChatSpec): string[] {
+  if (spec.mode === "chat_only" && spec.personaId) return [spec.personaId];
+  if (spec.mode === "group_chat" && spec.participantPersonaIds?.length) return [...spec.participantPersonaIds];
+  return [];
 }
 
 export function validateSideChatSpec(spec: SideChatSpec): SideChatSpec {

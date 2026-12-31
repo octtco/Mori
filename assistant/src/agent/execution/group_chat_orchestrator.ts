@@ -133,6 +133,7 @@ export type BatonContext =
       speakerId: string;
       profile: string;
       baton?: GroupRelayMetadata;
+      readState?: (budget: PersonaMemoryBudgetRequest) => string;
       readMemory?: (budget: PersonaMemoryBudgetRequest) => string;
     };
 
@@ -209,7 +210,7 @@ export function buildBatonRequest(
   let memoryText = "";
   if (batonContext.kind === "alcor") {
     memoryText = batonContext.globalMemory;
-  } else if (batonContext.kind === "persona" && batonContext.readMemory) {
+  } else if (batonContext.kind === "persona" && (batonContext.readMemory || batonContext.readState)) {
     const baseText = [...baseParts, ...tailParts].join("\n\n");
     const rowCost = (r: Projection) => {
       const images = r.sourceMessageIds.reduce((n, id) => n + (counts.get(id) ?? 0), 0);
@@ -221,16 +222,18 @@ export function buildBatonRequest(
     const tailCost = requiredTailRows.reduce((sum, r) => sum + rowCost(r), 0);
     const hintCost = (rows.at(-1)?.role !== "user" ? 20 : 0) + (requiredTailRows[0]?.role === "assistant" ? 20 : 0);
     const reservedHistoryTokens = Math.max(tailCost + hintCost + 48, Math.min(512, Math.floor(window * 0.25)));
-    const candidate = batonContext.readMemory({
-      windowTokens: window,
-      baseInstructionTokens: estimateTokens(baseText) + 32,
-      maxOutputTokens,
-      reservedHistoryTokens,
-    });
-    if (candidate) {
-      const testInstructions = [...baseParts, candidate, ...tailParts].filter(Boolean).join("\n\n");
+    for (const read of [batonContext.readState, batonContext.readMemory]) {
+      const candidate = read?.({
+        windowTokens: window,
+        baseInstructionTokens: estimateTokens(baseText + memoryText) + 32,
+        maxOutputTokens,
+        reservedHistoryTokens,
+      });
+      if (!candidate) continue;
+      const combined = [memoryText, candidate].filter(Boolean).join("\n\n");
+      const testInstructions = [...baseParts, combined, ...tailParts].filter(Boolean).join("\n\n");
       const totalWithCandidate = estimateTokens(testInstructions) + maxOutputTokens + 32 + tailCost + hintCost;
-      if (totalWithCandidate <= window) memoryText = candidate;
+      if (totalWithCandidate <= window) memoryText = combined;
     }
   }
 
