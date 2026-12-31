@@ -702,6 +702,13 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   if (images && image && m === "GET") {
     const side = deps.sideChats.getSideChat(image[1]!);
     if (!side || side.corrupt || !side.mode || side.mode === "standard") return err("Image not found.", 404);
+    if (url.searchParams.get("preview") === "1") {
+      const preview = await images.readSessionImagePreview(side.sessionId, image[2]!);
+      if (!preview) return err("Image not found.", 404);
+      return new Response(preview.bytes, { headers: {
+        "Content-Type": preview.contentType, "Cache-Control": "private, max-age=3600", "Vary": "Authorization", "X-Content-Type-Options": "nosniff",
+      } });
+    }
     const bytes = images.readSessionImage(side.sessionId, image[2]!);
     if (!bytes) return err("Image not found.", 404);
     return new Response(bytes, { headers: {

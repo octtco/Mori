@@ -23,6 +23,35 @@ const defaults: LocalImageSettings = {
 };
 const maxBytes = 24 * 1024 * 1024;
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
+const jpegSignature = Buffer.from("ffd8ff", "hex");
+type Preview = { bytes: Buffer<ArrayBuffer>; contentType: "image/jpeg" | "image/png" };
+
+async function transcodePreview(source: string, output: string) {
+  if (process.platform !== "darwin") throw new Error("Preview unavailable.");
+  const proc = Bun.spawn(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "82",
+    "-Z", "1080", source, "--out", output], { stdout: "ignore", stderr: "ignore" });
+  const timer = setTimeout(() => proc.kill("SIGKILL"), 10_000);
+  try {
+    if (await proc.exited !== 0) throw new Error("Preview failed.");
+  } finally { clearTimeout(timer); }
+}
+
+function readImageFile(file: string, signature: Buffer, headerOnly = false) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes || fs.realpathSync(file) !== file) {
+      throw new Error("Unsafe image file.");
+    }
+    const bytes = headerOnly ? Buffer.alloc(signature.length) : fs.readFileSync(fd);
+    if (headerOnly) fs.readSync(fd, bytes);
+    if (bytes.length > maxBytes || !bytes.subarray(0, signature.length).equals(signature)) {
+      throw new Error(signature === pngSignature ? "Invalid PNG." : "Invalid JPEG.");
+    }
+    return { bytes, stat };
+  } finally { fs.closeSync(fd); }
+}
+
 const privateIp = (host: string) => isIPv4(host) && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|127\.0\.0\.1$)/.test(host);
 
 class UnsafeImageContent extends Error {}
@@ -115,10 +144,11 @@ interface HistoryItem { status?: { status_str?: string; completed?: boolean }; o
 
 export class LocalImageService {
   private queue = Promise.resolve();
+  private readonly previewJobs = new Map<string, Promise<Preview | null>>();
   private readonly jobs = new Map<string, { sessionId: string; messageId: string; controller: AbortController; directorText?: string }>();
 
   constructor(private readonly db: KernelDatabase, private readonly emit: (event: RuntimeEvent) => void,
-    private readonly fetchImpl: ImageFetch = directFetch) {}
+    private readonly fetchImpl: ImageFetch = directFetch, private readonly transcode = transcodePreview) {}
 
   getSettings(): LocalImageSettings {
     const raw = this.db.getState(settingsKey);
@@ -203,14 +233,55 @@ export class LocalImageService {
     if (!dir) return null;
     const file = path.join(dir, imageId + ".png");
     if (!fs.existsSync(file)) return null;
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    return readImageFile(file, pngSignature).bytes;
+  }
+
+  async readSessionImagePreview(sessionId: string, imageId: string): Promise<Preview | null> {
+    if (!validSideId(sessionId) || !validSideId(imageId)) return null;
+    const key = sessionId + "/" + imageId;
+    const dir = this.directory(sessionId, false);
+    if (!dir) return null;
+    const source = path.join(dir, imageId + ".png");
+    const target = path.join(dir, imageId + ".preview.jpg");
+    let original: fs.Stats;
     try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes || fs.realpathSync(file) !== file) throw new Error("Unsafe image file.");
-      const bytes = fs.readFileSync(fd);
-      if (!bytes.subarray(0, 8).equals(pngSignature)) throw new Error("Invalid PNG.");
-      return bytes;
-    } finally { fs.closeSync(fd); }
+      original = readImageFile(source, pngSignature, true).stat;
+    } catch { return null; }
+    const pending = this.previewJobs.get(key);
+    if (pending) return pending;
+    try {
+      const cached = readImageFile(target, jpegSignature);
+      if (cached.stat.mtimeMs >= original.mtimeMs) return { bytes: cached.bytes, contentType: "image/jpeg" };
+    } catch {
+      // Never follow or replace an unsafe cache entry. A corrupt regular file can be regenerated.
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.nlink !== 1)) return null;
+    }
+
+    const generate = async (): Promise<Preview | null> => {
+      const tmp = path.join(dir, ".preview-" + imageId + "-" + crypto.randomUUID() + ".jpg");
+      const unchanged = () => {
+        const current = fs.lstatSync(source, { throwIfNoEntry: false });
+        return current?.isFile() && current.nlink === 1 && current.ino === original.ino
+          && current.dev === original.dev && current.mtimeMs === original.mtimeMs && fs.realpathSync(source) === source;
+      };
+      try {
+        await this.transcode(source, tmp);
+        const { bytes } = readImageFile(tmp, jpegSignature);
+        fs.chmodSync(tmp, 0o600);
+        if (!unchanged()) return null;
+        fs.renameSync(tmp, target);
+        return { bytes, contentType: "image/jpeg" };
+      } catch {
+        if (!unchanged()) return null;
+        return { bytes: readImageFile(source, pngSignature).bytes, contentType: "image/png" };
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+    };
+    const job = generate().finally(() => this.previewJobs.delete(key));
+    this.previewJobs.set(key, job);
+    return job;
   }
 
   private publish(message: MessageRecord, generatedImages: MessageGeneratedImage[] | undefined) {
@@ -253,7 +324,9 @@ export class LocalImageService {
       if (msg?.sessionId !== sessionId || !msg.metadata.generatedImages?.length) continue;
       if (dir) {
         for (const img of msg.metadata.generatedImages) {
-          if (validSideId(img.id)) fs.rmSync(path.join(dir, img.id + ".png"), { force: true });
+          if (!validSideId(img.id)) continue;
+          fs.rmSync(path.join(dir, img.id + ".png"), { force: true });
+          fs.rmSync(path.join(dir, img.id + ".preview.jpg"), { force: true });
         }
       }
       this.publish(msg, undefined);

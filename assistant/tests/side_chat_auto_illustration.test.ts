@@ -11,13 +11,14 @@ import { createLocalPaths } from "../src/agent/tools/local_paths.ts";
 import { handleApiRequest, type ApiRouterDeps } from "../src/agent/server/routes.ts";
 import { resolveSideChatCapabilities } from "../src/agent/cognition/side_chat_policy.ts";
 import { createInlineImageTagFilter } from "../src/agent/execution/inline_image_tag.ts";
-import { validateLanEndpointUrl, type ImageFetch } from "../src/agent/execution/local_image_service.ts";
+import { LocalImageService, validateLanEndpointUrl, type ImageFetch } from "../src/agent/execution/local_image_service.ts";
 import {
   buildDirectorTranslationMessages, buildImageWorkflow, buildTranslationMessages, planDirectorImage, planImage, sanitizeTags,
 } from "../src/agent/execution/local_image_workflow.ts";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+const jpeg = Buffer.from("ffd8ffe000104a4649460001ffd9", "hex");
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
 const secret = "sk-" + "z".repeat(28);
 const translation = {
@@ -40,7 +41,7 @@ const success: ImageFetch = async raw => {
   }
 };
 
-function fixture(fetchImpl: ImageFetch = success) {
+function fixture(fetchImpl: ImageFetch = success, transcode?: (source: string, output: string) => Promise<void>) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-auto-image-"));
   const calls: { path: string; body: string; redirect?: string }[] = [];
   const app = bootstrapAssistant(loadConfig(["--data-dir", dir, "--provider", "mock"]), {
@@ -56,10 +57,12 @@ function fixture(fetchImpl: ImageFetch = success) {
   const preset = app.sideChats.presets.save({ label: "9B", baseUrl: "http://localhost:1234", model: "9B", runtime: "mlx" });
   const member = app.sideChats.personas.save({ name: "星", content: "PERSONA_BODY", appearance: "银发蓝眼" });
   const direct = { presetId: preset.presetId, privacyMode: "local_only", mode: "chat_only", personaId: member.id, illustrationMode: "model" } as const;
+  const deps = app as unknown as ApiRouterDeps;
+  const router = transcode ? { ...deps, localImageService: new LocalImageService(app.db, () => {}, fetchImpl, transcode) } : deps;
   const api = (route: string, body?: unknown, method = body === undefined ? "GET" : "POST", modern = true) => {
     const url = new URL(route, "http://localhost");
     const headers = modern ? { "X-Mori-Capabilities": "side_chat_v2" } : undefined;
-    return handleApiRequest(new Request(url, { method, headers, body: JSON.stringify(body) }), url, app as unknown as ApiRouterDeps);
+    return handleApiRequest(new Request(url, { method, headers, body: JSON.stringify(body) }), url, url.searchParams.has("preview") ? router : deps);
   };
   const create = () => {
     app.localImageService.updateSettings({ enabled: true });
@@ -883,8 +886,55 @@ describe("local_only image pipeline", () => {
     expect(app.db.getMessage(msg.id)?.metadata.generatedImages).toBeUndefined();
   });
 
+  test("preview generation is shared, rejects escapes, falls back safely and never revives a purged PNG", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let attempts = 0;
+    const { app, api, create, dir } = fixture(success, async (_, tmp) => {
+      attempts++;
+      fs.writeFileSync(tmp, attempts === 1 ? png : jpeg);
+      if (attempts === 1) throw new Error("unsupported");
+      if (attempts === 3) {
+        started.resolve();
+        await release.promise;
+      }
+    });
+    const sessionId = create();
+    const folder = path.join(dir, "side_chat_images", sessionId);
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const source = path.join(folder, "x.png");
+    const target = path.join(folder, "x.preview.jpg");
+    const route = "/api/side-chats/" + sessionId + "/images/x?preview=1";
+    fs.writeFileSync(source, png);
+    expect(await app.localImageService.readSessionImagePreview(sessionId, "../escape")).toBeNull();
+    fs.symlinkSync(source, target);
+    expect((await api(route)).status).toBe(404);
+    fs.unlinkSync(target);
+    const fallback = await api(route);
+    expect(fallback.status).toBe(200);
+    expect(fallback.headers.get("Content-Type")).toBe("image/png");
+    expect(Buffer.from(await fallback.arrayBuffer())).toEqual(png);
+    expect(fs.readdirSync(folder)).toEqual(["x.png"]);
+    expect((await api(route)).status).toBe(200);
+    fs.utimesSync(target, new Date(0), new Date(0));
+    const first = api(route);
+    await started.promise;
+    const second = api(route);
+    fs.unlinkSync(source);
+    fs.unlinkSync(target);
+    release.resolve();
+    expect((await first).status).toBe(404);
+    expect((await second).status).toBe(404);
+    expect(attempts).toBe(3);
+    expect(fs.readdirSync(folder)).toEqual([]);
+  });
+
   test("review hardening: local_paths/backup/sync guards, zero local_only HTTP traces, supersede cleanup, and speaker tail filter", async () => {
-    const { app, api, dir, events, create } = fixture();
+    let conversions = 0;
+    const { app, api, dir, events, create } = fixture(success, async (_, tmp) => {
+      conversions++;
+      fs.writeFileSync(tmp, jpeg);
+    });
     // 1. Storage isolation guards
     expect(SYNC_DOMAIN_POLICY.side_chat_images).toBe("device_local_only");
     const { resolveReadablePath } = createLocalPaths({ homeDir: dir });
@@ -912,14 +962,30 @@ describe("local_only image pipeline", () => {
     const dropImg = app.db.getMessage(dropMsg.id)!.metadata.generatedImages![0]!;
     expect((await api(keepImg.imageUrl!)).status).toBe(200);
     expect((await api(`/api/side-chats/${sessionId}/images/missing_id`)).status).toBe(404);
+    for (const img of [keepImg, dropImg, keepImg]) {
+      const preview = await api(img.imageUrl + "?preview=1");
+      expect(preview.status).toBe(200);
+      expect(preview.headers.get("Content-Type")).toBe("image/jpeg");
+      expect(preview.headers.get("Cache-Control")).toBe("private, max-age=3600");
+      expect(preview.headers.get("Vary")).toBe("Authorization");
+      expect(preview.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(Buffer.from(await preview.arrayBuffer())).toEqual(jpeg);
+    }
+    expect(conversions).toBe(2);
+    expect(Buffer.from(await (await api(keepImg.imageUrl!)).arrayBuffer())).toEqual(png);
+    expect((await api(keepImg.imageUrl + "_missing?preview=1")).status).toBe(404);
     expect(countTraceRuns()).toBe(tracesBefore);
 
     const folder = path.join(dir, "side_chat_images", sessionId);
     expect(fs.existsSync(path.join(folder, keepImg.id + ".png"))).toBe(true);
     expect(fs.existsSync(path.join(folder, dropImg.id + ".png"))).toBe(true);
+    expect(fs.statSync(folder).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(path.join(folder, dropImg.id + ".preview.jpg")).mode & 0o777).toBe(0o600);
     app.runtime.notifyMessagesSupersededSync(sessionId, [dropMsg.id]);
     expect(fs.existsSync(path.join(folder, keepImg.id + ".png"))).toBe(true);
     expect(fs.existsSync(path.join(folder, dropImg.id + ".png"))).toBe(false);
+    expect(fs.existsSync(path.join(folder, keepImg.id + ".preview.jpg"))).toBe(true);
+    expect(fs.existsSync(path.join(folder, dropImg.id + ".preview.jpg"))).toBe(false);
     expect(app.db.getMessage(dropMsg.id)?.metadata.generatedImages).toBeUndefined();
 
     // 3. Short reply ending with partial '[' never flashes self speaker prefix in tail delta
@@ -928,5 +994,7 @@ describe("local_only image pipeline", () => {
     const { assistantMessage } = await app.runtime.sendMessage({ sessionId, content: "简短回我" }).completion;
     expect(assistantMessage.content).toBe("[");
     expect(events.filter(e => e.type === "message.delta").map(e => e.delta).join("")).toBe("[");
+    await app.sideChats.deleteSideChat(sessionId);
+    expect(fs.existsSync(folder)).toBe(false);
   });
 });
