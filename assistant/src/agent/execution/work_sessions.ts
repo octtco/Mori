@@ -38,7 +38,7 @@ import {
   authoritativeChanges, evaluateFileScopeGuard, extractScopeConstraintsFromGoal, formatCrossWorkerHandoffBlock,
   formatScopeConstraintLines, MAX_HANDOFF_ARTIFACT_SUMMARY_CHARS, MAX_HANDOFF_CHANGED_FILES, MAX_HANDOFF_DELIVERY_CHARS,
   MAX_HANDOFF_DIFF_CHARS, normalizeWorkNodeId, parseTaskSpec, sanitizeHandoffExcerpt, sanitizeScopePaths,
-} from "./work_task_spec.ts";
+} from "./work_spec_parser.ts";
 
 export {
   VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, WorkControlConflictError, type ArtifactRecord,
@@ -47,7 +47,7 @@ export {
 export {
   authoritativeChanges, evaluateFileScopeGuard, extractCanonicalChangedPaths, extractScopeConstraintsFromGoal,
   formatCrossWorkerHandoffBlock, parseTaskSpec,
-} from "./work_task_spec.ts";
+} from "./work_spec_parser.ts";
 
 const ACP_AGENT_EXECUTOR_CHOICES = new Set<string>(["agy", "claude_code", "codex", "opencode", "pi", "custom"]);
 

@@ -4,24 +4,24 @@ import type {
 } from "../../contracts/acp.ts";
 import type { ApprovalCoordinatorPort } from "../../contracts/approval.ts";
 import type { AcpPermissionDecisionSource, ExecutionBoundary } from "../../contracts/execution.ts";
-export type { AcpExecutionMode, AcpEffortLevel, ResolvedAcpAgentConfig } from "../../contracts/acp.ts";
 import { resolveExecutionPolicy } from "../../execution/execution_policy.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  cleanupWorktreeIsolation, inspectWorktreeChanges, prepareWorktreeIsolation, type WorktreeHandle, type WorktreeSummary,
+  cleanupWorktreeIsolation, inspectWorktreeChanges, prepareWorktreeIsolation, type WorktreeHandle,
 } from "../../../kernel/process_control.ts";
-import { classifyLocalSensitivity, type SideEffectLedger } from "../../../kernel/tool_gateway.ts";
-import type { PermissionMode, BudgetCapMode, ExecutionState, ExecutorCapabilities, ToolExecutionRecord, ToolExecutionStatus, TraceRootKind } from "../../../types.ts";
+import type { SideEffectLedger } from "../../../kernel/tool_gateway.ts";
+import type {
+  PermissionMode, BudgetCapMode, ExecutorCapabilities, ToolExecutionRecord, ToolExecutionStatus,
+  TraceRootKind,
+} from "../../../types.ts";
 import type { ExternalExecutorUsage, TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
 import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import {
-  AcpPromptStallError, AcpPromptTimeoutError, AcpRpcError, AcpStdioClient,
-  DEFAULT_ACP_HARD_STALL_MS, DEFAULT_ACP_SOFT_STALL_MS,
-  type AcpMcpServerConfig,
-  type AcpPermissionResponse, type AcpSessionNewResult, type AcpSessionUpdateEvent, type AcpSessionUpdatePayload,
-  type AcpUsageMetrics,
+  AcpPromptStallError, AcpPromptTimeoutError, AcpRpcError, AcpStdioClient, DEFAULT_ACP_HARD_STALL_MS,
+  DEFAULT_ACP_SOFT_STALL_MS, type AcpMcpServerConfig, type AcpPermissionResponse, type AcpSessionNewResult,
+  type AcpSessionUpdateEvent,
 } from "./acp_client.ts";
 import {
   classifyAcpShellRisk, hasAcpEnvInjection, isHighConfidenceSecretFilePath, extractUnparsedCommandFamilyKeys,
@@ -29,12 +29,9 @@ import {
 } from "../../execution/execution_boundary.ts";
 import {
   computeAcpExactActionFingerprint, DELETE_TOOL_KINDS, DELETE_TOOL_NAME_RE, extractAcpPermissionCommand,
-  extractRequestPaths, isEditAcpRequest, isShellPermissionRequest, parseShellAction, RAW_INPUT_COMMAND_KEYS,
-  RAW_INPUT_PATH_KEYS, SHELL_TOOL_KINDS, SHELL_TOOL_NAMES,
+  extractRequestPaths, isEditAcpRequest, isShellPermissionRequest, parseShellAction,
 } from "../../execution/acp_action.ts";
-export { extractAcpPermissionCommand } from "../../execution/acp_action.ts";
 import { isSensitiveLocalPath } from "../../tools/local_paths.ts";
-export { classifyAcpShellRisk, isHighConfidenceSecretFilePath } from "../../execution/execution_boundary.ts";
 import { buildWorkNotice, classifyWorkAction } from "../../execution/work_notice.ts";
 import { deriveAcpExecutionOutcome, type AcpActionInfo } from "../../execution/outcome.ts";
 import type { AcpRawFrameEvent } from "../../observability/acp_frame_archive.ts";
@@ -49,6 +46,20 @@ import {
   DEFAULT_ACP_TIMEOUT_SEC, disablesAcpHostPolicy, parseArgsString, probeAcpAgentStatus, probeAgentAsync, probeAgentsAsync, VALID_ACP_AGENT_IDS,
   type AcpAgentStatus,
 } from "../../policy/acp_registry.ts";
+import {
+  MAX_ACP_RESULT_PREVIEW_CHARS, redactAcpPreviewText, normalizeAcpToolStatus, statusToExecutionState,
+  extractAcpResultPreview, buildStructuredAcpToolArgs, normalizeUsage, choosePermissionResponse,
+} from "./acp_tool_mapper.ts";
+import {
+  type AcpWorktreeHandoffMetadata, runGitCaptureAsync, readWorktreeHeadCommitAsync,
+  canonicalizePathForCompare, normalizeAcpDiffPath, buildWorktreeHandoffMetadataAsync,
+} from "./acp_worktree.ts";
+
+export type { AcpExecutionMode, AcpEffortLevel, ResolvedAcpAgentConfig } from "../../contracts/acp.ts";
+export { extractAcpPermissionCommand } from "../../execution/acp_action.ts";
+export { classifyAcpShellRisk, isHighConfidenceSecretFilePath } from "../../execution/execution_boundary.ts";
+export { redactAcpPreviewText } from "./acp_tool_mapper.ts";
+export { type AcpWorktreeHandoffMetadata, normalizeAcpDiffPath } from "./acp_worktree.ts";
 
 export interface AcpPermissionBridge {
   ledger: SideEffectLedger;
@@ -79,21 +90,6 @@ export interface AcpExecutorConfig {
   env?: NodeJS.ProcessEnv;
   /** Per-agent profile overrides so concurrent runs for distinct ACP agents never clobber shared config. */
   profiles?: Partial<Record<AcpAgentPresetId, AcpAgentProfile>>;
-}
-
-export interface AcpWorktreeHandoffMetadata {
-  worktreePath: string;
-  repoRoot: string | null;
-  branch: string | null;
-  headSha: string | null;
-  baseCommit: string | null;
-  hasChanges: boolean;
-  changedFiles: string[];
-  changedFilesSummary: string;
-  diffStat: string;
-  nodeId: string;
-  agentId: AcpAgentPresetId;
-  externalConversationId: string | null;
 }
 
 export interface AcpTaskExecutionResult extends TaskExecutionResult {
@@ -192,218 +188,6 @@ function permissionFamily(toolKind: string, toolName: string, isShell: boolean, 
     ?? (keys[0] === "execute:mkdir" ? keys[0] : null);
 }
 
-const MAX_ACP_RESULT_PREVIEW_CHARS = 800;
-
-/**
- * Redacts credentials/secrets and bounds text previews persisted for ACP tool execution details.
- * Defense-in-depth: runs regex scrubbers first, then verifies via kernel `classifyLocalSensitivity`.
- */
-export function redactAcpPreviewText(raw: string, maxChars = MAX_ACP_RESULT_PREVIEW_CHARS): string {
-  let text = raw.replace(/\r\n/g, "\n").trim();
-  if (!text) return "";
-
-  text = text
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, "[REDACTED_PRIVATE_KEY]")
-    .replace(/\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_KEY]")
-    .replace(/\bAIza[0-9A-Za-z_-]{25,}\b/g, "[REDACTED_KEY]")
-    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED_TOKEN]")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_KEY]")
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b/gi, "$1[REDACTED]")
-    .replace(
-      /(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bearer[_-]?token|assistant[_-]?api[_-]?token|bark[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|passcode|token|secret)\b\s*[:=]\s*["']?)([^\s"',;}\n]{6,})(["']?)/gi,
-      "$1[REDACTED]$3",
-    );
-
-  if (classifyLocalSensitivity(text).level === "secret") {
-    return "[已脱敏：检测到疑似敏感凭证，已隐藏输出预览]";
-  }
-
-  if (text.length > maxChars) {
-    return `${text.slice(0, Math.max(16, maxChars - 3)).trimEnd()}...`;
-  }
-  return text;
-}
-
-function normalizeAcpToolStatus(rawStatus: string | undefined, prevStatus: ToolExecutionStatus | undefined): ToolExecutionStatus {
-  const s = (rawStatus ?? "").trim().toLowerCase();
-  if (s === "failed" || s === "error") return "failed";
-  if (s === "rejected" || s === "denied" || s === "cancelled" || s === "canceled") return "rejected";
-  if (s === "completed" || s === "done" || s === "succeeded" || s === "success" || s === "ok") return "completed";
-  if (s === "awaiting_approval" || s === "waiting") return "awaiting_approval";
-  if (s === "pending" || s === "running" || s === "in_progress" || s === "started" || s === "queued") {
-    if (prevStatus === "completed" || prevStatus === "failed" || prevStatus === "rejected") return prevStatus;
-    return "pending";
-  }
-  return prevStatus ?? "pending";
-}
-
-function statusToExecutionState(status: ToolExecutionStatus): ExecutionState {
-  if (status === "completed") return "succeeded";
-  if (status === "failed") return "failed";
-  if (status === "rejected") return "cancelled";
-  if (status === "unknown") return "unknown";
-  if (status === "pending") return "dispatching";
-  return "not_started";
-}
-
-function extractAcpResultPreview(u: AcpSessionUpdatePayload): string | null {
-  let rawText = "";
-  if (typeof u.rawOutput === "string") {
-    rawText = u.rawOutput;
-  } else if (u.rawOutput && typeof u.rawOutput === "object" && !Array.isArray(u.rawOutput)) {
-    const obj = u.rawOutput as Record<string, unknown>;
-    const parts: string[] = [];
-    for (const key of ["stdout", "output", "text", "result", "message"] as const) {
-      if (typeof obj[key] === "string" && obj[key].trim()) parts.push(obj[key].trim());
-    }
-    if (typeof obj.stderr === "string" && obj.stderr.trim()) {
-      parts.push(parts.length > 0 ? `[stderr] ${obj.stderr.trim()}` : obj.stderr.trim());
-    }
-    rawText = parts.length > 0 ? parts.join("\n") : JSON.stringify(obj);
-  } else if (u.rawOutput !== undefined && u.rawOutput !== null) {
-    rawText = String(u.rawOutput);
-  }
-
-  if (!rawText.trim() && u.content) {
-    if (!Array.isArray(u.content)) {
-      if (typeof u.content.text === "string") rawText = u.content.text;
-    } else {
-      const blocks: string[] = [];
-      for (const b of u.content) {
-        if (!b || typeof b !== "object") continue;
-        if (typeof b.text === "string" && b.text.trim()) {
-          blocks.push(b.text.trim());
-        } else if (b.content && typeof b.content.text === "string" && b.content.text.trim()) {
-          blocks.push(b.content.text.trim());
-        } else if (b.type === "diff" && typeof b.path === "string" && b.path.trim()) {
-          blocks.push(`diff: ${b.path.trim()}`);
-        }
-      }
-      rawText = blocks.join("\n");
-    }
-  }
-
-  const preview = redactAcpPreviewText(rawText, MAX_ACP_RESULT_PREVIEW_CHARS);
-  return preview || null;
-}
-
-function sanitizeRawInputObject(rawInput: Record<string, unknown> | undefined): Record<string, unknown> {
-  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return {};
-  const out: Record<string, unknown> = {};
-  let count = 0;
-  for (const [k, v] of Object.entries(rawInput)) {
-    if (count >= 12) break;
-    if (v === undefined || v === null) continue;
-    if (typeof v === "string") {
-      out[k] = redactAcpPreviewText(v, 300);
-      count += 1;
-    } else if (typeof v === "number" || typeof v === "boolean") {
-      out[k] = v;
-      count += 1;
-    } else if (Array.isArray(v) && v.every((x) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")) {
-      out[k] = v.slice(0, 8).map((x) => (typeof x === "string" ? redactAcpPreviewText(x, 120) : x));
-      count += 1;
-    }
-  }
-  return out;
-}
-
-function buildStructuredAcpToolArgs(
-  u: AcpSessionUpdatePayload,
-  prevArgs: Record<string, unknown> | undefined,
-  hint: AcpToolCallInfo | undefined,
-): { args: Record<string, unknown>; extractedCommand: string | null; toolKind: string } {
-  const args: Record<string, unknown> = {
-    ...(prevArgs ?? {}),
-    ...sanitizeRawInputObject(hint?.rawInput),
-    ...sanitizeRawInputObject(u.rawInput),
-  };
-
-  const prevKind = typeof prevArgs?.kind === "string" ? prevArgs.kind : "";
-  const toolKind = (u.kind || hint?.kind || prevKind || "other").trim().toLowerCase();
-  const toolName = (u.name || hint?.name || "").trim().toLowerCase();
-  const rawTitle = (u.title || hint?.title || u.name || hint?.name || (typeof prevArgs?.title === "string" ? prevArgs.title : "")).trim();
-
-  const syntheticReq: AcpPermissionRequest = {
-    requestId: u.toolCallId ?? "update",
-    sessionId: "",
-    title: rawTitle || undefined,
-    toolCall: {
-      toolCallId: u.toolCallId,
-      title: u.title || hint?.title,
-      name: u.name || hint?.name,
-      kind: toolKind,
-      rawInput: u.rawInput ?? hint?.rawInput,
-      locations: u.locations ?? hint?.locations,
-    },
-    options: [],
-  };
-
-  const hasRawCommandKey = Boolean(
-    (u.rawInput && RAW_INPUT_COMMAND_KEYS.some((k) => k in u.rawInput!))
-    || (hint?.rawInput && RAW_INPUT_COMMAND_KEYS.some((k) => k in hint.rawInput!)),
-  );
-  const isShellLike = SHELL_TOOL_KINDS.has(toolKind) || SHELL_TOOL_NAMES.has(toolName);
-  let extractedCommand: string | null = null;
-  if (hasRawCommandKey || (isShellLike && !prevArgs?.command)) {
-    extractedCommand = extractAcpPermissionCommand(syntheticReq);
-  }
-  if (!extractedCommand && typeof prevArgs?.command === "string" && prevArgs.command.trim()) {
-    extractedCommand = prevArgs.command.trim();
-  }
-
-  const pathSet = new Set<string>();
-  const addPath = (val: unknown): void => {
-    if (typeof val === "string" && val.trim()) {
-      const cleaned = redactAcpPreviewText(val.trim(), 240);
-      if (cleaned) pathSet.add(cleaned);
-    }
-  };
-  if (Array.isArray(prevArgs?.paths)) for (const p of prevArgs.paths) addPath(p);
-  addPath(prevArgs?.path);
-  for (const loc of hint?.locations ?? []) addPath(loc?.path);
-  for (const loc of u.locations ?? []) addPath(loc?.path);
-  if (Array.isArray(u.content)) {
-    for (const block of u.content) {
-      if (block?.type === "diff") addPath(block.path);
-    }
-  }
-  for (const inputObj of [hint?.rawInput, u.rawInput]) {
-    if (!inputObj || typeof inputObj !== "object") continue;
-    for (const key of RAW_INPUT_PATH_KEYS) {
-      addPath(inputObj[key]);
-    }
-    if (typeof inputObj.url === "string" && inputObj.url.trim()) {
-      args.url = redactAcpPreviewText(inputObj.url.trim(), 300);
-    } else if (typeof inputObj.Url === "string" && inputObj.Url.trim()) {
-      args.url = redactAcpPreviewText(inputObj.Url.trim(), 300);
-    }
-    for (const qKey of ["query", "Query", "pattern", "Pattern"] as const) {
-      if (typeof inputObj[qKey] === "string" && inputObj[qKey].trim()) {
-        args.query = redactAcpPreviewText(inputObj[qKey].trim(), 240);
-        break;
-      }
-    }
-  }
-
-  const paths = Array.from(pathSet).slice(0, 8);
-  if (paths.length > 0) {
-    args.paths = paths;
-    args.path = paths[0]!;
-  }
-  if (extractedCommand) {
-    args.command = redactAcpPreviewText(extractedCommand, 400);
-  }
-  if (rawTitle) {
-    args.title = redactAcpPreviewText(rawTitle, 200);
-  }
-  if (toolKind) {
-    args.kind = toolKind;
-  }
-
-  return { args, extractedCommand, toolKind };
-}
-
 const EFFORT_TO_THOUGHT_LEVEL: Record<Exclude<AcpEffortLevel, "">, string> = {
   low: "Low",
   medium: "Medium",
@@ -411,31 +195,6 @@ const EFFORT_TO_THOUGHT_LEVEL: Record<Exclude<AcpEffortLevel, "">, string> = {
   xhigh: "Extra",
   max: "Max",
 };
-
-function normalizeUsage(raw?: AcpUsageMetrics): ExternalExecutorUsage | undefined {
-  if (!raw) return undefined;
-  return {
-    inputTokens: Number(raw.inputTokens ?? 0),
-    outputTokens: Number(raw.outputTokens ?? 0),
-    thinkingTokens: Number(raw.thinkingTokens ?? 0),
-    cacheReadTokens: Number(raw.cacheReadTokens ?? 0),
-    totalTokens: Number(raw.totalTokens ?? 0),
-  };
-}
-
-function choosePermissionResponse(
-  options: readonly AcpPermissionOption[],
-  decision: "approved" | "rejected" | "cancelled",
-  preferredOptionId?: string,
-): AcpPermissionResponse {
-  const allowed = (o: AcpPermissionOption) => decision === "approved" ? o.kind === "allow_once"
-    : decision === "rejected" && (o.kind === "reject_once" || o.kind === "reject_always");
-  const picked = options.find(o => o.optionId === preferredOptionId && allowed(o))
-    ?? options.find(o => allowed(o) && o.kind !== "reject_always")
-    ?? options.find(allowed);
-  return picked ? { outcome: { outcome: "selected", optionId: picked.optionId } }
-    : { outcome: { outcome: "cancelled" } };
-}
 
 function formatArgsForProfile(args: readonly string[]): string {
   return args
@@ -456,138 +215,6 @@ function cloneProfilesMap(
     }
   }
   return copy;
-}
-
-async function runGitCaptureAsync(
-  args: readonly string[],
-  cwd: string,
-  timeoutMs = 4000,
-): Promise<{ ok: boolean; stdout: string }> {
-  let proc: ReturnType<typeof Bun.spawn> | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    proc = Bun.spawn(["git", ...args], {
-      cwd,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    timer = setTimeout(() => {
-      try { proc?.kill("SIGKILL"); } catch { /* already exited */ }
-    }, timeoutMs);
-    timer.unref?.();
-    const stdoutPromise = proc.stdout && typeof proc.stdout !== "number"
-      ? new Response(proc.stdout).text()
-      : Promise.resolve("");
-    const [exitCode, stdout] = await Promise.all([proc.exited, stdoutPromise]);
-    return { ok: exitCode === 0, stdout };
-  } catch {
-    return { ok: false, stdout: "" };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-async function readWorktreeHeadCommitAsync(worktreePath: string): Promise<string | null> {
-  const res = await runGitCaptureAsync(["rev-parse", "HEAD"], worktreePath, 3000);
-  const sha = res.stdout.trim();
-  return res.ok && /^[0-9a-f]{7,64}$/i.test(sha) ? sha : null;
-}
-
-async function readWorktreeBranchNameAsync(worktreePath: string): Promise<string | null> {
-  const res = await runGitCaptureAsync(["symbolic-ref", "--short", "HEAD"], worktreePath, 3000);
-  return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
-}
-
-function canonicalizePathForCompare(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  const trailingSegments: string[] = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const real = fs.realpathSync(cursor);
-      return trailingSegments.length > 0 ? path.join(real, ...trailingSegments.reverse()) : real;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return resolved;
-      trailingSegments.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-export function normalizeAcpDiffPath(rawPath: string, baseDir?: string | null): string {
-  const trimmed = rawPath.trim();
-  if (!trimmed) return "";
-  if (baseDir && path.isAbsolute(trimmed)) {
-    const canonicalBase = canonicalizePathForCompare(baseDir);
-    const canonicalTarget = canonicalizePathForCompare(trimmed);
-    const rel = path.relative(canonicalBase, canonicalTarget);
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      return rel.split(path.sep).join("/");
-    }
-  }
-  return trimmed.replace(/\\/g, "/");
-}
-
-async function readWorktreeCommitRangeChangesAsync(
-  worktreePath: string,
-  baseCommit: string | null,
-  headCommit: string | null,
-): Promise<{ files: string[]; diffStat: string }> {
-  if (!baseCommit || !headCommit || baseCommit === headCommit) {
-    return { files: [], diffStat: "" };
-  }
-  const [namesRes, statRes] = await Promise.all([
-    runGitCaptureAsync(["-c", "core.quotepath=false", "diff", "--name-only", `${baseCommit}..${headCommit}`], worktreePath, 4000),
-    runGitCaptureAsync(["-c", "core.quotepath=false", "diff", "--stat", `${baseCommit}..${headCommit}`], worktreePath, 4000),
-  ]);
-  const files = namesRes.ok
-    ? namesRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-    : [];
-  const diffStat = statRes.ok ? statRes.stdout.trim() : "";
-  return { files, diffStat };
-}
-
-async function buildWorktreeHandoffMetadataAsync(params: {
-  worktree: WorktreeHandle;
-  wtSummary: WorktreeSummary | null;
-  agentConfig: ResolvedAcpAgentConfig;
-  externalConversationId: string | null;
-}): Promise<AcpWorktreeHandoffMetadata> {
-  const { worktree, wtSummary, agentConfig, externalConversationId } = params;
-  const baseCommit = wtSummary?.baseCommit ?? worktree.baseCommit ?? null;
-  const headSha = wtSummary?.headCommit ?? null;
-  const exists = fs.existsSync(worktree.worktreePath);
-  const [branch, committed] = exists
-    ? await Promise.all([
-        readWorktreeBranchNameAsync(worktree.worktreePath),
-        readWorktreeCommitRangeChangesAsync(worktree.worktreePath, baseCommit, headSha),
-      ])
-    : [null, { files: [], diffStat: "" }];
-  const mergedFiles = new Set<string>();
-  for (const f of wtSummary?.changedFiles ?? []) mergedFiles.add(f);
-  for (const f of committed.files) mergedFiles.add(f);
-  const changedFiles = Array.from(mergedFiles);
-  const diffStat = [wtSummary?.diffStat?.trim(), committed.diffStat.trim()].filter(Boolean).join("\n");
-  const hasChanges = Boolean(wtSummary?.hasChanges || committed.files.length > 0 || (baseCommit && headSha && baseCommit !== headSha));
-  const changedFilesSummary = changedFiles.length === 0
-    ? "no file changes"
-    : `${changedFiles.length} file(s): ${changedFiles.slice(0, 12).join(", ")}${changedFiles.length > 12 ? ` (+${changedFiles.length - 12} more)` : ""}`;
-  return {
-    worktreePath: worktree.worktreePath,
-    repoRoot: worktree.repoRoot,
-    branch,
-    headSha,
-    baseCommit,
-    hasChanges,
-    changedFiles,
-    changedFilesSummary,
-    diffStat,
-    nodeId: agentConfig.nodeId,
-    agentId: agentConfig.agentId,
-    externalConversationId,
-  };
 }
 
 function isRecoverableSessionLoadError(err: unknown): boolean {
