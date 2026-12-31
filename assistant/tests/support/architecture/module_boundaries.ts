@@ -42,10 +42,11 @@ export const dependencies = {
     "model_access", "model_wire", "observability", "orchestration", "providers", "runtime", "tools",
   ],
   node: ["types", "kernel", "policy", "orchestration", "tools"],
-  main: [
+  bootstrap: [
     "types", "kernel", "cards", "cognition", "core", "eval", "execution", "extensions", "identity",
     "memory", "model_access", "observability", "orchestration", "providers", "runtime", "server", "tools",
   ],
+  main: ["kernel", "orchestration", "runtime", "server", "bootstrap"],
 };
 
 type Module = keyof typeof dependencies;
@@ -72,6 +73,7 @@ const agentDirs = [
 export function owner(file: string): Module | undefined {
   if (file.startsWith("kernel/")) return "kernel";
   if (file.startsWith("node/")) return "node";
+  if (file.startsWith("bootstrap/")) return "bootstrap";
   return owners.get(file) ?? agentDirs.find(dir => file.startsWith(`agent/${dir}/`));
 }
 

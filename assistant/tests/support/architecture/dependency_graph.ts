@@ -82,8 +82,8 @@ export function dependencyGraphs(srcDir: string) {
           const arg = node.arguments[0];
           if (arg && ts.isStringLiteralLike(arg)) {
             add(arg.text, line(), true);
-          } else if (dynamic && from === "main.ts" && arg?.getText(file) === '`${wtKernelPath}?t=${Date.now()}`') {
-            add("./agent/identity/kernel_prompt.ts", line(), true);
+          } else if (dynamic && from === "bootstrap/evolution.ts" && arg?.getText(file) === '`${wtKernelPath}?t=${Date.now()}`') {
+            add("../agent/identity/kernel_prompt.ts", line(), true);
           } else {
             throw new Error(`Unregistered computed dependency at ${from}:${line()}`);
           }
