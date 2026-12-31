@@ -102,6 +102,24 @@ interface HistoryItem { status?: { status_str?: string; completed?: boolean }; o
 
 export class LocalImageService {
   private queue = Promise.resolve();
+  private readSessionState?: (sessionId: string) => string | undefined;
+
+  setSessionStateReader(reader: (sessionId: string) => string | undefined) {
+    this.readSessionState = reader;
+  }
+
+  async requestStateExtraction(instructions: string, input: string, signal: AbortSignal) {
+    const settings = this.getSettings();
+    if (!settings.enabled) return null;
+    validateLanEndpointUrl(settings.promptLlmUrl);
+    const response = await this.request(settings.promptLlmUrl, AbortSignal.any([signal, AbortSignal.timeout(25_000)]), {
+      model: settings.promptModel, temperature: 0.1, max_tokens: 768, stream: false,
+      messages: [{ role: "system", content: instructions }, { role: "user", content: input }],
+    });
+    const result = await response.json() as { choices: { message: { content: string }; finish_reason?: string }[] };
+    const choice = result.choices[0];
+    return choice?.finish_reason === "length" ? null : choice?.message.content ?? null;
+  }
   private readonly jobs = new Map<string, { sessionId: string; messageId: string; controller: AbortController }>();
 
   constructor(private readonly db: KernelDatabase, private readonly emit: (event: RuntimeEvent) => void,
@@ -281,7 +299,8 @@ export class LocalImageService {
     }
     checkSecrets(sceneZh);
     const traits = personas.filter(p => p.appearance).map(({ name, appearance }) => ({ name, appearance }));
-    const content = JSON.stringify({ immutableTraits: traits, sceneZh });
+    const CurrentState = this.readSessionState?.(sessionId);
+    const content = JSON.stringify({ immutableTraits: traits, sceneZh, ...(CurrentState && { CurrentState }) });
     checkSecrets(content);
     const id = crypto.randomUUID();
     const pending: MessageGeneratedImage = { id, status: "pending", sceneZh, style, seed, createdAt: new Date().toISOString() };

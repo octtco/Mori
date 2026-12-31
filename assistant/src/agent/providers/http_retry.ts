@@ -176,7 +176,7 @@ export function isPersonaMemoryDistill(request: ModelProviderRequest): boolean {
 
 export function retryOptions(options: ProviderRetryOptions, request: ModelProviderRequest) {
   return {
-    maxRetries: isDirector(request) || isPersonaMemoryDistill(request) ? 0 : options.maxRetries,
+    maxRetries: isDirector(request) || isPersonaMemoryDistill(request) || request.promptCacheKey?.endsWith(":side_chat_state") ? 0 : options.maxRetries,
     baseDelayMs: options.retryBaseDelayMs, signal: request.signal, onRetry: request.onRetry,
     isOutputChunk: (c: ModelStreamChunk) => c.type === "tool_call" || c.type === "completed" || c.text.length > 0,
   };

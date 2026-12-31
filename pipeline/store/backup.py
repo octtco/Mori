@@ -19,6 +19,7 @@ logs/.*.lock
 # Private runtime databases, traces, backups, personas & derived memories stay strictly local on disk
 assistant/persona_memory/
 assistant/side_chat_images/
+assistant/side_chat_states/
 assistant/assistant.sqlite
 assistant/assistant.sqlite-*
 assistant/trace/
@@ -33,6 +34,7 @@ assistant/personas/
 PRIVATE_DATA_EXCLUDES = (
     "assistant/persona_memory/",
     "assistant/side_chat_images/",
+    "assistant/side_chat_states/",
     "assistant/assistant.sqlite",
     "assistant/assistant.sqlite-*",
     "assistant/trace/",
@@ -47,6 +49,7 @@ PRIVATE_DATA_EXCLUDES = (
 PRIVATE_PATH_PREFIXES = (
     "assistant/persona_memory/",
     "assistant/side_chat_images/",
+    "assistant/side_chat_states/",
     "assistant/assistant.sqlite",
     "assistant/trace/",
     "assistant/tool_replay/",

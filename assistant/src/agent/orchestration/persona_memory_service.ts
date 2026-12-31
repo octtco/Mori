@@ -2,7 +2,7 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { MessageRecord, PersonaCard, RuntimeEvent, SessionRecord, SideChatSpec } from "../../types.ts";
-import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
+import { eligiblePersonaIdsForSpec, resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
 import {
   computeBindingScope,
@@ -67,12 +67,6 @@ function isControlOrSystemMessage(msg: MessageRecord): boolean {
 
 function isMessageSecret(msg: MessageRecord): boolean {
   return classifyLocalSensitivity(msg.content).level === "secret" || detectInlineSecretPattern([msg.content]);
-}
-
-function eligiblePersonaIdsForSpec(spec: SideChatSpec): string[] {
-  if (spec.mode === "chat_only" && spec.personaId) return [spec.personaId];
-  if (spec.mode === "group_chat" && spec.participantPersonaIds?.length) return [...spec.participantPersonaIds];
-  return [];
 }
 
 function domainForSpec(spec: SideChatSpec): PersonaMemoryDomain {
@@ -170,6 +164,7 @@ export class PersonaMemoryService {
     const checkSourceLive = (src: PersonaMemorySource): { ok: boolean; validMsgIds: Set<string> } => {
       const cached = sessionLiveCache.get(src.sessionId);
       if (cached) return cached;
+      if (params.spec.allowCrossSessionPersonaMemory === false && src.sessionId !== params.session.id) return { ok: false, validMsgIds: new Set<string>() };
       const srcSession = this.db.getSession(src.sessionId);
       const srcPolicy = resolveSideChatCapabilities(srcSession);
       const srcSpec = srcPolicy.spec;

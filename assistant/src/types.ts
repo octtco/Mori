@@ -169,6 +169,7 @@ export const SYNC_DOMAIN_POLICY: Readonly<Record<string, SyncEntityClass>> = {
   "tool_spills": "device_local_only",
   "tool_replay": "device_local_only",
   "side_chat_images": "device_local_only",
+  "side_chat_states": "device_local_only",
   "keychain_secrets": "device_local_only",
   "local_device_identity": "device_local_only",
 } as const;
@@ -565,6 +566,7 @@ export interface SideChatSpec {
   modelBinding: SideChatModelBinding;
   personaId?: string | null;           // 仅 chat_only（null = Alcor）
   participantPersonaIds?: string[];    // 仅 group_chat（2..4 个去重 ID）
+  allowCrossSessionPersonaMemory?: boolean;
   includeUserProfile?: boolean;        // 仅定制人设 chat_only / group_chat，默认 false
   scenePrompt?: string | null;         // 置顶背景/剧情设定（≤ 4000 字符）
   maxAutoReplies?: number;             // 仅 group_chat（默认 4，范围 2..6）
@@ -607,6 +609,7 @@ export interface SideChatRecord {
   personaId?: string | null;
   participantPersonaIds?: string[];
   includeUserProfile?: boolean;
+  allowCrossSessionPersonaMemory?: boolean;
   scenePrompt?: string | null;
   maxAutoReplies?: number;
   illustrationMode?: "off" | "model";

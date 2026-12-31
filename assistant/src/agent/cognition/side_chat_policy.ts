@@ -5,7 +5,7 @@ type Session = Pick<SessionRecord, "channel" | "taskSpecJson" | "lockedProvider"
 export const validSideId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id);
 const specFields = new Set([
   "version", "mode", "privacyMode", "modelBinding", "personaId", "participantPersonaIds",
-  "includeUserProfile", "scenePrompt", "maxAutoReplies", "directorMode", "illustrationMode",
+  "includeUserProfile", "allowCrossSessionPersonaMemory", "scenePrompt", "maxAutoReplies", "directorMode", "illustrationMode",
 ]);
 const cloudFields = new Set([
   "kind", "slot", "provider", "model", "protocol", "normalizedBaseUrl", "channelDataScope", "companionProvider",
@@ -72,6 +72,12 @@ function validateParticipants({ mode, participantPersonaIds: ids, directorMode, 
   }
 }
 
+export function eligiblePersonaIdsForSpec(spec: SideChatSpec): string[] {
+  if (spec.mode === "chat_only" && spec.personaId) return [spec.personaId];
+  if (spec.mode === "group_chat" && spec.participantPersonaIds?.length) return [...spec.participantPersonaIds];
+  return [];
+}
+
 export function validateSideChatSpec(spec: SideChatSpec): SideChatSpec {
   if (!spec || spec.version !== 2 || Object.keys(spec).some(key => !specFields.has(key))) {
     throw new Error("Invalid side chat configuration.");
@@ -89,6 +95,8 @@ export function validateSideChatSpec(spec: SideChatSpec): SideChatSpec {
   if (illustrationMode === "model" && spec.mode === "standard") {
     throw new Error("Invalid illustration mode.");
   }
+  if (spec.allowCrossSessionPersonaMemory !== undefined && (typeof spec.allowCrossSessionPersonaMemory !== "boolean"
+    || (!spec.personaId && !spec.participantPersonaIds))) throw new Error("Invalid cross-session memory option.");
   validateBinding(spec);
   validateParticipants(spec);
   if (spec.participantPersonaIds) Object.freeze(spec.participantPersonaIds);

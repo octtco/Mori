@@ -129,6 +129,7 @@ export class SessionConcurrencyController {
 // --- Core Assistant Runtime Turn Loop ---
 
 export interface PersonaMemoryRuntimeHooks {
+  readSideChatState?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
   readPersonaMemory?: (params: {
     personaId: string;
     session: SessionRecord;
@@ -145,6 +146,7 @@ export interface RuntimeOptions {
   localImageService?: LocalImageService;
   readGlobalMemory?: (session: SessionRecord, query: string, allowRestricted: boolean) => string;
   readPersonaMemory?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
+  readSideChatState?: PersonaMemoryRuntimeHooks["readSideChatState"];
   onMessagesSupersededSync?: PersonaMemoryRuntimeHooks["onMessagesSupersededSync"];
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
   traceStore?: TraceStore;
@@ -832,6 +834,7 @@ export class AssistantRuntime {
 
   public setPersonaMemoryHooks(hooks: PersonaMemoryRuntimeHooks): void {
     this.opts.readPersonaMemory = hooks.readPersonaMemory;
+    this.opts.readSideChatState = hooks.readSideChatState;
     this.opts.onMessagesSupersededSync = hooks.onMessagesSupersededSync;
   }
 
@@ -869,12 +872,15 @@ export class AssistantRuntime {
       const relayMeta = baton;
       const speakerId = relayMeta?.speakerPersonaId ?? spec.personaId ?? "";
       const profile = spec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
-      const readPersonaMemory = this.opts.readPersonaMemory;
+      const { readPersonaMemory, readSideChatState } = this.opts;
       batonContext = {
         kind: "persona",
         speakerId,
         profile,
         baton: relayMeta,
+        readState: speakerId && readSideChatState
+          ? budget => readSideChatState({ personaId: speakerId, session, spec, ...budget })
+          : undefined,
         readMemory: speakerId && readPersonaMemory
           ? (budget: PersonaMemoryBudgetRequest) => readPersonaMemory({ personaId: speakerId, session, spec, ...budget })
           : undefined,

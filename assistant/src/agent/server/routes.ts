@@ -10,6 +10,8 @@ import {
 import { discoverLocalModels, LocalModelConflict } from "../execution/local_models.ts";
 import { RelayConflict, type RelayHandle } from "../execution/group_chat_orchestrator.ts";
 import { BindingError, checkBinding, referencedPersonas } from "../execution/side_chat_model.ts";
+import type { SideChatStateService } from "../orchestration/side_chat_state_service.ts";
+import { SideChatStateCorruptError, SideChatStatePreconditionError, SideChatStateUnavailableError } from "../execution/side_chat_state_store.ts";
 import type { PersonaMemoryService } from "../orchestration/persona_memory_service.ts";
 import type { LocalImageService } from "../execution/local_image_service.ts";
 import { PullGroupConflict, type SideChatManager } from "../execution/side_chats.ts";
@@ -108,6 +110,7 @@ export interface ApiRouterDeps {
   localImageService?: LocalImageService;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   personaMemory?: PersonaMemoryService;
+  sideChatState?: SideChatStateService;
   inlineCards?: InlineCardsService;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
@@ -143,13 +146,16 @@ async function withRestorePause(deps: ApiRouterDeps, restore: () => Response): P
   let started = false;
   let restoreSucceeded = false;
   try {
-    const [rtIdle, wkIdle, pmIdle] = await Promise.all([
+    const [rtIdle, wkIdle, pmIdle, stateIdle] = await Promise.all([
       deps.runtime.quiesce(5000),
       deps.workSessions.quiesce(5000),
       deps.personaMemory ? deps.personaMemory.quiesce(5000) : Promise.resolve(true),
+      deps.sideChatState?.quiesce(5000) ?? true,
     ]);
-    if (!rtIdle || !wkIdle || !pmIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
+    if (!rtIdle || !wkIdle || !pmIdle || !stateIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
     deps.personaMemory?.beginRestore();
+    try { deps.sideChatState?.beginRestore(); }
+    catch (error) { deps.personaMemory?.finishRestore(false); throw error; }
     started = true;
     const response = restore();
     restoreSucceeded = response.status >= 200 && response.status < 300;
@@ -159,8 +165,10 @@ async function withRestorePause(deps: ApiRouterDeps, restore: () => Response): P
     // If restore failed AFTER database swap, finishRestore(false) keeps .restoring fail-closed!
     if (started) {
       if (restoreSucceeded) {
+        if (deps.sideChatState?.store.isRestoring()) deps.sideChatState.finishRestore(true);
         if (deps.personaMemory?.store.isRestoring()) deps.personaMemory.finishRestore(true);
       } else {
+        deps.sideChatState?.finishRestore(false);
         deps.personaMemory?.finishRestore(false);
       }
     }
@@ -774,6 +782,26 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     const input = await readJsonObject(req);
     if (input.privacyMode === "local_only" && !hasV2(req)) return err("Upgrade required.", 426);
     return json({ sideChat: deps.sideChats.createSideChat(input) }, 201);
+  }
+  const stateRoute = /^\/api\/side-chats\/([^/]+)\/state$/.exec(p);
+  if (stateRoute) {
+    const id = decodeURIComponent(stateRoute[1]!);
+    const { spec } = resolveSideChatCapabilities(deps.db.getSession(id));
+    if (!spec || (spec.mode !== "group_chat" && !spec.personaId)) return err("Side chat not found.", 404);
+    if (spec.privacyMode === "local_only" && !hasV2(req)) return err("Upgrade required.", 426);
+    if (!deps.sideChatState) return err("Side chat state unavailable.", 503);
+    if (m === "GET") {
+      const view = deps.sideChatState.getViewForSession(id);
+      if (!view) return err("Side chat not found.", 404);
+      return json({ state: view.state }, 200, { "Cache-Control": "no-store", ETag: `"${view.state.versionToken}"` });
+    }
+    if (m === "DELETE") {
+      const match = req.headers.get("If-Match");
+      const token = match === null || match === "*" ? undefined : (parseIfMatch(req) ?? "");
+      const result = deps.sideChatState.clearStateForSession(id, token);
+      return result ? json(result, 200, { "Cache-Control": "no-store" }) : err("Side chat not found.", 404);
+    }
+    return err("Method not allowed.", 405);
   }
   const singleSide = /^\/api\/side-chats\/([^/]+)$/.exec(p);
   if (singleSide && m === "PATCH") return json({ sideChat: deps.sideChats.patchSideChat(decodeURIComponent(singleSide[1]!), await readJsonObject(req)) });
@@ -1672,6 +1700,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!fs.lstatSync(backupPath, { throwIfNoEntry: false })?.isFile()) return err("Backup file not found.");
     } catch (e) { return err(e instanceof Error ? e.message : String(e), 400); }
     return withRestorePause(deps, () => {
+      deps.sideChatState?.markRestoreSwapped();
       deps.personaMemory?.markRestoreSwapped();
       const result = deps.backupService.restoreFromBackup(backupPath);
       // R02: Enforce T5 revocations, rebuild derived cognitive_index, and reload in-memory caches after SQLite restore!
@@ -3075,22 +3104,23 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
     catch (error) { if (error instanceof URIError) return err("Malformed session id."); throw error; }
   }
   const policy = resolveSideChatCapabilities(boundSession);
+  const isStatePath = /^\/api\/side-chats\/[^/]+\/state$/.test(url.pathname);
   const isPrivatePersonaMemoryPath = /^\/api\/personas\/[^/]+\/memory$/.test(url.pathname)
     || url.pathname === "/api/side-chats/persona-recents"
     || /^\/api\/side-chats\/[^/]+\/pull-group$/.test(url.pathname);
   const finalizeResponse = (res: Response): Response => {
-    if (isPrivatePersonaMemoryPath) {
+    if (isStatePath || isPrivatePersonaMemoryPath) {
       if (res.headers.get("Cache-Control") === "no-store") return res;
       const headers = new Headers(res.headers);
       headers.set("Cache-Control", "no-store");
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
+    if (url.pathname === "/api/side-chats" || (boundSession && policy.isLocalOnly)) return res;
     // Polling remains read-only even when a cold Keychain lookup crosses the slow trace threshold.
     if (method === "GET" && /^\/api\/settings\/(?:models|cloud-(?:models|providers))(?:\/|$)/.test(url.pathname)) return res;
     // A fully deduplicated batch is read-only, including the trace database.
     if (method === "POST" && url.pathname === CLOUD_MODEL_BATCH_PATH && res.status === 200) return res;
     if (url.pathname === "/api/settings/local-models/discover") return res;
-    if (policy.isLocalOnly && /^\/api\/side-chats\/[^/]+\/(?:images\/[^/]+|messages\/[^/]+\/illustrate)$/.test(url.pathname)) return res;
     const existingTraceId = res.headers.get("X-Trace-Id");
     if (existingTraceId) {
       return withTraceHeaders(res, existingTraceId);
@@ -3139,7 +3169,7 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
   return runWithTraceContext({ traceId: requestTraceId, spanId: requestSpanId, rootKind: "http_request", clientRequestId }, async () => {
     try {
       if (boundSession?.channel === "web_sidechat") {
-        if (policy.isLocalOnly && !hasV2(req)) return err("Upgrade required.", 426);
+        if (policy.isLocalOnly && !hasV2(req)) return finalizeResponse(err("Upgrade required.", 426));
         const path = resource![3] ?? "";
         if (policy.corrupt && method !== "GET" && !(method === "DELETE" && resource?.[1] === "side-chats")) return err("Invalid side chat configuration.", 403);
         if ((!policy.allowBringBack && /^\/(preview|bring-back|distill)$/.test(path))
@@ -3152,6 +3182,12 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
       return finalizeResponse(res);
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : String(error);
+      if (isStatePath) {
+        if (error instanceof SideChatStatePreconditionError) return finalizeResponse(err("State version changed.", 412));
+        if (error instanceof SideChatStateCorruptError) return finalizeResponse(err("Invalid side chat state.", 409));
+        if (error instanceof SideChatStateUnavailableError) return finalizeResponse(err("Side chat state unavailable.", 503));
+        return finalizeResponse(err("Side chat state request failed.", 500));
+      }
       const safeMessage = isPrivatePersonaMemoryPath
         ? (error instanceof PersonaMemoryPreconditionError
           ? error.message

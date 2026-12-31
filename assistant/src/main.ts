@@ -20,6 +20,7 @@ import { AssistantBackupService, ForgetAndBackupService } from "./agent/orchestr
 import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
+import { SideChatStateService, type SideChatStateServiceOptions } from "./agent/orchestration/side_chat_state_service.ts";
 import { PersonaMemoryService, type PersonaMemoryServiceOptions } from "./agent/orchestration/persona_memory_service.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
 import {
@@ -170,7 +171,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
   localImageService: LocalImageService;
-  sideChats: SideChatManager; personaMemory: PersonaMemoryService; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
+  sideChatState: SideChatStateService; sideChats: SideChatManager; personaMemory: PersonaMemoryService; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
@@ -218,6 +219,7 @@ export interface BootstrapOverrides {
   fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
   personaMemoryOptions?: PersonaMemoryServiceOptions;
+  sideChatStateOptions?: SideChatStateServiceOptions;
   debugWireCapture?: DebugWireCaptureMode;
 }
 
@@ -1364,11 +1366,13 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     worktreesBaseDir,
   );
   let routinesRef: RoutineManager | null = null;
+  let sideChatStateRef: SideChatStateService | null = null;
   let personaMemoryRef: PersonaMemoryService | null = null;
   let sideChatsRef: SideChatManager | null = null;
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, (context) => {
     runtime.resetAfterRestore();
     personaMemoryRef?.finishRestore(true);
+    sideChatStateRef?.finishRestore(true);
     sideChatsRef?.clearRecentPulls();
     workSessions.reloadArtifactsFromDisk();
     identity.reloadFromDisk();
@@ -1442,22 +1446,43 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     ...overrides.personaMemoryOptions,
   });
   personaMemoryRef = personaMemory;
+  const sideChatState = new SideChatStateService(db, gateway, runtime, localImageService, {
+    disableBackgroundTimers: overrides.disableBackgroundTimers,
+    ...overrides.sideChatStateOptions,
+  });
+  sideChatStateRef = sideChatState;
+  localImageService.setSessionStateReader(id => sideChatState.readSceneContextForImage(id));
   runtime.setPersonaMemoryHooks({
+    readSideChatState: p => sideChatState.readStateForPrompt(p),
     readPersonaMemory: (p) => personaMemory.readMemoryForPrompt(p),
-    onMessagesSupersededSync: (sid, ids) => personaMemory.onMessagesSupersededSync(sid, ids),
+    onMessagesSupersededSync: (sid, ids) => {
+      sideChatState.onMessagesSupersededSync(sid, ids);
+      personaMemory.onMessagesSupersededSync(sid, ids);
+    },
   });
   sideChats.setPersonaMemoryHooks({
-    onSessionDeleting: (sid) => personaMemory.onSessionDeleting(sid),
-    onSessionDeleted: (sid) => personaMemory.onSessionDeleted(sid),
-    onPersonaDeletingSync: (pid) => personaMemory.onPersonaDeletingSync(pid),
+    onSessionDeleting: sid => {
+      sideChatState.onSessionDeleting(sid);
+      return personaMemory.onSessionDeleting(sid);
+    },
+    onSessionDeleted: sid => {
+      sideChatState.onSessionDeleted(sid);
+      personaMemory.onSessionDeleted(sid);
+    },
+    onPersonaDeletingSync: pid => {
+      sideChatState.onPersonaDeletingSync(pid);
+      personaMemory.onPersonaDeletingSync(pid);
+    },
   });
   forgetAndBackup.setOnForgetScrub((p) => {
+    sideChatState.scrubForForgetSync(p);
     personaMemory.scrubForForgetSync(p);
     const sessions = localImageService.scrubForForgetSync(p);
     for (const sid of sessions) runtime.clearSessionEvents(sid);
   });
   forgetAndBackup.setOnBeforeDatabaseSwap(() => {
     localImageService.cancelAll();
+    sideChatState.markRestoreSwapped();
     personaMemory.markRestoreSwapped();
   });
   db.getOrCreatePrimaryBotSession();
@@ -1520,7 +1545,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     dreamingService, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
-    identity, modelSettings, sideChats, localImageService, personaMemory, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
+    identity, modelSettings, sideChats, localImageService, personaMemory, sideChatState, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
   };
   const server = overrides.disableHttpServer ? null : createAssistantServer({
@@ -1741,6 +1766,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     void workSessions.quiesce(500);
     void executorRouter.dispose();
     notifications.dispose();
+    sideChatState.dispose();
     personaMemory.dispose();
     void browserAdapter.dispose?.();
     runtime.abortAll(); server?.stop(); traceStore.close(); db.close();
@@ -1777,6 +1803,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       Promise.allSettled([
         workSessions.quiesce(waitMs),
         personaMemory.quiesce(waitMs),
+        sideChatState.quiesce(waitMs),
         executorRouter.dispose(),
         Promise.resolve(browserAdapter.dispose?.()),
         activeDreamPromise ?? Promise.resolve(),
@@ -1793,7 +1820,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, permissionPolicy, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, localImageService, personaMemory, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, localImageService, personaMemory, sideChatState, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, dreamingAuditor, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
     notifications, routines, inlineCards, browserAdapter, traceStore, traceQueries,

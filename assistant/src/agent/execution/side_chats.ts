@@ -67,7 +67,7 @@ type CreateSideChat = Partial<Omit<SideChatSpec, "version" | "modelBinding">> & 
   modelSlot?: ModelRoleSlot;
   presetId?: string;
 };
-const editable = ["topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "directorMode", "illustrationMode"];
+const editable = ["topic", "scenePrompt", "maxAutoReplies", "includeUserProfile", "allowCrossSessionPersonaMemory", "directorMode", "illustrationMode"];
 const legacy = ["topic", "parentSessionId", "anchorMessageId"];
 const allowed = new Set([...legacy, ...editable, "modelSlot", "presetId", "mode", "privacyMode", "personaId", "participantPersonaIds"]);
 const pullGroupAllowed = new Set(["additionalPersonaIds", ...editable]);
@@ -249,6 +249,7 @@ export class SideChatManager {
     if (topicInput.length > 200) throw new Error("Invalid topic.");
     const scenePrompt = typeof input.scenePrompt === "string" ? input.scenePrompt : undefined;
     const includeUserProfile = input.includeUserProfile === true;
+    const allowCrossSessionPersonaMemory = input.allowCrossSessionPersonaMemory as boolean | undefined;
     const maxAutoReplies = input.maxAutoReplies ?? 4;
     const directorMode = (input.directorMode ?? "auto") as SideChatSpec["directorMode"];
 
@@ -269,6 +270,7 @@ export class SideChatManager {
           topic: topicInput,
           scenePrompt: scenePrompt ?? "",
           includeUserProfile,
+          allowCrossSessionPersonaMemory,
           maxAutoReplies,
           directorMode,
           illustrationMode,
@@ -333,6 +335,7 @@ export class SideChatManager {
         modelBinding,
         participantPersonaIds,
         includeUserProfile,
+        allowCrossSessionPersonaMemory,
         ...(scenePrompt !== undefined ? { scenePrompt } : {}),
         maxAutoReplies,
         directorMode,
