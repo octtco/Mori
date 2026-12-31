@@ -12,8 +12,14 @@ const presets: Record<Style, { loras: [string, number][]; suffix: string }> = {
   wai_dramatic: { loras: [[light, 0.50], [detail, 0.55]], suffix: ", s1_dram" },
   wai_raw: { loras: [], suffix: "" },
 };
-const negative = "bad quality, worst quality, worst detail, sketch, censored, mosaic censoring, bar censor, split screen, panel, multiple views, extra person, duplicate, bad anatomy, bad hands, mutated hands, extra digits, fewer digits, signature, watermark, text, english text, chinese text, japanese text, speech bubble, subtitle, dialogue, comic, logo, username, cropped, head out of frame, out of frame, blurry, 3d, realistic, photorealistic, western art style, semi-realistic face";
-const matureNegativeExtra = ", childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes";
+const negative = "bad quality, worst quality, worst detail, sketch, censored, mosaic censoring, bar censor, split screen, panel, multiple views, extra person, duplicate, bad anatomy, bad hands, mutated hands, extra digits, fewer digits, signature, watermark, text, english text, chinese text, japanese text, speech bubble, subtitle, dialogue, comic, logo, username, cropped, head out of frame, out of frame, blurry, 3d, realistic, photorealistic, western art style, semi-realistic face, heavy makeup, thick lipstick, dark eyeshadow, prominent nose bridge, harsh nose shadow, flat lighting, dull colors";
+const adultNegativeExtra = ", childlike, loli, young girl, baby face, chibi, oversized moe eyes";
+const matureNegativeExtra = ", childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes, round face, chubby cheeks, wide eyes, big eyes, blunt bangs, full bangs, cute, kawaii, teenage";
+const vnPositivePrefix = "masterpiece, best quality, amazing quality, refined Japanese anime art style, high-budget Japanese visual novel CG, ";
+const vnMatureFaceTokens = "slender sculpted oval face, delicate mature anime face, subtle small anime nose, slender arched eyebrows, long dark eyelashes, soft natural lips, defined collarbones";
+const vnDefaultFaceTokens = "delicate anime face, subtle small anime nose, slender eyebrows, long eyelashes, soft natural lips";
+const vnLightingPolish = ", glossy hair highlights, subtle skin sheen, cinematic rim lighting, atmospheric depth";
+const vnWarmAmbient = ", warm golden ambient light";
 
 export function isImageStyle(value: unknown): value is LocalImageSettings["defaultStyle"] {
   return typeof value === "string" && (value === "auto" || Object.hasOwn(presets, value));
@@ -148,9 +154,10 @@ export function sanitizeTags(raw: string, count: number, sceneZh = "") {
     "text", "english text", "chinese text", "japanese text", "speech bubble", "subtitle", "dialogue", "comic", "caption", "watermark",
   ]);
   if (multi) for (const tag of ["solo", "alone", "1person"]) seen.add(tag);
-  const normalized = hasLowerBody
+  const normalized = (hasLowerBody
     ? parts.map(tag => /^close[- ]?up$/i.test(tag) ? "cowboy shot" : tag)
-    : parts;
+    : parts
+  ).map(tag => /^(?:moon\s+bay\s+mansion|mansion)$/i.test(tag) ? "modern luxury apartment interior" : tag);
   return normalized.filter(tag => {
     const key = tag.toLowerCase();
     if (seen.has(key)) return false;
@@ -198,18 +205,22 @@ interface PlanOptions {
 }
 
 const hairColorAnchors: ReadonlyArray<{ cn: RegExp; tags: readonly string[]; match: RegExp; bare: RegExp }> = [
+  { cn: /(?:黑茶|深栗|茶棕|焦糖棕|深棕|浅棕|栗色|茶色|咖啡色|暖棕|暖茶棕)/, tags: ["brown hair"], match: /\b(?:brown|brunette|chestnut)\s+hair\b/i, bare: /^(?:brown|chestnut)$/i },
   { cn: /(?:酒红|暗红|深红|绛红|勃艮第)/, tags: ["dark red hair", "red hair"], match: /\b(?:dark red|wine[- ]?red|burgundy|crimson|red)\s+hair\b/i, bare: /^(?:wine[- ]?red|burgundy|crimson|dark red|red)$/i },
   { cn: /(?:绯红|朱红|赤红|火红|红)/, tags: ["red hair"], match: /\b(?:red|crimson|scarlet)\s+hair\b/i, bare: /^(?:crimson|scarlet|red)$/i },
+  { cn: /(?:银灰|灰银)/, tags: ["silver hair", "grey hair"], match: /\b(?:silver|grey|gray|white)\s+hair\b/i, bare: /^(?:silver|grey|gray)$/i },
   { cn: /(?:银白|银)/, tags: ["silver hair"], match: /\b(?:silver|white)\s+hair\b/i, bare: /^silver$/i },
   { cn: /(?:雪白|纯白|白)/, tags: ["white hair"], match: /\b(?:white|silver)\s+hair\b/i, bare: /^white$/i },
+  { cn: /(?:午夜蓝|深海蓝|藏蓝|深蓝)/, tags: ["dark blue hair", "blue hair"], match: /\b(?:dark |midnight |navy )?blue\s+hair\b/i, bare: /^(?:dark |navy )?blue$/i },
+  { cn: /(?:冰蓝|浅蓝|湛蓝|宝蓝|蓝)/, tags: ["blue hair"], match: /\b(?:dark |light |pale )?blue\s+hair\b/i, bare: /^(?:dark |light )?blue$/i },
+  { cn: /(?:香槟金|淡金|浅金|金黄)/, tags: ["blonde hair"], match: /\b(?:blonde|blond|golden)\s+hair\b/i, bare: /^(?:blonde|blond|golden|gold)$/i },
   { cn: /(?:乌黑|墨黑|漆黑|黑)/, tags: ["black hair"], match: /\bblack\s+hair\b/i, bare: /^black$/i },
-  { cn: /(?:淡金|浅金|金黄|金)/, tags: ["blonde hair"], match: /\b(?:blonde|blond|golden)\s+hair\b/i, bare: /^(?:blonde|blond|golden|gold)$/i },
-  { cn: /(?:樱粉|桃粉|浅粉|粉红|粉)/, tags: ["pink hair"], match: /\bpink\s+hair\b/i, bare: /^pink$/i },
-  { cn: /(?:深蓝|冰蓝|浅蓝|湛蓝|宝蓝|蓝)/, tags: ["blue hair"], match: /\b(?:dark |light |pale )?blue\s+hair\b/i, bare: /^(?:dark |light )?blue$/i },
-  { cn: /(?:淡紫|深紫|浅紫|紫)/, tags: ["purple hair"], match: /\b(?:purple|violet|lavender)\s+hair\b/i, bare: /^(?:purple|violet|lavender)$/i },
-  { cn: /(?:深棕|浅棕|栗色|茶色|咖啡色|棕|褐)/, tags: ["brown hair"], match: /\b(?:brown|brunette|chestnut)\s+hair\b/i, bare: /^(?:brown|chestnut)$/i },
+  { cn: /金/, tags: ["blonde hair"], match: /\b(?:blonde|blond|golden)\s+hair\b/i, bare: /^(?:blonde|blond|golden|gold)$/i },
+  { cn: /(?:樱粉|桃粉|浅粉|柔粉|粉红|粉)/, tags: ["pink hair"], match: /\bpink\s+hair\b/i, bare: /^pink$/i },
+  { cn: /(?:淡紫|深紫|浅紫|暗紫|紫)/, tags: ["purple hair"], match: /\b(?:purple|violet|lavender)\s+hair\b/i, bare: /^(?:purple|violet|lavender)$/i },
+  { cn: /(?:棕|褐)/, tags: ["brown hair"], match: /\b(?:brown|brunette|chestnut)\s+hair\b/i, bare: /^(?:brown|chestnut)$/i },
   { cn: /(?:翠绿|墨绿|浅绿|深绿|绿)/, tags: ["green hair"], match: /\b(?:green|emerald)\s+hair\b/i, bare: /^(?:green|emerald)$/i },
-  { cn: /(?:银灰|浅灰|深灰|灰)/, tags: ["grey hair"], match: /\b(?:grey|gray)\s+hair\b/i, bare: /^(?:grey|gray)$/i },
+  { cn: /(?:浅灰|深灰|灰)/, tags: ["grey hair"], match: /\b(?:grey|gray)\s+hair\b/i, bare: /^(?:grey|gray)$/i },
 ];
 
 const eyeColorAnchors: ReadonlyArray<{ cn: RegExp; tag: string; match: RegExp }> = [
@@ -217,8 +228,8 @@ const eyeColorAnchors: ReadonlyArray<{ cn: RegExp; tag: string; match: RegExp }>
   { cn: /(?:绯红|赤|血红|红)/, tag: "red eyes", match: /\b(?:red|crimson)\s+eyes\b/i },
   { cn: /(?:宝石蓝|湛蓝|冰蓝|深蓝|浅蓝|蓝)/, tag: "blue eyes", match: /\b(?:blue|sapphire|aqua|cyan)\s+eyes\b/i },
   { cn: /(?:翡翠|碧绿|翠绿|绿)/, tag: "green eyes", match: /\b(?:green|emerald)\s+eyes\b/i },
-  { cn: /(?:淡金|金)/, tag: "golden eyes", match: /\b(?:golden|gold|yellow|amber)\s+eyes\b/i },
-  { cn: /(?:淡紫|紫)/, tag: "purple eyes", match: /\b(?:purple|violet)\s+eyes\b/i },
+  { cn: /(?:炽金|淡金|金)/, tag: "golden eyes", match: /\b(?:golden|gold|yellow|amber)\s+eyes\b/i },
+  { cn: /(?:暗紫|淡紫|紫)/, tag: "purple eyes", match: /\b(?:purple|violet)\s+eyes\b/i },
   { cn: /(?:乌黑|漆黑|黑)/, tag: "black eyes", match: /\bblack\s+eyes\b/i },
   { cn: /(?:棕|褐|茶)/, tag: "brown eyes", match: /\bbrown\s+eyes\b/i },
   { cn: /(?:灰|银)/, tag: "grey eyes", match: /\b(?:grey|gray|silver)\s+eyes\b/i },
@@ -229,11 +240,16 @@ function extractAppearanceAnchors(appearance: string) {
   let hair: (typeof hairColorAnchors)[number] | undefined;
   let eye: (typeof eyeColorAnchors)[number] | undefined;
   for (const clause of clauses) {
-    if (!hair && /(?:发|马尾|丸子头|刘海|辫)/.test(clause)) {
-      hair = hairColorAnchors.find(rule => rule.cn.test(clause));
+    if (!hair && /(?:发|大波浪|波浪|狼尾|马尾|丸子头|刘海|辫)/.test(clause)) {
+      const baseHairClause = clause
+        .replace(/配[^，,、。；;]*/g, "")
+        .replace(/(?:带|发尾)?(?:挑光|挑染|内衬)[^，,、。；;]*/g, "")
+        .replace(/(?:带|挑)(?:暗紫|墨绿|柔粉|浅粉|银|金)[^，,、。；;]*/g, "");
+      hair = hairColorAnchors.find(rule => rule.cn.test(baseHairClause)) ?? hairColorAnchors.find(rule => rule.cn.test(clause));
     }
-    if (!eye && /(?:眼|瞳|眸)/.test(clause)) {
-      eye = eyeColorAnchors.find(rule => rule.cn.test(clause));
+    const eyeClause = clause.replace(/眼镜|眼下小?痣/g, "");
+    if (!eye && /(?:眼|瞳|眸)/.test(eyeClause)) {
+      eye = eyeColorAnchors.find(rule => rule.cn.test(eyeClause));
     }
   }
   return { hair, eye };
@@ -250,23 +266,33 @@ function buildLockedAppearanceTags(appearance: string, maturePortrait: boolean):
   if (hair) add(...hair.tags);
   if (/松散低盘发|低盘发/.test(appearance)) add("long hair", "loose low bun");
   else if (/波波头/.test(appearance)) add("short hair", "bob cut");
+  else if (/狼尾短发|狼尾/.test(appearance)) add("short hair", "wolf cut");
   else if (/高马尾/.test(appearance)) add("high ponytail");
-  else if (/低马尾/.test(appearance)) add("low ponytail");
+  else if (/低侧马尾|低马尾/.test(appearance)) add("low ponytail");
   else if (/双马尾/.test(appearance)) add("twintails");
   else if (/马尾/.test(appearance)) add("ponytail");
   else if (/丸子头/.test(appearance)) add("hair bun");
   else if (/黑长直|长直发/.test(appearance)) add("long straight hair");
+  else if (/大波浪|波浪长发|长卷发/.test(appearance)) add("long hair", "wavy hair", "glossy wavy hair draped over one shoulder");
   else if (/卷发/.test(appearance)) add("wavy hair");
   else if (/长发/.test(appearance)) add("long hair");
   else if (/短发/.test(appearance)) add("short hair");
-  if (/刘海/.test(appearance)) add("bangs");
+  if (/半扎/.test(appearance)) add("half updo");
+  if (/偏分/.test(appearance)) add("side-parted swept bangs");
+  else if (/刘海/.test(appearance)) add("bangs");
+  if (/(?:挑染?柔粉|挑染?浅粉|粉挑染)/.test(appearance)) add("pink inner hair");
   if (eye) add(eye.tag);
+  if (maturePortrait && /(?:狭长|锐利|妩媚)/.test(appearance)) add("narrow alluring eyes");
+  if (/(?:金丝.*眼镜|半框眼镜|细框眼镜|眼镜)/.test(appearance)) add("glasses", "semi-rimless eyewear");
   if (/眼下小?痣|泪痣/.test(appearance)) add("mole under eye");
   if (/红山茶花发夹/.test(appearance)) add("red camellia hairclip");
+  if (/珍珠发夹/.test(appearance)) add("pearl hairclip");
   if (/巨乳|丰满|爆乳/.test(appearance)) add("large breasts");
+  else if (/小荷才露尖尖角|小巧微隆|小巧精致微隆/.test(appearance)) add("small breasts");
   else if (/平胸/.test(appearance)) add("flat chest");
+  if (/马甲线/.test(appearance)) add("toned midriff");
   if (/细腰|纤腰/.test(appearance)) add("narrow waist");
-  if (/细长腿|长腿/.test(appearance)) add("long slender legs");
+  if (/细长腿|超长腿|长腿/.test(appearance)) add("long slender legs");
   if (/高挑/.test(appearance)) add("tall", "slender");
   return tags;
 }
@@ -369,19 +395,26 @@ function extractExpressionTags(text: string, existing: readonly string[]): strin
 
 const locationRules: ReadonlyArray<{ cn: RegExp; tags: readonly string[]; match: RegExp }> = [
   { cn: /浴缸/, tags: ["bathtub", "warm bath water", "wet ceramic tiles", "steam", "bathroom"], match: /\bbathroom\b/i },
+  { cn: /泡池|汤池/, tags: ["luxury modern indoor hot spring bath", "warm steam", "frosted glass"], match: /\b(?:hot spring|onsen|bath)\b/i },
   { cn: /浴室|淋浴/, tags: ["bathroom", "wet ceramic tiles", "steam"], match: /\bbathroom\b/i },
   { cn: /床上|大床|被窝|床单|卧室/, tags: ["bedroom", "bed", "rumpled sheets"], match: /\b(?:bed|bedroom|sheets)\b/i },
   { cn: /沙发/, tags: ["sofa", "living room"], match: /\b(?:sofa|couch)\b/i },
   { cn: /落地窗/, tags: ["floor to ceiling window"], match: /\bwindow\b/i },
+  { cn: /吧台|酒廊/, tags: ["modern dimly lit luxury lounge bar", "marble bar counter"], match: /\b(?:bar|lounge)\b/i },
+  { cn: /镜面工作室|全身镜|影棚/, tags: ["modern private photo studio", "full-length mirror"], match: /\bmirror\b/i },
+  { cn: /月湾公馆|公馆|套房|公寓/, tags: ["modern luxury apartment interior"], match: /\bmodern luxury apartment\b/i },
   { cn: /瑜伽垫/, tags: ["yoga mat", "indoor floor"], match: /\byoga mat\b/i },
   { cn: /雨夜|细雨|窗外.{0,6}雨/, tags: ["rainy window", "night"], match: /\b(?:rain|rainy window)\b/i },
 ];
 
 export function extractLocationHint(text: string): string | undefined {
   if (/浴缸/.test(text)) return "浴室浴缸";
+  if (/泡池|汤池/.test(text)) return "地下恒温泡池";
   if (/浴室|淋浴/.test(text)) return "浴室";
   if (/床上|大床|卧室|床单/.test(text)) return "卧室床边";
   if (/沙发/.test(text)) return "客厅沙发";
+  if (/吧台|酒廊/.test(text)) return "一楼暗灯吧台";
+  if (/镜面工作室|全身镜|影棚/.test(text)) return "镜面光影工作室";
   if (/阳台|露台/.test(text)) return "露台";
   if (/瑜伽垫/.test(text)) return "室内瑜伽垫";
   return undefined;
@@ -427,7 +460,11 @@ export function planDirectorImage(raw: string, fallbackSceneZh: string, defaultS
   const sceneZh = (typeof parsed.scene_zh === "string" && parsed.scene_zh.trim()) || fallbackSceneZh.slice(0, 120);
   const style = typeof parsed.style === "string" && /^(day|night|glossy|dramatic|raw)$/.test(parsed.style)
     ? "wai_" + parsed.style : parsed.style;
-  const hint = isImageStyle(style) && style !== "auto" ? style : defaultStyle;
+  const nightEvidence = /(?:深夜|夜晚|雨夜|月光|月夜|夜景|昏暗|暗灯|烛光|moonlight|night|dimly lit|candlelight)/i.test(
+    [sceneZh, fallbackSceneZh, readSlotString(parsed.background), typeof parsed.tags === "string" ? parsed.tags : ""].join(" "),
+  );
+  const correctedStyle = style === "wai_day" && nightEvidence ? "wai_night" : style;
+  const hint = isImageStyle(correctedStyle) && correctedStyle !== "auto" ? correctedStyle : defaultStyle;
   return {
     shouldDraw: true as const, sceneZh,
     ...planTranslation(parsed, sceneZh, hint, { ...options, sourceText: fallbackSceneZh, allowExplicitSkinMode: defaultStyle === "auto" }),
@@ -478,6 +515,7 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   const turnText = [options?.userMessage, options?.sourceText].filter(Boolean).join(" ") || sceneZh;
   const context = [turnText, sceneZh].filter(Boolean).join(" ");
   const appearanceText = (options?.speakerAppearance ?? "") + " " + sceneZh;
+  const adultPortrait = /成年/.test(appearanceText) && !/(?:少女|萝莉|幼女|小女孩|儿童)/.test(appearanceText);
   const maturePortrait = /(?:成熟|御姐|熟女|人妻)/.test(appearanceText) && !/(?:少女|萝莉|幼女|小女孩|儿童)/.test(appearanceText);
   const framingNorm = typeof framing === "string" ? framing.toLowerCase().replace("-", "_") : "";
   const malePresence = typeof rawMalePresence === "string" ? rawMalePresence.toLowerCase() : "";
@@ -652,14 +690,14 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   const facePrompt = (count <= 1 || isPartialMale) && (lockedFaceTraits.length || faceExpressionTags.length)
     ? joinUniqueTags(["1girl"], lockedFaceTraits, faceExpressionTags, explicitSkinMode ? ["nsfw"] : [])
     : undefined;
-  return { style, tags, rawTagCount, zones: zones.every(Boolean) ? zones : [], count, hadCjkLeakage, explicitSkinMode, maturePortrait, facePrompt, ...canvas(layoutCount, !offscreenViewer && !povPortrait && !isPartialMale && wide, !offscreenViewer && !povPortrait && !isPartialMale && full) };
+  return { style, tags, rawTagCount, zones: zones.every(Boolean) ? zones : [], count, hadCjkLeakage, explicitSkinMode, maturePortrait, adultPortrait, facePrompt, ...canvas(layoutCount, !offscreenViewer && !povPortrait && !isPartialMale && wide, !offscreenViewer && !povPortrait && !isPartialMale && full) };
 }
 
 const align = (n: number) => Math.floor(n / 8) * 8;
 type Node = { class_type: string; inputs: Record<string, unknown> };
 
 export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, seed: number) {
-  const { width, height, scale, style, zones, tags, count, explicitSkinMode, maturePortrait, facePrompt } = plan;
+  const { width, height, scale, style, zones, tags, count, explicitSkinMode, maturePortrait, adultPortrait, facePrompt } = plan;
   const preset = presets[style];
   let loras: [string, number][];
   let suffix: string;
@@ -668,14 +706,24 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     loras = useLight ? [[light, maturePortrait ? 0.28 : 0.25], [detail, 0.50]] : [[detail, 0.50]];
     suffix = useLight ? ", s1_dram" : "";
   } else if (maturePortrait && style !== "wai_raw") {
-    loras = preset.loras.map(([name, strength]) => [name, name === gothic ? Math.min(strength, 0.25) : strength]);
-    if (!loras.some(([name]) => name === light)) loras.splice(loras.length - 1, 0, [light, 0.30]);
+    loras = preset.loras.map(([name, strength]) => [
+      name,
+      name === gothic ? Math.min(strength, 0.20)
+        : name === light ? Math.max(strength, 0.34)
+        : name === detail ? Math.min(strength, 0.50)
+        : strength,
+    ]);
+    if (!loras.some(([name]) => name === light)) loras.splice(loras.length - 1, 0, [light, 0.34]);
     suffix = preset.suffix.includes("s1_dram") ? preset.suffix : preset.suffix + ", s1_dram";
   } else {
     loras = preset.loras;
     suffix = preset.suffix;
   }
-  const negativeText = maturePortrait ? negative + matureNegativeExtra : negative;
+  const negativeText = maturePortrait ? negative + matureNegativeExtra : adultPortrait ? negative + adultNegativeExtra : negative;
+  const stylePrefix = style === "wai_raw" ? "masterpiece, best quality, amazing quality, " : vnPositivePrefix;
+  const faceTokens = style === "wai_raw" ? "" : (maturePortrait && !explicitSkinMode ? vnMatureFaceTokens + ", " : vnDefaultFaceTokens + ", ");
+  const addWarmBalance = style !== "wai_raw" && style !== "wai_day" && !/\b(?:warm|golden|candlelight|fireplace|sunset|amber light)\b/i.test(tags);
+  const stylePolish = style === "wai_raw" ? "" : vnLightingPolish + (addWarmBalance ? vnWarmAmbient : "");
   const workflow: Record<string, Node> = {};
   const add = (id: number, class_type: string, inputs: Node["inputs"]) => {
     workflow[id] = { class_type, inputs };
@@ -688,7 +736,7 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     clip = [model[0], 1];
   }
   const encode = (id: number, text: string) => add(id, "CLIPTextEncode", {
-    clip, text: "masterpiece, best quality, amazing quality, " + text + suffix,
+    clip, text: stylePrefix + faceTokens + text + stylePolish + suffix,
   });
   const global = encode(6, tags);
   let positive = global;
@@ -706,10 +754,10 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     }
   }
   const vae = ["4", 2];
-  const sampler = { model, cfg: 5, sampler_name: "euler_ancestral", scheduler: "normal",
+  const sampler = { model, cfg: 5.2, sampler_name: "euler_ancestral", scheduler: "normal",
     positive: global, negative: add(7, "CLIPTextEncode", { text: negativeText, clip }) };
   const latent = add(5, "EmptyLatentImage", { width, height, batch_size: 1 });
-  const samples = add(3, "KSampler", { ...sampler, seed, positive, steps: scale ? 18 : 20, denoise: 1, latent_image: latent });
+  const samples = add(3, "KSampler", { ...sampler, seed, positive, steps: 22, denoise: 1, latent_image: latent });
   let image = add(8, "VAEDecode", { samples, vae });
   if (scale) {
     const pixels = add(30, "ImageScale", {
@@ -717,14 +765,15 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     });
     const latent_image = add(31, "VAEEncode", { pixels, vae });
     // Pass 2 uses the global conditioning only, blending away zone boundaries.
-    const refined = add(32, "KSampler", { ...sampler, latent_image, seed: seed + 7, steps: 12, denoise: count >= 3 ? 0.42 : 0.45 });
+    const refined = add(32, "KSampler", { ...sampler, latent_image, seed: seed + 7, steps: 10, denoise: count >= 3 ? 0.36 : 0.40 });
     image = add(33, "VAEDecode", { samples: refined, vae });
-  } else {
+  }
+  if (count <= 2) {
     const bbox_detector = add(20, "UltralyticsDetectorProvider", { model_name: "bbox/face_yolov8m.pt" });
     const facePositive = facePrompt ? encode(22, facePrompt) : global;
     image = add(21, "FaceDetailer", {
       ...sampler, positive: facePositive, image, clip, vae, bbox_detector, guide_size: 384, guide_size_for: true, max_size: 768,
-      seed: seed + 1, steps: 10, denoise: 0.42, feather: 12, noise_mask: true, force_inpaint: true,
+      seed: seed + 1, steps: 10, denoise: scale ? 0.40 : 0.42, feather: 12, noise_mask: true, force_inpaint: true,
       bbox_threshold: 0.4, bbox_dilation: 16, bbox_crop_factor: 2, sam_detection_hint: "center-1",
       sam_dilation: 0, sam_threshold: 0.93, sam_bbox_expansion: 0, sam_mask_hint_threshold: 0.7,
       sam_mask_hint_use_negative: "False", drop_size: 10, wildcard: "", cycle: 1,

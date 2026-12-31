@@ -305,8 +305,8 @@ describe("local image boundaries", () => {
     expect(String(matureGraph[7]!.inputs.text)).toContain("childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes");
     const matureLoras = Object.values(matureGraph).filter(n => n.class_type === "LoraLoader").map(n => [n.inputs.lora_name, n.inputs.strength_model]);
     expect(matureLoras).toEqual([
-      ["moriimee_gothic_niji_il.safetensors", 0.25],
-      ["s1_dramatic_lighting_il.safetensors", 0.3],
+      ["moriimee_gothic_niji_il.safetensors", 0.2],
+      ["s1_dramatic_lighting_il.safetensors", 0.34],
       ["illustrious_detailer.safetensors", 0.5],
     ]);
 
@@ -421,10 +421,60 @@ describe("local image boundaries", () => {
         expect(graph["21"]?.inputs).toMatchObject({ guide_size: 384, max_size: 768, steps: 10, denoise: 0.42, bbox_crop_factor: 2 });
         expect(graph["32"]).toBeUndefined();
       } else {
-        expect(graph["32"]?.inputs).toMatchObject({ positive: ["6", 0], steps: 12, seed: 49, denoise: count >= 3 ? 0.42 : 0.45 });
-        expect(graph["21"]).toBeUndefined();
+        expect(graph["32"]?.inputs).toMatchObject({ positive: ["6", 0], steps: 10, seed: 49, denoise: count >= 3 ? 0.36 : 0.4 });
+        if (count <= 2) {
+          expect(graph["21"]?.inputs).toMatchObject({ image: ["33", 0], guide_size: 384, max_size: 768, steps: 10, denoise: 0.4 });
+        } else {
+          expect(graph["21"]).toBeUndefined();
+        }
       }
     }
+
+    const jiangYaoPlan = planDirectorImage(
+      JSON.stringify({
+        should_draw: true, scene_zh: "江瑶月夜靠落地窗持高跟远望", style: "day",
+        people_count: 1, framing: "full_body", male_presence: "none",
+        clothing: "black silk velvet lace high-slit dress, black high heel",
+        action: "standing by window, holding high heel, gazing outside",
+        expression: "calm, alluring smirk, half-lidded eyes",
+        background: "moon bay mansion, large window, moonlight, night",
+      }),
+      "月夜落地窗边，江瑶穿着黑丝绒蕾丝高叉长裙看着窗外", "auto",
+      { expectedSolo: true, speakerAppearance: "成年冻龄成熟高挑御姐，偏分及腰乌黑长卷发带暗紫挑光、狭长暗紫眼，巨乳细腰超长腿" },
+    );
+    expect(jiangYaoPlan).toMatchObject({ shouldDraw: true, style: "wai_night", maturePortrait: true });
+    if (jiangYaoPlan.shouldDraw) {
+      expect(jiangYaoPlan.tags).toContain("black hair, long hair, wavy hair, glossy wavy hair draped over one shoulder, side-parted swept bangs, purple eyes, narrow alluring eyes");
+      expect(jiangYaoPlan.tags).toContain("modern luxury apartment interior");
+      expect(jiangYaoPlan.tags).not.toContain("moon bay mansion");
+      const graph = buildImageWorkflow(jiangYaoPlan, 77);
+      expect(String(graph["6"]!.inputs.text)).toContain("refined Japanese anime art style");
+      expect(String(graph["6"]!.inputs.text)).toContain("high-budget Japanese visual novel CG");
+      expect(graph["32"]).toBeDefined();
+      expect(graph["21"]?.inputs.image).toEqual(["33", 0]);
+      expect(graph["9"]?.inputs.images).toEqual(["21", 0]);
+    }
+
+    const linShuPlan = planImage(
+      JSON.stringify({ people_count: 1, framing: "medium", clothing: "ivory knit dress", action: "smiling", expression: "gentle smile", background: "living room" }),
+      "林舒端茶微笑", "auto",
+      { expectedSolo: true, speakerAppearance: "成年冻龄温润高挑御姐，偏分及腰深栗茶棕长直发、含水暖琥珀桃花眼，高挑丰腴巨乳细腰大长腿" },
+    );
+    expect(linShuPlan.tags).toContain("brown hair, long straight hair, side-parted swept bangs, amber eyes");
+
+    const wenNingPlan = planImage(
+      JSON.stringify({ people_count: 1, framing: "medium", clothing: "black sleeveless turtleneck", action: "holding notebook", expression: "calm smirk", background: "corridor" }),
+      "温宁推眼镜", "auto",
+      { expectedSolo: true, speakerAppearance: "成年娇小纤细高智学霸美人，深午夜蓝低侧马尾、窄细金丝半框眼镜、锐利冰蓝眼与眼下小痣，小荷才露尖尖角的精致小巧微隆胸型与极细腰线" },
+    );
+    expect(wenNingPlan.tags).toContain("dark blue hair, blue hair, low ponytail, blue eyes, glasses, semi-rimless eyewear, mole under eye, small breasts");
+
+    const jiangLiPlan = planImage(
+      JSON.stringify({ people_count: 1, framing: "medium", clothing: "white satin mini dress", action: "holding champagne", expression: "smirk", background: "hallway" }),
+      "江梨端着香槟", "auto",
+      { expectedSolo: true, speakerAppearance: "成年娇小丰满甜辣千金，半扎香槟金长卷发配黑丝带、锐利绯红猫眼，娇小身型配饱满巨乳细腰肉感大腿" },
+    );
+    expect(jiangLiPlan.tags).toContain("blonde hair, long hair, wavy hair, glossy wavy hair draped over one shoulder, half updo, red eyes");
   });
 });
 
@@ -724,8 +774,8 @@ describe("local_only image pipeline", () => {
     expect(graph["102"].inputs).toMatchObject({ strength: 0.8, x: 0 });
     expect(graph["102"].inputs.width).toBeGreaterThan(graph["105"].inputs.x);
     expect(graph["109"].class_type).toBe("ConditioningCombine");
-    expect(graph["3"].inputs).toMatchObject({ positive: ["109", 0], steps: 18 });
-    expect(graph["32"].inputs).toMatchObject({ positive: ["6", 0], denoise: 0.42, steps: 12 });
+    expect(graph["3"].inputs).toMatchObject({ positive: ["109", 0], steps: 22 });
+    expect(graph["32"].inputs).toMatchObject({ positive: ["6", 0], denoise: 0.36, steps: 10 });
     expect(graph["30"].inputs).toMatchObject({ width: 1792, height: 984 });
     const folder = path.join(dir, "side_chat_images", sessionId);
     const file = path.join(folder, image.id + ".png");
