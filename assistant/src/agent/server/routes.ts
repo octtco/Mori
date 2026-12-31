@@ -866,6 +866,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     return json(
       deps.sideChats.capabilities(url.searchParams.get("parentSessionId") ?? undefined, {
         personaMemory: v2 && caps.has("persona_memory"),
+        sideChatState: v2 && Boolean(deps.sideChatState),
         groupMemoryToggle: v2 && caps.has("group_memory_toggle"),
         trustedPresetSwitch: caps.has("trusted_preset_switch"),
       }),

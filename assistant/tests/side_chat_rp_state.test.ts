@@ -415,6 +415,10 @@ test("state HTTP GET/DELETE, optimistic ETag, safe errors, capability and no tra
   const { app, chat, a, api, seed, file, service } = fixture();
   const id = chat([a], true);
   seed(id, "HTTP_PRIVATE");
+  const url = new URL("http://localhost/api/side-chats/capabilities");
+  const headers = { "X-Alcor-Capabilities": "side_chat_v2" };
+  const caps = await handleApiRequest(new Request(url, { headers }), url, app as unknown as ApiRouterDeps);
+  expect(await caps.json()).toMatchObject({ features: { sideChatState: true } });
   const nonPersona = app.sideChats.createSideChat({ mode: "chat_only" }).sessionId;
   const count = () => {
     app.traceStore.flush();

@@ -37,7 +37,9 @@ test("capability negotiation honors legacy clients and never merges conflicting 
   expect((await old.json()).features.personaMemory).toBe(true);
   const both = await api("side-chats/capabilities", "GET", undefined, { ...legacy, "X-Alcor-Capabilities": "side_chat_v2" });
   expect(both.status).toBe(200);
-  expect((await both.json()).features).toBeUndefined();
+  expect((await both.json()).features).toEqual({ sideChatState: true });
+  const noV2 = await api("side-chats/capabilities", "GET", undefined, {});
+  expect((await noV2.json()).features).toBeUndefined();
 });
 
 test("diagnostics prefer Alcor over legacy headers and query parameters, keeping trace IDs server-owned", async () => {
@@ -220,7 +222,7 @@ test("capabilities reserve the literal route, check live trust and suppress dupl
     return response.json();
   };
   expect(await read()).toEqual({ version: 2, cloud: { defaultSlot: "companion", models: [companion] },
-    local: { presetCount: 0, hostLabel: db.getLocalDeviceIdentity().label } });
+    features: { sideChatState: true }, local: { presetCount: 0, hostLabel: db.getLocalDeviceIdentity().label } });
   const provider = { name, model: "independent", isMock: true, async *stream() { throw new Error("no inference"); } };
   gateway.setSlotConfig("worker", { provider, channelDataScope: "work_only" });
   LiveSlotDescriptorRegistry.register(gateway, "worker");
