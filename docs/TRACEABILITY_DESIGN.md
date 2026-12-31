@@ -1,6 +1,6 @@
-# Mori 全链路可回溯方案（Traceability, Forensics & Replay Spec V1.1）
+# Alcor 全链路可回溯方案（Traceability, Forensics & Replay Spec V1.1）
 
-> **共创评审记录**：基于 Mori `refactor/backend-v1`（`cfd382f`）源码实查，并与 **Codex `gpt-6.3-astra`** 完成两轮深度对抗推演（Round 1 方案拍板 + Round 2 六项隐患攻防收敛），并在 V1.1 补充**「效果优先、消除纯浪费写盘」**的默认策略后定稿。  
+> **共创评审记录**：基于 Alcor `refactor/backend-v1`（`cfd382f`）源码实查，并与 **Codex `gpt-6.3-astra`** 完成两轮深度对抗推演（Round 1 方案拍板 + Round 2 六项隐患攻防收敛），并在 V1.1 补充**「效果优先、消除纯浪费写盘」**的默认策略后定稿。\
 > **核心目标**：用一套零第三方依赖、零主库污染的本地可回溯架构，同时打通 **5 秒线上排障**（Root-Cause Forensics）与 **迭代升级防回退**（Update Safety & Deterministic Replay）两条闭环。
 
 > [!IMPORTANT]
@@ -9,14 +9,14 @@
 
 ---
 
-## 一、现状实查：Mori 当前最致命的 6 个排障断点
+## 一、现状实查：Alcor 当前最致命的 6 个排障断点
 
 在动手设计前，我们对 `assistant/src/` 与 `data/assistant/` 做了全仓核查，定位出 6 个直接拖慢排障与更新的真实断层：
 
 1. **`traceId` 形同虚设**：[types.ts](../assistant/src/types.ts#L597) 和 [gateway.ts](../assistant/src/kernel/gateway.ts#L437) 虽已预留 `traceId`，但全仓 **0 处调用方传入**，每条 `turn_traces.metadata_json.traceId` 均为 `null`；HTTP/WS、Routine、Watchdog、Tool、ACP、LearningWorker 之间没有因果串接。
 2. **`turn_traces` 无法还原模型真实输入**：[context_builder.ts](../assistant/src/agent/core/context_builder.ts) 只输出 `blocks` 和 `recalledMemoryIds`，不记录**被抑制的记忆/规则及其抑制原因**、instructions/tools hash、历史消息顺序、compaction 锚点与 egress 决策——记忆漏召回时无法区分「没搜到 / 被排序压低 / 被 visibility 过滤 / 被 compaction 截断」。
 3. **Provider 错误细节被过度丢弃**：[gateway.ts](../assistant/src/kernel/gateway.ts) 仅记录 `err.name` 与 `retryCount`，丢弃了 `ProviderHttpError` 中的 HTTP status、provider error code、`x-request-id`、`retry-after`、`finish_reason` 与脱敏错误体（导致像近期线上 `gateway.model_error` 只能看到一条空泛错误）。
-4. **ACP 缺少帧级可恢复留痕**：[acp_client.ts](../assistant/src/agent/orchestration/executors/acp_client.ts) 仅在内存保留最近 60 段 / ~2000 字符 stderr，丢弃非 JSON stdout 且不持久化 JSON-RPC 往返帧；一旦 `agy acp` 卡死或审批无响应，无法判断卡在 Mori bridge 还是外部子进程。
+4. **ACP 缺少帧级可恢复留痕**：[acp_client.ts](../assistant/src/agent/orchestration/executors/acp_client.ts) 仅在内存保留最近 60 段 / ~2000 字符 stderr，丢弃非 JSON stdout 且不持久化 JSON-RPC 往返帧；一旦 `agy acp` 卡死或审批无响应，无法判断卡在 Alcor bridge 还是外部子进程。
 5. **`audit.jsonl` 存在性能与遗忘合规双重隐患**：[db.ts](../assistant/src/kernel/db.ts#L581-L584) 用 `readFileSync` 全量加载整份文件且无轮转；更关键的是 [forget_and_backup.ts](../assistant/src/agent/orchestration/forget_and_backup.ts) 的 T5 `forget()` 不会清洗 `audit.jsonl`，旧备份还原时存在残留风险。
 6. **缺少版本归因与“线上 Trace → 离线回放”闭环**：更新 Prompt、检索排序、路由策略或 `agy` CLI 版本时，无法按版本指纹对比报错率/缓存命中率/截断率，也无法把一条真实线上事故一键脱敏转为回归用例。
 
@@ -46,7 +46,7 @@ flowchart LR
     TS["trace.sqlite\n8 张表 + <16KB 压缩载荷内联"]
     ND["runs/tr_x/at_x.acp.ndjson\n运行态页缓存直写 -> 终态 gzip"]
     BL["blobs/aa/sha256.json.gz\n>=16KB 组件级大 Blob + source taint"]
-    EX["exports/Mori_Replay_Cases.jsonl\n脱敏离线回放基线"]
+    EX["exports/Alcor_Replay_Cases.jsonl\n脱敏离线回放基线"]
   end
 
   C --> API
@@ -96,7 +96,7 @@ data/assistant/
       <2-hex>/
         <sha256>.json.gz
     exports/
-      Mori_Replay_Cases.jsonl    # 一键导出的脱敏回归回放集
+      Alcor_Replay_Cases.jsonl    # 一键导出的脱敏回归回放集
 ```
 
 ---
@@ -105,7 +105,7 @@ data/assistant/
 
 ### 3.1 统一 ID 体系与跨重启传播规则
 
-- **`traceId`（`tr_<uuid>`）**：永远仅由 Mori 本地服务端生成（**绝不信任客户端传入的 `X-Trace-Id` 作为主键**，客户端值仅记作 `clientRequestId`）。
+- **`traceId`（`tr_<uuid>`）**：永远仅由 Alcor 本地服务端生成（**绝不信任客户端传入的 `X-Trace-Id` 作为主键**，客户端上报的 trace ID 仅用于 `/api/client-diagnostics` 关联原始请求）。
 - **`spanId`（`sp_<16hex>`）+ `parentSpanId`**：标识单次可计时操作（模型调用、工具执行、审批等待、ACP 请求、学习提议、推送投递）。
 - **因果排序**：严禁依赖墙上时间 `createdAt` 判序，使用侧车持久化的 **`trace-local eventSeq`**。
 
@@ -159,7 +159,7 @@ data/assistant/
 ### 3.3 六跳关键留痕契约
 
 1. **Hop 1（客户端 Mac / iOS）**：
-   - 客户端请求附带 `X-Client-Request-Id`、`X-Client-Device-Id`（兼容 `X-Mori-Device-Id` / `Idempotency-Key`）；服务端在 200/202/错误响应均回传 `X-Trace-Id`，并写入 `message.metadata.traceId`。
+   - 客户端用 `X-Alcor-Client-Request-Id` 和 `X-Alcor-Device-Id` 标识请求和设备。请求 ID 也支持 `X-Client-Request-Id` 和 `Idempotency-Key`。服务端对有追踪记录的响应同时返回 `X-Trace-Id` 和 `X-Alcor-Trace-Id`，并将对话 trace ID 写入 `message.metadata.traceId`。
    - 新增限流接口 `POST /api/client-diagnostics`（仅接收结构化枚举：`errorKind`、decode/network/WS 状态、脱敏摘要、`clientRequestId`、`traceId` 引用；拒收正文与原始 URL query）。
 2. **Hop 2（Context Manifest — 默认不重复存正文）**：
    - 每次模型调用必录一份轻量 `ContextManifest`：
@@ -175,7 +175,7 @@ data/assistant/
    - 记录工具参数 hash 与脱敏摘要、权限规则命中来源、审批单创建→用户决策→桥接恢复各段耗时、`tool_spills` 引用与执行终态。
 5. **Hop 5（WorkSessions + AcpExecutor 崩溃安全帧流）**：
    - 在 `acp_client.ts` 的 `writeFrame` / `handleLine` 记录每帧 NDJSON（`seq`、`at`、`direction`、`rpcId`、`method`、`payloadHash`、脱敏 payload），按 attempt 写入 `trace/runs/<traceId>/<attemptId>.acp.ndjson`。
-   - **关键帧立即写盘（防进程崩溃不丢帧，零逐帧 `fsync` 写放大）**：`session/new`、`session/load`、`session/prompt`、`session/request_permission`、`permission_response`、`session/cancel`、`RPC error`、`timeout`、`process exit` 立即 `write()` 到 OS 页缓存（Mori/Bun 进程崩或 `SIGKILL` 均完整留存）；普通 `tool_call_update` 保留首帧、状态变迁帧与末帧，按 250–500ms 或 32KB 批量追加。
+   - **关键帧立即写盘（防进程崩溃不丢帧，零逐帧 `fsync` 写放大）**：`session/new`、`session/load`、`session/prompt`、`session/request_permission`、`permission_response`、`session/cancel`、`RPC error`、`timeout`、`process exit` 立即 `write()` 到 OS 页缓存（Alcor/Bun 进程崩或 `SIGKILL` 均完整留存）；普通 `tool_call_update` 保留首帧、状态变迁帧与末帧，按 250–500ms 或 32KB 批量追加。
    - Attempt 达终态后统一 `fsync` 一次 → 异步压缩为 `.acp.ndjson.gz` 登记进 `trace_blobs`；启动时扫描未闭合的 `.acp.ndjson`，自动标为 `orphaned` 并补记 `recovery_detected`。
    - 同步记录 worktree `baseSha` / `headSha` / `diffstat`、child PID、exit code/signal 与 stderr hash。
 6. **Hop 6（LearningWorker + MarkdownVault + Feedback + Notifications）**：
@@ -207,7 +207,7 @@ data/assistant/
   1. 暂停受影响 trace 写入 → 写入 `trace/tombstones.jsonl` + `trace_tombstones`；
   2. 通过 `trace_refs` 与 `trace_blob_refs` 精准命中所有关联的 component blob（不依赖全文搜索）；
   3. 物理覆写/删除命中 Blob 并标记 `tombstoned_at`（保留上层 span 骨架，被忘槽位显示 `[redacted: forgotten_source]`；若任何共享 Blob 含被忘内容则整体 tombstone）；
-  4. 清理命中的未压缩 `.acp.ndjson` 与导出 `Mori_Replay_Cases.jsonl` 中的对应条目；
+  4. 清理命中的未压缩 `.acp.ndjson`，并移除 `Alcor_Replay_Cases.jsonl` 和旧版回放文件中的对应条目；
   5. 在 quiesce 状态下对 `audit.jsonl` 做一次受控压缩重写，剔除命中敏感事件，仅追加纯计数的公共审计记录（如 `deletedTraceCount`、`deletedBlobCount`），严禁回写被忘原文或 `sourceRef`。
 - **T6 Restore 兼容策略（不破坏旧备份可恢复性）**：
   1. 允许正常恢复早于 Forget 的旧备份并进入 `restorePaused: true`；
@@ -236,12 +236,12 @@ data/assistant/
   - `bun run trace compare --from <fpA> --to <fpB>`（升级前后指标对比）
   - `bun run trace export <traceId> --fixture` / `bun run trace gc`
 - **HTTP API**：`GET /api/traces/:traceId/timeline`、`GET /api/traces/by-message/:id`、`GET /api/traces/by-task/:id`、`GET /api/traces/by-approval/:id`、`GET /api/traces/errors`、`POST /api/traces/:traceId/export`、`POST /api/client-diagnostics`。
-- **Mori 自检工具**：`runtime_audit_inspect` 新增 `traceId`、`messageId`、`taskId`、`approvalId`、`errorCode`、`since`/`until`、`includePayload`（默认 `false`）。
+- **Alcor 自检工具**：`runtime_audit_inspect` 新增 `traceId`、`messageId`、`taskId`、`approvalId`、`errorCode`、`since`/`until`、`includePayload`（默认 `false`）。
 
 **三条高频 5 秒排障路径**：
 - **模型报错（如 `gateway.model_error`）**：`messageId -> traceId -> model span` 直接看到 HTTP status、error code、`x-request-id`、重试序列、`finish_reason`、TTFT、脱敏错误体与前一轮 `instructionsHash`/`cachePrefixDrift` 差异。
 - **记忆漏召回 / 错召回**：打开该轮 `ContextManifest`，一眼分清是「未进入 `memoryCandidates`（检索失败）」「`suppressed` + 具体 `reason`（排序/可见性/预算淘汰）」「`compaction` 丢失」还是「`egress` 剪裁」。
-- **ACP 卡死 / 审批没送达**：`taskId -> attemptId -> traceId` 查看 `.acp.ndjson` 最后一帧与 `approvalId ↔ acpRequestId` 时间戳：已批但无 outbound 帧 = Mori bridge 问题；有 outbound 帧但无 inbound 帧 = 外部 `agy` 子进程问题。
+- **ACP 卡死 / 审批没送达**：`taskId -> attemptId -> traceId` 查看 `.acp.ndjson` 最后一帧与 `approvalId ↔ acpRequestId` 时间戳：已批但无 outbound 帧 = Alcor bridge 问题；有 outbound 帧但无 inbound 帧 = 外部 `agy` 子进程问题。
 
 ### 5.2 后续更新安全闭环
 
@@ -291,7 +291,7 @@ data/assistant/
 
 ### P2：更新安全回放引擎 + Mac/iOS 诊断体验（预计 2–3 天）
 - **核心改动**：
-  - `Trace -> Mori_Replay_Cases.jsonl` 一键脱敏导出器 + 全 mock 离线 Replay Runner（Prompt / Memory / Router / LearningWorker diff 报告）；
+  - `Trace -> Alcor_Replay_Cases.jsonl` 一键脱敏导出器 + 全 mock 离线 Replay Runner（Prompt / Memory / Router / LearningWorker diff 报告）；
   - Mac/iOS 单消息「复制诊断 ID」与「导出脱敏排障包」（含 SHA-256 校验和）+ 可选轻量 Trace Detail 视图；
   - 失败 trace 基线 pin 与版本对比报告。
 - **验收**：任意线上异常 trace 可一键生成脱敏回归用例，离线重放零真实外部副作用，改动 Prompt/检索/路由后能直接输出结构化 Diff。

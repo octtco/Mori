@@ -35,7 +35,7 @@ function fixture(provider?: ModelProvider) {
   }
   const request = (route: string, method: string, token?: string, body?: object) => {
     const url = new URL(route, "http://127.0.0.1");
-    const headers = new Headers({ "X-Mori-Capabilities": "side_chat_v2 persona_memory" });
+    const headers = new Headers({ "X-Alcor-Capabilities": "side_chat_v2 persona_memory" });
     if (token) headers.set("If-Match", '"' + token + '"');
     return handleApiRequest(new Request(url, { method, headers, body: JSON.stringify(body) }), url, {
       ...app, getConnectedDevices: () => [], startedAt: new Date().toISOString(),

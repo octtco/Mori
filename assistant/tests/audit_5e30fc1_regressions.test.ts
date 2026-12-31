@@ -72,7 +72,7 @@ async function apiJson(app: ReturnType<typeof openApp>, method: string, urlPath:
 
 describe("Independent Adversarial Audit 5e30fc1 Regressions (R01–R13)", () => {
   test("R01 & R02: manifest restore reloads IdentityStore in RAM; HTTP restore & manifest restore enforce T5 revocations", async () => {
-    const root = makeTempDir("mori-r01-r02-");
+    const root = makeTempDir("alcor-r01-r02-");
     const app = openApp(root);
     try {
       const main = app.db.getOrCreatePrimaryBotSession();
@@ -123,7 +123,7 @@ describe("Independent Adversarial Audit 5e30fc1 Regressions (R01–R13)", () => 
   });
 
   test("R03, R04, R05, R07 & R11: coalesced batch preserves far targets, per-event fault isolation & taskKind, steer learning enqueue, Wiki forget timestamp rollback & single logical evidence", async () => {
-    const root = makeTempDir("mori-r03-r11-");
+    const root = makeTempDir("alcor-r03-r11-");
     let extractor: (p: LearningContextPacket) => Promise<LearningProposalOutput> = async () => ({ decisions: [] });
     let holdFirstStep: (() => Promise<void>) | null = null;
     let stepCalls = 0;
@@ -255,8 +255,8 @@ describe("Independent Adversarial Audit 5e30fc1 Regressions (R01–R13)", () => 
   });
 
   test("R06, R08, R09, R10, R12 & R13: fast-path isolation, side-chat distill, sync boundaries, clarification guards, full rule delete & O(1) DB reads", async () => {
-    const rootA = makeTempDir("mori-r06-r13-a-");
-    const rootB = makeTempDir("mori-r06-r13-b-");
+    const rootA = makeTempDir("alcor-r06-r13-a-");
+    const rootB = makeTempDir("alcor-r06-r13-b-");
     const truncProvider: ModelProvider = {
       name: "trunc", model: "t1", isMock: false,
       async *stream() {

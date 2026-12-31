@@ -1,9 +1,9 @@
-# Mori（Personal Agent）— 项目进度文档
+# Alcor（Personal Agent）— 项目进度文档
 
 > **最后更新**：2026-12-18  
-> **当前分支**：`refactor/ios-mori-05`（自 `refactor/backend-v1` @ `cfd382f` 切出；前置签名解耦已提交 `e4ae9db`，Phase A 检查点已提交 `9825547`；`origin/refactor/backend-v1` @ `cfd382f` / `81fd0e1` 保持完整）  
+> **当时分支**：iPhone 05 重构分支（自 `refactor/backend-v1` @ `cfd382f` 切出；前置签名解耦已提交 `e4ae9db`，Phase A 检查点已提交 `9825547`；`origin/refactor/backend-v1` @ `cfd382f` / `81fd0e1` 保持完整）\
 > **当前阶段**：**Phase B 动态思考能力档位（`ReasoningCapability`）+ 原型双层天空胶囊波形 + Bark 防呆与 502 保活修复收口 → 进入真机日常试用期**  
-> **配套活跃文档**：[项目入口 README](../README.md) · [Mori 双端设计规范](./MORI_DESIGN_SYSTEM.md) · [架构改造与待讨论总清单](./DISCUSSION_BACKLOG.md) · [全仓工程复盘与 10 条铁律](./ENGINEERING_RETROSPECTIVE.md) · [外部 Coding Agent 编排方案](./WORKER_ORCHESTRATION_PROPOSAL.md) · [采集管线设计（冻结）](../DESIGN.md) · [历史文档归档索引](./archive/README.md)
+> **配套活跃文档**：[项目入口 README](../README.md) · [Alcor 双端设计规范](./ALCOR_DESIGN_SYSTEM.md) · [架构改造与待讨论总清单](./DISCUSSION_BACKLOG.md) · [全仓工程复盘与 10 条铁律](./ENGINEERING_RETROSPECTIVE.md) · [外部 Coding Agent 编排方案](./WORKER_ORCHESTRATION_PROPOSAL.md) · [采集管线设计（冻结）](../DESIGN.md) · [历史文档归档索引](./archive/README.md)
 
 ---
 
@@ -25,14 +25,14 @@
 
 ### 2. macOS 原生客户端（`apps/MacApp/` 11 文件 / 5,991 行 + 共享 `apps/CompanionKit/` 39 文件 / 32,618 行，含 `iOS/` 13 文件）
 
-**状态：✅ Mac 59 + 61 版星轨跃下拨盘 UI + V1.3 后端对齐（1C Vault 冲突解决、对象固定、`If-Match`、ACP 外部执行器配置与「本次任务放行同类」、截断回复续写提示）+ 与 iOS 共享动态思考能力（`MoriReasoningCapability` / 原生英文档位）、全还原 `MoriThinking` 与 `MoriSkyWavePalette` 双层天空胶囊波形（`MoriDepthWave` / `MoriRuler` / `MoriModelsDialStage`），0 error 编译通过。**
+**状态：✅ Mac 59 + 61 版星轨跃下拨盘 UI + V1.3 后端对齐（1C Vault 冲突解决、对象固定、`If-Match`、ACP 外部执行器配置与「本次任务放行同类」、截断回复续写提示）+ 与 iOS 共享动态思考能力（`AlcorReasoningCapability` / 原生英文档位）、全还原 `AlcorThinking` 与 `AlcorSkyWavePalette` 双层天空胶囊波形（`AlcorDepthWave` / `AlcorRuler` / `AlcorModelsDialStage`），0 error 编译通过。**
 
 | 区域 / 页面 | 核心文件 | 当前实现状态 |
 | :--- | :--- | :--- |
-| **品牌、动效与三栏框架** | `CompanionKit/Design/Mori/{MoriStyle,MoriMark,MoriMotion,MoriReminder,MoriShared}.swift`、`MoriMacShell.swift`、`MoriMenu.swift` | ✅ 统一 `Mori` 视觉体系（共享引擎已从 `MacApp/Shell/` 提炼至 `CompanionKit/Design/Mori/`）、三断点响应式三栏框架、6 套主题色、全还原 `MoriThinking`（3 模式）、`MoriSkyWavePalette` 原型双层天空胶囊波形（2–7 档动态刻度、顶部居中原生英文读数、底部极简刻度点/胶囊与深墨色 Mori）、平滑 `MoriTabs` 复位滑动、减弱动态效果适配与全键盘快捷键支持。 |
-| **主对话、审批卡与截断续写** | `DialogueStreamView.swift`、`MoriConversation.swift`、`InlineApprovalCard.swift`、`SystemErrorNoticeView.swift`、`BackendModels.swift` | ✅ 动态 2–7 档思考深度拨盘（自动隐藏不支持思考模型、对无 `off` 模型提示说明）、两层聚焦阴影输入框、文件结果卡、无边框审批卡（含 ACP 权限审批、「本次任务放行同类」与「回复此任务」直达按钮）、`isTruncated` 截断提示与一键「继续生成」、错误克制行与隐藏滚动条。 |
-| **旁聊、全局搜索、右栏与工作区** | `SideChatSheetView.swift`、`MoriSearch.swift`、`MoriReminder.swift`、`MoriRecents.swift`、`MoriWorkspace.swift`、`MoriWorkInspector.swift` | ✅ 旁聊输入法保护与自动沉淀、全局多分组搜索、右栏持久固定（对接 `object_registry` + `rail_user_prefs` 跨重命名保活）、原地任务详情（含实时执行步骤与参数/结果明细）与 `paintRuler35` 双层天空提醒标尺。 |
-| **文件、记忆、Vault 冲突与设置窗口** | `MoriLibrary.swift`、`MoriReader.swift`、`MoriSettings.swift` | ✅ 档案/工作区/记忆中间栏原地编辑（含 `If-Match` 外部编辑冲突解决）、1C Vault 视图、7 大分类真实配置（含动态 2–7 档天空波形 `MoriModelsDialStage`、`MoriProviderEditor`「自动识别 / 自定义」7 档覆写 UI、外部 ACP 执行器预设/探针/模式/沙箱/Worktree 开关、自动学习开关、T6 清单快照备份/恢复、Bark 推送与工具权限矩阵）。 |
+| **品牌、动效与三栏框架** | `CompanionKit/Design/Alcor/{AlcorStyle,AlcorMark,AlcorMotion,AlcorReminder,AlcorShared}.swift`、`AlcorMacShell.swift`、`AlcorMenu.swift` | ✅ 统一 `Alcor` 视觉体系（共享引擎已从 `MacApp/Shell/` 提炼至 `CompanionKit/Design/Alcor/`）、三断点响应式三栏框架、6 套主题色、全还原 `AlcorThinking`（3 模式）、`AlcorSkyWavePalette` 原型双层天空胶囊波形（2–7 档动态刻度、顶部居中原生英文读数、底部极简刻度点/胶囊与深墨色 Alcor）、平滑 `AlcorTabs` 复位滑动、减弱动态效果适配与全键盘快捷键支持。 |
+| **主对话、审批卡与截断续写** | `DialogueStreamView.swift`、`AlcorConversation.swift`、`InlineApprovalCard.swift`、`SystemErrorNoticeView.swift`、`BackendModels.swift` | ✅ 动态 2–7 档思考深度拨盘（自动隐藏不支持思考模型、对无 `off` 模型提示说明）、两层聚焦阴影输入框、文件结果卡、无边框审批卡（含 ACP 权限审批、「本次任务放行同类」与「回复此任务」直达按钮）、`isTruncated` 截断提示与一键「继续生成」、错误克制行与隐藏滚动条。 |
+| **旁聊、全局搜索、右栏与工作区** | `SideChatSheetView.swift`、`AlcorSearch.swift`、`AlcorReminder.swift`、`AlcorRecents.swift`、`AlcorWorkspace.swift`、`AlcorWorkInspector.swift` | ✅ 旁聊输入法保护与自动沉淀、全局多分组搜索、右栏持久固定（对接 `object_registry` + `rail_user_prefs` 跨重命名保活）、原地任务详情（含实时执行步骤与参数/结果明细）与 `paintRuler35` 双层天空提醒标尺。 |
+| **文件、记忆、Vault 冲突与设置窗口** | `AlcorLibrary.swift`、`AlcorReader.swift`、`AlcorSettings.swift` | ✅ 档案/工作区/记忆中间栏原地编辑（含 `If-Match` 外部编辑冲突解决）、1C Vault 视图、7 大分类真实配置（含动态 2–7 档天空波形 `AlcorModelsDialStage`、`AlcorProviderEditor`「自动识别 / 自定义」7 档覆写 UI、外部 ACP 执行器预设/探针/模式/沙箱/Worktree 开关、自动学习开关、T6 清单快照备份/恢复、Bark 推送与工具权限矩阵）。 |
 
 ---
 
@@ -44,16 +44,16 @@
 | **Apple Watch 采集端** | `apps/WatchApp/` | 🧊 物理冻结 | 原地保留，未改动。 |
 | **Python 音频/生理/脱敏管线** | `pipeline/`、`tests/` | 🧊 物理冻结 | 原地保留，未改动（详细设计见根目录 [DESIGN.md](../DESIGN.md)）。 |
 
-**`apps/CompanionKit/iOS/`（13 个模块 / 16,682 行）与双端共享 Mori 引擎明细**：
+**`apps/CompanionKit/iOS/`（13 个模块 / 16,682 行）与双端共享 Alcor 引擎明细**：
 
 | 模块分组 | 核心源码文件（行数） | 已实现内容与打磨细节 |
 | :--- | :--- | :--- |
-| **壳层、路由、双向抽屉与搜索** | `MoriIOSShell.swift` (1,845)、`MoriIOSDrawers.swift` (1,669)、`MoriIOSSearch.swift` (590)、`MoriIOSRouter.swift` (265) | 4 实页原生导航（主对话 / 工作区 / 文件 / 记忆）、左右双抽屉（左栏档案/主聊/旁聊、右栏上下文/固定对象）、全站与旁聊搜索、底部面板与覆盖路由栈（含无 `off` 模型提示）、以及 `#if DEBUG` 视觉回归预览路由（含 `depthModes` 黎明/午后/暮色天空波形对照）。 |
-| **主对话、输入区、固定审批栏与旁聊** | `MoriIOSComposer.swift` (913)、`MoriIOSMessageActions.swift` (393)、共享 `DialogueStreamView.swift` / `SideChatSheetView.swift` / `InlineApprovalCard.swift` | 无边框呼吸输入区、模型/动态思考深度（按 `MoriReasoningCapability` 自动显隐与切模型钳制）/附件底部抽屉、消息长按动作（引用/复制/编辑/旁聊/删除）、底部固定待处理审批区（支持 ACP 权限审批与「本次任务放行同类」）、旁聊创建与结论带回主聊、放大版回复头（`24pt`/`16.5pt` + 表情解析）。 |
-| **工作区、实时任务时间线与页内跳转** | `MoriIOSWorkspace.swift` (1,861)、`MoriIOSPages.swift` (790)、共享 `CompanionHubView.swift` | 后台事务筛选与详情页、对接 `GET /api/work/:id` 时间序 `tool_executions` 的实时执行时间线（含工具参数/结果/状态明细）、产物阅读页重设计、以及平滑 `MoriIOSJumpTabs` 复位滑动（持久化前置占位 + `300ms` 缓动 + 跃迁标记 `.transaction` 解耦）。 |
-| **文件、长期记忆与阅读/冲突编辑器** | `MoriIOSLibrary.swift` (985)、`MoriIOSReader.swift` (1,988) | 文件网格/列表切换与目录浏览、记忆分栏（默认定位「长期记忆」）、档案/认知文档/变更历史浏览、Markdown/图片/HTML（透明背景 `WKWebView`）阅读器与带 `If-Match` 冲突合并的原地编辑器。 |
-| **7 大分类设置中心与采集桥接** | `MoriIOSSettings.swift` (3,242)、`MoriIOSModelsSettings.swift` (1,684)、`MoriIOSDeviceSettings.swift` (457)、`PersonalAgentCompanionApp.swift` | 模型/记忆/外观/通用/通知/设备/隐私 7 大分类真实配置、三槽位模型与多协议设置（`MoriIOSModelSlotSheet` 新增「思考档位：自动识别 / 自定义」7 档胶囊开关与 `MoriMiniDepthWave` 动态刻度）、外观跟随系统/浅深切换与思考动效实时预览、Mori 空气感 `IOSCaptureBridgeCard`（无损保留冻结 Watch/HealthKit/Outbox 绑定与 `CompanionContentView` 入口）。 |
-| **双端共享动效、提醒标尺与滚动规范** | `CompanionKit/Design/Mori/{MoriMotion.swift,MoriReminder.swift,MoriShared.swift,MoriStyle.swift,MoriMark.swift}` | 统一跨平台 `MoriReasoningCapability` 与原生英文 `MoriEffortCatalog`（`off/on`、`minimal/low/medium/high/xhigh/max`）；全还原 `MoriThinking`（CoreGraphics `4×` 离屏字形采样 146 朵重叠加花：`生长` 以 `destinationOut` 擦除笔画令文字本身绽放花丛 + 彗星/落瓣；`流动`/`共振` 背后的星环光晕 + 双向弧光火花 + `sourceIn` 五段扫光，支持 `#if DEBUG` `-mori-thinking-t` 帧定格）；原型像素级 `MoriSkyWavePalette` 双层天空胶囊波形（exact `verify.js` 18 色 `hues`/`hourColor` + `ruler.js` `alt(+94)` 双波浪内切胶囊 + 微像素尘 + 4 颗凹弧四角星 + 深墨色 Mori + 顶部居中档位读数 + 底部极简刻度点/胶囊，统一覆盖 `MoriDepthWave`、`MoriRuler` 提醒标尺与 Mac `MoriModelsDialStage`）；全量 `ScrollView`/`TextEditor` 隐藏滚动条。 |
+| **壳层、路由、双向抽屉与搜索** | `AlcorIOSShell.swift` (1,845)、`AlcorIOSDrawers.swift` (1,669)、`AlcorIOSSearch.swift` (590)、`AlcorIOSRouter.swift` (265) | 4 实页原生导航（主对话 / 工作区 / 文件 / 记忆）、左右双抽屉（左栏档案/主聊/旁聊、右栏上下文/固定对象）、全站与旁聊搜索、底部面板与覆盖路由栈（含无 `off` 模型提示）、以及 `#if DEBUG` 视觉回归预览路由（含 `depthModes` 黎明/午后/暮色天空波形对照）。 |
+| **主对话、输入区、固定审批栏与旁聊** | `AlcorIOSComposer.swift` (913)、`AlcorIOSMessageActions.swift` (393)、共享 `DialogueStreamView.swift` / `SideChatSheetView.swift` / `InlineApprovalCard.swift` | 无边框呼吸输入区、模型/动态思考深度（按 `AlcorReasoningCapability` 自动显隐与切模型钳制）/附件底部抽屉、消息长按动作（引用/复制/编辑/旁聊/删除）、底部固定待处理审批区（支持 ACP 权限审批与「本次任务放行同类」）、旁聊创建与结论带回主聊、放大版回复头（`24pt`/`16.5pt` + 表情解析）。 |
+| **工作区、实时任务时间线与页内跳转** | `AlcorIOSWorkspace.swift` (1,861)、`AlcorIOSPages.swift` (790)、共享 `CompanionHubView.swift` | 后台事务筛选与详情页、对接 `GET /api/work/:id` 时间序 `tool_executions` 的实时执行时间线（含工具参数/结果/状态明细）、产物阅读页重设计、以及平滑 `AlcorIOSJumpTabs` 复位滑动（持久化前置占位 + `300ms` 缓动 + 跃迁标记 `.transaction` 解耦）。 |
+| **文件、长期记忆与阅读/冲突编辑器** | `AlcorIOSLibrary.swift` (985)、`AlcorIOSReader.swift` (1,988) | 文件网格/列表切换与目录浏览、记忆分栏（默认定位「长期记忆」）、档案/认知文档/变更历史浏览、Markdown/图片/HTML（透明背景 `WKWebView`）阅读器与带 `If-Match` 冲突合并的原地编辑器。 |
+| **7 大分类设置中心与采集桥接** | `AlcorIOSSettings.swift` (3,242)、`AlcorIOSModelsSettings.swift` (1,684)、`AlcorIOSDeviceSettings.swift` (457)、`PersonalAgentCompanionApp.swift` | 模型/记忆/外观/通用/通知/设备/隐私 7 大分类真实配置、三槽位模型与多协议设置（`AlcorIOSModelSlotSheet` 新增「思考档位：自动识别 / 自定义」7 档胶囊开关与 `AlcorMiniDepthWave` 动态刻度）、外观跟随系统/浅深切换与思考动效实时预览、Alcor 空气感 `IOSCaptureBridgeCard`（无损保留冻结 Watch/HealthKit/Outbox 绑定与 `CompanionContentView` 入口）。 |
+| **双端共享动效、提醒标尺与滚动规范** | `CompanionKit/Design/Alcor/{AlcorMotion.swift,AlcorReminder.swift,AlcorShared.swift,AlcorStyle.swift,AlcorMark.swift}` | 统一跨平台 `AlcorReasoningCapability` 与原生英文 `AlcorEffortCatalog`（`off/on`、`minimal/low/medium/high/xhigh/max`）；全还原 `AlcorThinking`（CoreGraphics `4×` 离屏字形采样 146 朵重叠加花：`生长` 以 `destinationOut` 擦除笔画令文字本身绽放花丛 + 彗星/落瓣；`流动`/`共振` 背后的星环光晕 + 双向弧光火花 + `sourceIn` 五段扫光，支持 `#if DEBUG` `-alcor-thinking-t` 帧定格）；原型像素级 `AlcorSkyWavePalette` 双层天空胶囊波形（exact `verify.js` 18 色 `hues`/`hourColor` + `ruler.js` `alt(+94)` 双波浪内切胶囊 + 微像素尘 + 4 颗凹弧四角星 + 深墨色 Alcor + 顶部居中档位读数 + 底部极简刻度点/胶囊，统一覆盖 `AlcorDepthWave`、`AlcorRuler` 提醒标尺与 Mac `AlcorModelsDialStage`）；全量 `ScrollView`/`TextEditor` 隐藏滚动条。 |
 
 ---
 
@@ -67,28 +67,28 @@
    - 彻底去除基于正则的自动学习与自然语言澄清盲恢，全面切换为 LLM 提案 + 确定性代码闸门；
    - 关闭遗忘误删、旁聊泄漏、清单恢复状态重载、工作区 `./private/` V05 绕过、Watchdog/ACP 过期死锁、Bark 静默、Swift 删除路由绕过 T5、压缩/汇报截断静默污染、`停一下` 误触终态取消、`list` 序号误杀、指定 `domain` 检索被 `LIMIT` 挤出等全部核心缺陷；
    - 补齐 `UX1`（`conversation_history` + 滑出草稿索引）、`UX2`（统一 `memory_search` + 活跃实体目录）、`UX3`（长消息完整分段学习）、`UX5`（`4096` 默认上限 + Swift 截断续写 UI）、`UX6`（网页搜索前用户原话安全学习）；
-   - 安装本机官方 `agy` CLI `1.5.32` 并跑通真实 `Mori → agy acp` 端到端全链路（Worktree 隔离 + 实时权限审批 + Bark 推送 + 多轮续跑复用 + 运行中强杀回收）。
-6. **2026-12-17 · iOS `iPhone 05` 原生重构、ACP 智能审批/实时明细与 8 轮真机打磨（`refactor/ios-mori-05`，前置签名提交 `e4ae9db`）**：
+   - 安装本机官方 `agy` CLI `1.5.32` 并跑通真实 `Alcor → agy acp` 端到端全链路（Worktree 隔离 + 实时权限审批 + Bark 推送 + 多轮续跑复用 + 运行中强杀回收）。
+6. **2026-12-17 · iOS `iPhone 05` 原生重构、ACP 智能审批/实时明细与 8 轮真机打磨（iPhone 05 重构分支，前置签名提交 `e4ae9db`）**：
    - **签名解耦与深链固化**：将本地签名配置解耦至 `apps/Signing.xcconfig` / `LocalSigning.xcconfig.example`（`e4ae9db`），在 `apps/project.yml` 中为双端固化 `personalagent://` `CFBundleURLTypes`，确保 `xcodegen` 永不丢失深链配置；
-   - **跨平台核心与设计系统收敛**：解除 `CompanionKit/Core` 与 `CompanionKit/Design` 的 macOS 限制，将 `MoriMotion` / `MoriReminder` / `MoriShared` 提炼至双端共享层，统一 `MoriStyle` 与 6 套 Light/Dark 自适应主题色，并修复 iOS `WKWebView` 暗色白底与多字体/字号同步；
+   - **跨平台核心与设计系统收敛**：解除 `CompanionKit/Core` 与 `CompanionKit/Design` 的 macOS 限制，将 `AlcorMotion` / `AlcorReminder` / `AlcorShared` 提炼至双端共享层，统一 `AlcorStyle` 与 6 套 Light/Dark 自适应主题色，并修复 iOS `WKWebView` 暗色白底与多字体/字号同步；
    - **iOS `iPhone 05` 全量原生模块落地**：新增 13 个 `apps/CompanionKit/iOS/` 文件（16,336 行），完整交付主对话、旁聊、左右双抽屉、搜索、工作区、文件、长期记忆、阅读器、冲突编辑器与 7 大设置分类，物理冻结采集文件与 `WatchApp/` / `pipeline/` 保持 0 改动；
    - **后端 ACP 智能权限策略与实时执行追踪**：升级 `acp_executor.ts`、`work_sessions.ts`、`routes.ts` 并新增 `acp_permission_policy.test.ts`，落地 Shell 词法分析自动放行安全只读命令、按 `workSessionId` 作用域生效的 `allowSimilar`「本次任务放行同类」、预览脱敏以及 SQLite `tool_executions` 实时落库与时间序查询；
-   - **8 轮真机体验与像素级动效打磨**：完成底部固定待处理审批栏、工作区实时执行时间线与产物阅读页重设计、iOS 回复头放大与情绪解析、全站 `ScrollView`/`TextEditor` 滚动条隐藏、平滑 `MoriIOSJumpTabs` / Mac `MoriTabs` 复位滑动、CoreGraphics `4×` 离屏采样的全还原 3 模式 `MoriThinking`（`生长` 146 朵重叠加花替换笔画、`流动`/`共振` 星环与扫光），以及还原 `wave.js` `tone47` 衰减的峰值锚定连续渐变 `MoriDepthWave`，全量通过 Light/Dark Simulator 实图与编译门禁验证。
-7. **2026-12-18 · 动态思考能力档位（`ReasoningCapability`）、双层天空胶囊波形、Bark 防呆与中继 502 根治（`refactor/ios-mori-05`，继检查点 `9825547`）**：
-   - **动态思考能力档位端到端闭环（Phase B）**：后端新增 `assistant/src/agent/providers/reasoning_capability.ts` 与 `tests/reasoning_capability.test.ts`，将 `ReasoningEffort` 扩展至 7 档超集（`off/minimal/low/medium/high/xhigh/max`），按模型家族自动推断能力（`o1/o3/o4`/`Gemini 3-4`/`pro` 去除 `off`、`gpt-5`/`codex` 6 档、`gpt-6` `off/low/medium/high/xhigh/max`、Claude 固定预算/自适应、DeepSeek 2 档开关、`gpt-4o`/`mock` 禁用），支持中转自定义覆写/清除、最近档位钳制、全三协议 7 档映射（含 `chat_completions` `max` 透传）及 `turn_loop.ts` 渐进 400 降级（含识别中转 `level "..." not supported / valid levels`）；双端共享 `MoriReasoningCapability` / 原生英文 `MoriEffortCatalog`（`off/on`、`minimal/low/medium/high/xhigh/max`）并在 iOS/macOS 设置中心落地「自动识别 / 自定义」覆写 UI，物理冻结与 `assistant/src/kernel/` 均保持 0 改动；
-   - **原型像素级双层天空胶囊波形（`paintRuler35`）**：在 `MoriMotion.swift` 提炼共享 `MoriSkyWavePalette`（exact `verify.js` 18 色 `hues`/`hourColor` + `ruler.js` `alt(+94)` 双波浪内切胶囊 + 微像素尘 + 4 颗凹弧四角星 + 深墨色 `MoriStyle.ink` Mori + 顶部居中原生英文读数防手指遮挡 + 底部极简刻度点/胶囊），统一落地至 `MoriDepthWave`、`MoriRuler` 提醒时钟与 Mac `MoriModelsDialStage`，通过 Light/Dark Simulator 实图（黎明/午后金珊瑚/暮色粉紫钴蓝）1:1 核验；
+   - **8 轮真机体验与像素级动效打磨**：完成底部固定待处理审批栏、工作区实时执行时间线与产物阅读页重设计、iOS 回复头放大与情绪解析、全站 `ScrollView`/`TextEditor` 滚动条隐藏、平滑 `AlcorIOSJumpTabs` / Mac `AlcorTabs` 复位滑动、CoreGraphics `4×` 离屏采样的全还原 3 模式 `AlcorThinking`（`生长` 146 朵重叠加花替换笔画、`流动`/`共振` 星环与扫光），以及还原 `wave.js` `tone47` 衰减的峰值锚定连续渐变 `AlcorDepthWave`，全量通过 Light/Dark Simulator 实图与编译门禁验证。
+7. **2026-12-18 · 动态思考能力档位（`ReasoningCapability`）、双层天空胶囊波形、Bark 防呆与中继 502 根治（iPhone 05 重构分支，继检查点 `9825547`）**：
+   - **动态思考能力档位端到端闭环（Phase B）**：后端新增 `assistant/src/agent/providers/reasoning_capability.ts` 与 `tests/reasoning_capability.test.ts`，将 `ReasoningEffort` 扩展至 7 档超集（`off/minimal/low/medium/high/xhigh/max`），按模型家族自动推断能力（`o1/o3/o4`/`Gemini 3-4`/`pro` 去除 `off`、`gpt-5`/`codex` 6 档、`gpt-6` `off/low/medium/high/xhigh/max`、Claude 固定预算/自适应、DeepSeek 2 档开关、`gpt-4o`/`mock` 禁用），支持中转自定义覆写/清除、最近档位钳制、全三协议 7 档映射（含 `chat_completions` `max` 透传）及 `turn_loop.ts` 渐进 400 降级（含识别中转 `level "..." not supported / valid levels`）；双端共享 `AlcorReasoningCapability` / 原生英文 `AlcorEffortCatalog`（`off/on`、`minimal/low/medium/high/xhigh/max`）并在 iOS/macOS 设置中心落地「自动识别 / 自定义」覆写 UI，物理冻结与 `assistant/src/kernel/` 均保持 0 改动；
+   - **原型像素级双层天空胶囊波形（`paintRuler35`）**：在 `AlcorMotion.swift` 提炼共享 `AlcorSkyWavePalette`（exact `verify.js` 18 色 `hues`/`hourColor` + `ruler.js` `alt(+94)` 双波浪内切胶囊 + 微像素尘 + 4 颗凹弧四角星 + 深墨色 `AlcorStyle.ink` Alcor + 顶部居中原生英文读数防手指遮挡 + 底部极简刻度点/胶囊），统一落地至 `AlcorDepthWave`、`AlcorRuler` 提醒时钟与 Mac `AlcorModelsDialStage`，通过 Light/Dark Simulator 实图（黎明/午后金珊瑚/暮色粉紫钴蓝）1:1 核验；
    - **Bark 推送防呆与中继 HTTP 502 根治**：`notifications.ts` 支持从完整 Bark 链接自动提取短 `Device Key`、拦截 64 位十六进制 APNs `Device Token` 误填并脱敏回传 HTTP 400 真实提示；`server.ts` 显式设置 `Bun.serve` `idleTimeout: 120` 配合 `ops-huawei` Caddy `keepalive 30s`（留存备份并平滑重载），彻底根治空闲 >10s 后 `POST` 复用已关闭连接触发的 HTTP 502，真机联调全链路通过。
 
 ---
 
 ## 三、当前未收口项与后续路线
 
-### A. 阶段直行任务（基于 `refactor/ios-mori-05` 检查点）
-- [x] **按模型能力动态适配思考深度档位（Dynamic Reasoning Capabilities / `ReasoningCapability`）**（✅ 2026-12-18 完成）：支持 `off / minimal / low / medium / high / xhigh / max` 完整超集，按模型真实能力自动去除不支持关闭模型的 `off` 选项，提供中转/自定义模型的能力覆写与渐进降级策略，并同步联动 iOS/macOS 原生英文档位与双层天空波形 `MoriDepthWave` / `MoriModelsDialStage` 动态刻度显示与档位选择。
+### A. 阶段直行任务（基于 iPhone 05 重构分支 检查点）
+- [x] **按模型能力动态适配思考深度档位（Dynamic Reasoning Capabilities / `ReasoningCapability`）**（✅ 2026-12-18 完成）：支持 `off / minimal / low / medium / high / xhigh / max` 完整超集，按模型真实能力自动去除不支持关闭模型的 `off` 选项，提供中转/自定义模型的能力覆写与渐进降级策略，并同步联动 iOS/macOS 原生英文档位与双层天空波形 `AlcorDepthWave` / `AlcorModelsDialStage` 动态刻度显示与档位选择。
 
 ### B. 真机日常试用与合入准备
 - [ ] **1–2 周真实日常使用验证**：在真实在线大模型 + Mac App + iPhone 真机 + 真实 `agy acp` 编码任务下观察自动学习 Wiki 质量/费用（`UX7`）、记忆自然召回体感、任务详情/ACP 智能放行与截断续写交互。
-- [ ] **真机稳定后决定是否合并 `refactor/backend-v1` 与 `refactor/ios-mori-05` 回主分支**。
+- [ ] **真机稳定后决定是否合并 `refactor/backend-v1` 与 iPhone 05 重构分支 回主分支**。
 
 ### C. 已登记延后排期项（全部汇总于 [DISCUSSION_BACKLOG.md](./DISCUSSION_BACKLOG.md)）
 - **多端与高规模加固（`787fb2d` 延后）**：`S02`（多端局部遗忘后哈希收敛与 `side_chats` 重同步更新）、`S03`（`listMessagesAround` 显式选 `rowid` 与宽批次拆桶）、`S09`（失败重试学习事件单独隔离不合批）、`S10`（10 万行会话下编辑/重发消除 `listMessages` 全表扫）。
@@ -104,7 +104,7 @@
 | [README.md](../README.md) | 活跃（根目录） | 项目功能地图、快速启动命令、数据目录说明与文档总导航 |
 | [DESIGN.md](../DESIGN.md) | 活跃（根目录 · 冻结区） | 物理冻结的 `pipeline/` 音频/转写/生理对齐与三层脱敏设计文档 |
 | [docs/PROGRESS.md](./PROGRESS.md) | 活跃（本文档） | **项目实时进度文档**：各模块状态、里程碑时间线、验证基线与后续计划 |
-| [docs/MORI_DESIGN_SYSTEM.md](./MORI_DESIGN_SYSTEM.md) | 活跃 | Mori 双端视觉、交互、动效规范（Mac 59 + 61 拨盘 / iPhone 05） |
+| [docs/ALCOR_DESIGN_SYSTEM.md](./ALCOR_DESIGN_SYSTEM.md) | 活跃 | Alcor 双端视觉、交互、动效规范（Mac 59 + 61 拨盘 / iPhone 05） |
 | [docs/DISCUSSION_BACKLOG.md](./DISCUSSION_BACKLOG.md) | 活跃 | 架构改造、暂退模块、审计延后项与待讨论技术方向总清单 |
 | [docs/ENGINEERING_RETROSPECTIVE.md](./ENGINEERING_RETROSPECTIVE.md) | 活跃 | 全仓 8 大类同类问题复盘与 10 条强制工程铁律 |
 | [docs/WORKER_ORCHESTRATION_PROPOSAL.md](./WORKER_ORCHESTRATION_PROPOSAL.md) | 活跃专项方案 | 白盒通用 Worker + 外部 Coding Agent 分级权限编排方案 |
@@ -112,14 +112,14 @@
 
 ---
 
-## 五、最新验证基线（2026-12-18 实测 · `refactor/ios-mori-05` Phase B + 天空波形 + 502 修复收口）
+## 五、最新验证基线（2026-12-18 实测 · iPhone 05 重构分支 Phase B + 天空波形 + 502 修复收口）
 
 | 验证项 | 执行命令 | 实测结果 |
 | :--- | :--- | :--- |
 | 后端全量门禁（TypeScript + Lint + 单测 + `arch_guard` + macOS 构建） | `cd assistant && bun run verify` | ✅ **ALL PASS**（总耗时 `25.77s`：`typecheck` `0.20s` / `lint` 53 文件 `0.02s` / **296 pass, 0 fail**, 3,922 assertions, 40 files `24.69s`，含 `reasoning_capability.test.ts`、Bark URL/Token 防呆、`acp_permission_policy.test.ts` 与 `arch_guard.test.ts` 6/6 / `PersonalAgentMac` 编译通过 `0.86s`） |
 | iOS 伴侣端 Simulator 构建 | `xcodebuild -project apps/PersonalAgentCapture.xcodeproj -scheme PersonalAgentCompanion -destination 'generic/platform=iOS Simulator' -configuration Debug build CODE_SIGNING_ALLOWED=NO` | ✅ **BUILD SUCCEEDED**（0 errors, 0 Swift warnings） |
 | 物理冻结边界与深链守卫（对比 `e4ae9db`） | `git diff e4ae9db` 静态边界与 `Info.plist` 核查 | ✅ **FROZEN_BOUNDARIES=CLEAN**（`CompanionApp` 6 个采集文件、`WatchApp/`、`pipeline/`、`assistant/src/kernel/` 均 0 改动；`personalagent://` URL Scheme 完整保留；`docs/doc/` 与 `docs/doc.zip` 保持未跟踪） |
-| 历史基线 · `refactor/ios-mori-05` Phase A (`9825547`) 全量门禁 | `cd assistant && bun run verify` | ✅ **ALL PASS**（总耗时 `28.70s`：`typecheck` `0.24s` / `lint` 52 文件 `0.02s` / **282 pass, 0 fail**, 3,773 assertions, 39 files `27.16s` / `PersonalAgentMac` 编译通过 `1.29s`） |
+| 历史基线 · iPhone 05 重构分支 Phase A (`9825547`) 全量门禁 | `cd assistant && bun run verify` | ✅ **ALL PASS**（总耗时 `28.70s`：`typecheck` `0.24s` / `lint` 52 文件 `0.02s` / **282 pass, 0 fail**, 3,773 assertions, 39 files `27.16s` / `PersonalAgentMac` 编译通过 `1.29s`） |
 | 历史基线 · `refactor/backend-v1` (`81fd0e1`) 全量门禁 | `cd assistant && bun run verify` | ✅ **ALL PASS**（`typecheck` 0.22s / `lint` 52 文件 / **272 pass, 0 fail**, 3,490 assertions, 38 files / `PersonalAgentMac` 编译通过） |
-| 真实外部 ACP 代理端到端实测 | 本机 `/Users/lelele/.local/bin/agy` (`1.5.32`) 经 Mori `AcpExecutor` 实跑 | ✅ **4/4 全通过**（探针就绪、Worktree 隔离修代码、严格模式权限审批卡 + V04 Bark 推送、多轮续跑会话复用、58ms 中途取消零残留进程） |
+| 真实外部 ACP 代理端到端实测 | 本机 `/Users/lelele/.local/bin/agy` (`1.5.32`) 经 Alcor `AcpExecutor` 实跑 | ✅ **4/4 全通过**（探针就绪、Worktree 隔离修代码、严格模式权限审批卡 + V04 Bark 推送、多轮续跑会话复用、58ms 中途取消零残留进程） |
 | 多轮独立对抗/体验回归套 | `787fb2d` 第 1 档、`5e30fc1 --bench`、`f98b3ed --bench`、`8af31ae` | ✅ **零回退**（第 1 档 `6/6`、`13/13`、`19/19`、`11/11` 全绿） |

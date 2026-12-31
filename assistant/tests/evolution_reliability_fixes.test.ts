@@ -94,7 +94,7 @@ describe("Self-Evolution Reliability Fixes", () => {
       "cd assistant && NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 bun test tests/acp_permission_policy.test.ts tests/phase2_acp_orchestration.test.ts";
     const exactDec22Cmd =
       "bun assistant/scripts/verify.ts --only=lint && cd assistant && ASSISTANT_DISABLE_KEYCHAIN=1 bun test tests/arch_guard.test.ts";
-    const tzCmd = "cd assistant && TZ=Asia/Shanghai MORI_APPS_DIR=none bun run verify";
+    const tzCmd = "cd assistant && TZ=Asia/Shanghai ALCOR_APPS_DIR=none bun run verify";
 
     expect(classifyAcpShellRisk(exactDec24Cmd).level === "hard_red_line").toBe(false);
     expect(classifyAcpShellRisk(exactDec22Cmd).level === "hard_red_line").toBe(false);
@@ -106,7 +106,7 @@ describe("Self-Evolution Reliability Fixes", () => {
       "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib bun test",
       "PATH=/tmp/evil bun test",
       "NODE_OPTIONS=--require=/tmp/evil.js bun test",
-      "MORI_APPS_DIR=../../etc bun test",
+      "ALCOR_APPS_DIR=../../etc bun test",
       "NO_PROXY=127.0.0.1 rm -rf /tmp/x",
     ]) {
       expect(classifyAcpShellRisk(unsafe).level === "hard_red_line").toBe(true);

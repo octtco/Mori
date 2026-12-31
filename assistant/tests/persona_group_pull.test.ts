@@ -43,9 +43,9 @@ function createFixture() {
     const method = options.method ?? (options.body !== undefined ? "POST" : "GET");
     const headers: Record<string, string> = {};
     if (options.caps !== undefined) {
-      if (options.caps) headers["X-Mori-Capabilities"] = options.caps;
+      if (options.caps) headers["X-Alcor-Capabilities"] = options.caps;
     } else {
-      headers["X-Mori-Capabilities"] = "side_chat_v2, persona_memory";
+      headers["X-Alcor-Capabilities"] = "side_chat_v2, persona_memory";
     }
     if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
@@ -98,7 +98,7 @@ describe("Batch 2 — Persona 1v1-to-Group Pull, Recents & Capabilities", () => 
     const { api } = createFixture();
     const legacyRes = await api("side-chats/capabilities", { caps: "side_chat_v2" });
     expect(legacyRes.status).toBe(200);
-    expect(legacyRes.headers.get("Vary")).toContain("X-Mori-Capabilities");
+    expect(legacyRes.headers.get("Vary")).toBe("X-Alcor-Capabilities, X-Mori-Capabilities");
     const legacyJson = await legacyRes.json();
     expect(legacyJson.features).toBeUndefined();
 

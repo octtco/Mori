@@ -52,7 +52,7 @@ appendLog({
     openai: process.env.OPENAI_API_KEY ?? null,
     anthropic: process.env.ANTHROPIC_API_KEY ?? null,
     bark: process.env.BARK_KEY ?? null,
-    moriToken: process.env.ASSISTANT_API_TOKEN ?? null,
+    alcorToken: process.env.ASSISTANT_API_TOKEN ?? null,
   },
 });
 
@@ -301,7 +301,7 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 80
 
 describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMemory Consolidation", () => {
   test("drives agy acp & custom ACP via JSON-RPC v1, enforces V06/C08, pools warm sessions & resumes via session/load", async () => {
-    const root = makeTempDir("mori-acp-e2e-");
+    const root = makeTempDir("alcor-acp-e2e-");
     const logFile = path.join(root, "acp-log.jsonl");
     const pidFile = path.join(root, "grandchild.pid");
     const mockBin = createMockAcpBinary(root, logFile, pidFile);
@@ -317,14 +317,14 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
           OPENAI_API_KEY: "sk-secret-openai-never-leak",
           ANTHROPIC_API_KEY: "sk-ant-secret-never-leak",
           BARK_KEY: "bark-secret-never-leak",
-          ASSISTANT_API_TOKEN: "mori-token-never-leak",
+          ASSISTANT_API_TOKEN: "alcor-token-never-leak",
         },
       },
     );
 
     try {
       const base = app.server.url.replace(/\/+$/, "");
-      const authHeaders = { "Content-Type": "application/json", Authorization: "Bearer mori-token-never-leak" };
+      const authHeaders = { "Content-Type": "application/json", Authorization: "Bearer alcor-token-never-leak" };
 
       // 1. Probe ACP status & preset registry
       const probeRes = await fetch(`${base}/api/settings/executors/acp/probe`, {
@@ -407,7 +407,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
       expect(boot1.args).toContain("acp");
       expect(boot1.args).toContain("--process-per-session");
       expect(boot1.args).toContain("--sandbox");
-      expect(boot1.leakedSecrets).toEqual({ openai: null, anthropic: null, bark: null, moriToken: null });
+      expect(boot1.leakedSecrets).toEqual({ openai: null, anthropic: null, bark: null, alcorToken: null });
       // Non-isolated CWD forces safe default mode guardrail!
       expect(logs1.some((e) => e.event === "session/set_mode" && e.modeId === "default")).toBe(true);
       expect(logs1.some((e) => e.event === "session/set_config_option" && e.configId === "thought_level" && e.value === "High")).toBe(true);
@@ -463,8 +463,8 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
     }
   });
 
-  test("bridges ACP session/request_permission to Mori Inbox approval card and supports real-time in-flight Steer", async () => {
-    const root = makeTempDir("mori-acp-perm-steer-");
+  test("bridges ACP session/request_permission to Alcor Inbox approval card and supports real-time in-flight Steer", async () => {
+    const root = makeTempDir("alcor-acp-perm-steer-");
     const logFile = path.join(root, "acp-log.jsonl");
     const pidFile = path.join(root, "grandchild.pid");
     const mockBin = createMockAcpBinary(root, logFile, pidFile);
@@ -489,7 +489,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
         profile: "coding",
       });
 
-      // 1. Wait for ACP `session/request_permission` to surface as a pending Mori Inbox card
+      // 1. Wait for ACP `session/request_permission` to surface as a pending Alcor Inbox card
       const pendingApproval = await waitFor(() =>
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === workSession.id && Boolean(a.details?.acpPermission)),
       );
@@ -502,7 +502,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
       const approveRes = await fetch(`${base}/api/inbox/${encodeURIComponent(pendingApproval.id)}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ note: "Approved in Mori Inbox" }),
+        body: JSON.stringify({ note: "Approved in Alcor Inbox" }),
       });
       expect(approveRes.status).toBe(200);
       const approveJson = await approveRes.json() as { acpDelivered: boolean };
@@ -527,7 +527,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
   });
 
   test("isolates ACP coding edits inside a detached Git worktree without touching user's dirty working tree", async () => {
-    const root = makeTempDir("mori-acp-wt-");
+    const root = makeTempDir("alcor-acp-wt-");
     const repoDir = path.join(root, "repo");
     const dataDir = path.join(root, "data");
     const logFile = path.join(root, "acp-log.jsonl");
@@ -582,7 +582,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
   });
 
   test("cancel kills entire detached POSIX process group (zero orphans, C06), revokes ACP permissions & enforces V05", async () => {
-    const root = makeTempDir("mori-acp-kill-");
+    const root = makeTempDir("alcor-acp-kill-");
     const logFile = path.join(root, "acp-log.jsonl");
     const pidFile = path.join(root, "grandchild.pid");
     const mockBin = createMockAcpBinary(root, logFile, pidFile);
@@ -658,7 +658,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
   });
 
   test("starts LearningWorker & RecoveryWatchdog in main.ts and migrates legacy FileMemory losslessly into MarkdownVault", async () => {
-    const root = makeTempDir("mori-phase1b-consolidation-");
+    const root = makeTempDir("alcor-phase1b-consolidation-");
     const dataDir = path.join(root, "data");
     const legacyMemDir = path.join(dataDir, "memory");
 

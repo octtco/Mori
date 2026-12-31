@@ -36,7 +36,7 @@ function makeNode(
   platform: "macos" | "ios" | "linux",
   extra: Partial<Parameters<typeof bootstrapAssistant>[1]> = {},
 ) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `mori-sync-${deviceId}-`));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `alcor-sync-${deviceId}-`));
   cleanupDirs.push(dataDir);
   const config = {
     ...loadConfig([], { ASSISTANT_DATA_DIR: dataDir, ASSISTANT_PROVIDER: "mock" }),
@@ -57,7 +57,7 @@ function makeNode(
 
 describe("Multi-Device Offline-First & Bidirectional Sync Reserved Slots", () => {
   test("persists stable local replica identity across restart and maintains monotonic HLC under clock skew", () => {
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "mori-hlc-"));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-hlc-"));
     cleanupDirs.push(dataDir);
 
     const db1 = new KernelDatabase({ dataDir, migrationsDir });
@@ -87,7 +87,7 @@ describe("Multi-Device Offline-First & Bidirectional Sync Reserved Slots", () =>
     db2.close();
   });
 
-  test("two offline Mori nodes bidirectionally sync Markdown rules/wiki + primary chat, fast-forward cleanly, fork conflicts non-destructively, and enforce G-Set R11 tombstones", async () => {
+  test("two offline Alcor nodes bidirectionally sync Markdown rules/wiki + primary chat, fast-forward cleanly, fork conflicts non-destructively, and enforce G-Set R11 tombstones", async () => {
     const { app: nodeA } = makeNode("dev_studio", "Mac Studio", "macos");
     const { app: nodeB } = makeNode("dev_macbook", "MacBook Air", "macos");
 
@@ -121,8 +121,8 @@ describe("Multi-Device Offline-First & Bidirectional Sync Reserved Slots", () =>
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Mori-Device-Id": "dev_studio",
-        "X-Mori-Platform": "macos",
+        "X-Alcor-Device-Id": "dev_studio",
+        "X-Alcor-Platform": "macos",
         "Idempotency-Key": "mut_offline_a_1",
       },
       body: JSON.stringify({ content: "我们在离线状态下记录了星云发布计划" }),
@@ -274,9 +274,9 @@ describe("Multi-Device Offline-First & Bidirectional Sync Reserved Slots", () =>
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Mori-Device-Id": "iphone_16_pro",
-        "X-Mori-Device-Name": "Lelele iPhone",
-        "X-Mori-Platform": "ios",
+        "X-Alcor-Device-Id": "iphone_16_pro",
+        "X-Alcor-Device-Name": "Lelele iPhone",
+        "X-Alcor-Platform": "ios",
         "Idempotency-Key": "ios_retry_key_42",
       },
       body: JSON.stringify({ content: "检查今天日程" }),
@@ -292,8 +292,8 @@ describe("Multi-Device Offline-First & Bidirectional Sync Reserved Slots", () =>
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Mori-Device-Id": "iphone_16_pro",
-        "X-Mori-Platform": "ios",
+        "X-Alcor-Device-Id": "iphone_16_pro",
+        "X-Alcor-Platform": "ios",
         "Idempotency-Key": "ios_retry_key_42",
       },
       body: JSON.stringify({ content: "检查今天日程" }),
@@ -368,8 +368,8 @@ describe("Multi-Device Offline-First & Bidirectional Sync Reserved Slots", () =>
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Mori-Device-Id": "iphone_16_pro",
-        "X-Mori-Platform": "ios",
+        "X-Alcor-Device-Id": "iphone_16_pro",
+        "X-Alcor-Platform": "ios",
       },
       body: JSON.stringify({ note: "Approved on iPhone" }),
     });

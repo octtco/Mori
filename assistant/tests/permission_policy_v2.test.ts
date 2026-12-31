@@ -369,7 +369,7 @@ describe("Unified Permission Policy v2 (Balanced Default + Deny/Ask/Allow Rules 
       ["s2_wf", "allow_once"],
       ["s2_denied_test", "reject_once"],
     ]);
-    // Non-isolated host CWD routes through Mori (`set_mode: "default"`) so Mori enforces deny rules & red-lines
+    // Non-isolated host CWD routes through Alcor (`set_mode: "default"`) so Alcor enforces deny rules & red-lines
     // while still auto-approving in-cwd edits under balanced.
     expect(logs.some((e) => e.event === "set_mode" && e.modeId === "default")).toBe(true);
   });

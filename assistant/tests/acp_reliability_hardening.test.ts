@@ -359,7 +359,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
   });
 
   test("bootstrap derives a soft warning from a hard-only ACP stall override", async () => {
-    const tmpDir = makeTempDir("mori-acp-hard-only-");
+    const tmpDir = makeTempDir("alcor-acp-hard-only-");
     const app = makeTestApp(tmpDir, { hardStallMs: 200 });
     try {
       app.acpExecutor.updateConfig({ agentId: "agy", binaryPath: createHardeningMockAcpBinary(tmpDir), worktreeIsolation: false });
@@ -377,7 +377,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
   });
 
   test("1. Two-tier stall watchdog fires soft warning then hard acp_idle_stall, PAUSES during pendingPermissions, and settles unanswered permissions on explicit expiresAt timer", async () => {
-    const tmpDir = makeTempDir("mori-acp-watchdog-");
+    const tmpDir = makeTempDir("alcor-acp-watchdog-");
     const db = new KernelDatabase({ dataDir: tmpDir, migrationsDir });
     const ledger = new SideEffectLedger(db);
     const traceStore = new TraceStore({ dataDir: tmpDir });
@@ -485,7 +485,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
   });
 
   test("2. AcpExecutor emits real acp_tool child spans, computes real baseCommit on reused worktreePath, widens session/load fallback (-32602), and captures configWarnings", async () => {
-    const tmpDir = makeTempDir("mori-acp-spans-");
+    const tmpDir = makeTempDir("alcor-acp-spans-");
     const repoDir = path.join(tmpDir, "repo");
     fs.mkdirSync(repoDir, { recursive: true });
     runGit(repoDir, ["init"]);
@@ -560,7 +560,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
   });
 
   test("3. Async probing does not block the event loop, caches for 60s with forceRefresh, renders cache-stable roster without volatile timestamp, caps 50 outcomes/agent, and routes around circuit-open agents", async () => {
-    const tmpDir = makeTempDir("mori-acp-async-");
+    const tmpDir = makeTempDir("alcor-acp-async-");
     const binDir = path.join(tmpDir, "bin");
     fs.mkdirSync(binDir, { recursive: true });
     const mockAgy = createHardeningMockAcpBinary(binDir, "agy");
@@ -752,7 +752,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
     const quotedForbidden = evaluateFileScopeGuard(['M "dir/my file.ts"'], undefined, ["dir/my file.ts"]);
     expect(quotedForbidden?.violatedFiles).toEqual(["dir/my file.ts"]);
 
-    const tmpDir = makeTempDir("mori-acp-work-guard-");
+    const tmpDir = makeTempDir("alcor-acp-work-guard-");
     const app = makeTestApp(tmpDir);
     try {
       const mainSession = app.db.getOrCreatePrimaryBotSession();
@@ -862,7 +862,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
   });
 
   test("5. RemoteNodeExecutor emits remote_acp_dispatch spans and RecoveryWatchdog cleans 7-day abandoned paused worktrees while protecting active approvals & evolution proposals", async () => {
-    const tmpDir = makeTempDir("mori-acp-remote-wd-");
+    const tmpDir = makeTempDir("alcor-acp-remote-wd-");
     const db = new KernelDatabase({ dataDir: tmpDir, migrationsDir });
     const traceStore = new TraceStore({ dataDir: tmpDir });
     try {
@@ -980,7 +980,7 @@ describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope 
   });
 
   test("6. Scope guard regressions: gitignored workspace skips parent repo worktree, git status expands UTF-8 untracked paths (-uall), and read-only locations never pollute changedFiles", async () => {
-    const tmpDir = makeTempDir("mori-acp-scope-regressions-");
+    const tmpDir = makeTempDir("alcor-acp-scope-regressions-");
     const repoDir = path.join(tmpDir, "repo");
     const ignoredWorkspace = path.join(repoDir, "data", "assistant", "workspace");
     const wtBase = path.join(tmpDir, "worktrees");

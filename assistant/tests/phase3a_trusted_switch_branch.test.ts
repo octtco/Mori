@@ -41,7 +41,7 @@ function fixture(onStream?: (signal: AbortSignal) => Promise<Response>) {
   const request = (route: string, body?: unknown, method = body ? "POST" : "GET") => {
     const url = new URL("http://localhost/api/" + route);
     return handleApiRequest(new Request(url, { method, body: JSON.stringify(body),
-      headers: { "Content-Type": "application/json", "X-Mori-Capabilities": "side_chat_v2,persona_memory,trusted_preset_switch" } }), url, app as unknown as ApiRouterDeps);
+      headers: { "Content-Type": "application/json", "X-Alcor-Capabilities": "side_chat_v2,persona_memory,trusted_preset_switch" } }), url, app as unknown as ApiRouterDeps);
   };
   function add(providerId = "anthropic", model = "claude-test") {
     settings.saveCloudProvider({ apiKey: "dummy-key-" + providerId }, providerId);

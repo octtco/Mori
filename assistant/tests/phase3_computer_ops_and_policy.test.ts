@@ -71,7 +71,7 @@ describe("Wave 3A computer operations", () => {
       expect(await pwd({ [key]: "fixture" })).toBe("reject_once");
     }
     for (const env of [{ NODE_ENV: "production" }, { ASSISTANT_DISABLE_KEYCHAIN: 0 }, { ASSISTANT_DISABLE_KEYCHAIN: "false" },
-      { MORI_APPS_DIR: "dir with spaces/../apps" }]) expect(await pwd(env)).toBe("reject_once");
+      { ALCOR_APPS_DIR: "dir with spaces/../apps" }, { MORI_APPS_DIR: "dir with spaces/../apps" }]) expect(await pwd(env)).toBe("reject_once");
     for (const env of [["PATH=fixture"], ["CI=1", "NODE_ENV=production"], ["BAD"], ["=x"], [123], "PATH=fixture", false, 0, new Date()]) {
       expect(await pwd(env)).toBe("reject_once");
     }

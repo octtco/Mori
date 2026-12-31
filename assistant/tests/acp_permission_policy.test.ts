@@ -455,7 +455,7 @@ describe("ACP Permission Policy — Safe Read-Only Shell Classifier", () => {
 
 describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Similar", () => {
   test("auto-approves all 11 screenshot commands + read/search without creating any approval cards", async () => {
-    const root = makeTempDir("mori-acp-policy-ro-");
+    const root = makeTempDir("alcor-acp-policy-ro-");
     const logFile = path.join(root, "acp-policy-log.jsonl");
     const mockBin = createScenarioAcpBinary(root, logFile);
     const dataDir = path.join(root, "data");
@@ -508,7 +508,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
   });
 
   test("per-work-session allowSimilar suppresses duplicate prompts, guards chained injections, isolates sessions, and clears on cancel/evict", async () => {
-    const root = makeTempDir("mori-acp-policy-sim-");
+    const root = makeTempDir("alcor-acp-policy-sim-");
     const logFile = path.join(root, "acp-sim-log.jsonl");
     const mockBin = createScenarioAcpBinary(root, logFile);
     const dataDir = path.join(root, "data");
@@ -523,14 +523,14 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpWorktreeIsolation: false });
 
       // Session 1:
-      // 1. `mkdir /tmp/mori-a` -> prompts manually -> user approves with `{ allowSimilar: true }` (sends only `allow_once` to ACP)
-      // 2. `mkdir /tmp/mori-a` -> auto-approved via sessionAllowedKeys without creating a card!
-      // 3. `mkdir /tmp/mori-c && rm -rf /tmp/x` -> MUST still prompt manually (injection guard!) -> user rejects
+      // 1. `mkdir /tmp/alcor-a` -> prompts manually -> user approves with `{ allowSimilar: true }` (sends only `allow_once` to ACP)
+      // 2. `mkdir /tmp/alcor-a` -> auto-approved via sessionAllowedKeys without creating a card!
+      // 3. `mkdir /tmp/alcor-c && rm -rf /tmp/x` -> MUST still prompt manually (injection guard!) -> user rejects
       // 4. `read` on `~/.ssh/id_rsa` -> MUST reject immediately (secret guard!)
       const session1Scenario = [
-        { stepId: "s1_mkdir_1", toolCall: { toolCallId: "m1", title: "mkdir /tmp/mori-a", kind: "execute", rawInput: { command: "mkdir /tmp/mori-a" } } },
-        { stepId: "s1_mkdir_2", toolCall: { toolCallId: "m2", title: "mkdir /tmp/mori-a", kind: "execute", rawInput: { command: "mkdir /tmp/mori-a" } } },
-        { stepId: "s1_chained_rm", toolCall: { toolCallId: "m3", title: "mkdir && rm", kind: "execute", rawInput: { command: "mkdir /tmp/mori-c && rm -rf /tmp/x" } } },
+        { stepId: "s1_mkdir_1", toolCall: { toolCallId: "m1", title: "mkdir /tmp/alcor-a", kind: "execute", rawInput: { command: "mkdir /tmp/alcor-a" } } },
+        { stepId: "s1_mkdir_2", toolCall: { toolCallId: "m2", title: "mkdir /tmp/alcor-a", kind: "execute", rawInput: { command: "mkdir /tmp/alcor-a" } } },
+        { stepId: "s1_chained_rm", toolCall: { toolCallId: "m3", title: "mkdir && rm", kind: "execute", rawInput: { command: "mkdir /tmp/alcor-c && rm -rf /tmp/x" } } },
         { stepId: "s1_secret_read", toolCall: { toolCallId: "m4", title: "Read SSH key", kind: "read", locations: [{ path: "~/.ssh/id_rsa" }] } },
       ];
 
@@ -541,11 +541,11 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
         profile: "coding",
       });
 
-      // Step 1: Wait for `mkdir /tmp/mori-a` card and approve with `{ allowSimilar: true }`
+      // Step 1: Wait for `mkdir /tmp/alcor-a` card and approve with `{ allowSimilar: true }`
       const card1 = await waitFor(() =>
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id),
       );
-      expect(card1.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("mkdir /tmp/mori-a") });
+      expect(card1.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("mkdir /tmp/alcor-a") });
       const approve1 = await fetch(`${base}/api/inbox/${encodeURIComponent(card1.id)}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -555,7 +555,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       expect(((await approve1.json()) as { acpDelivered?: boolean }).acpDelivered).toBe(true);
       expect(app.acpExecutor.getSessionAllowedKeys(ws1.workSession.id)[0]).toMatch(/^execute:mkdir:[a-f0-9]{32}$/);
 
-      // Step 2 (`mkdir /tmp/mori-a`) auto-approves immediately; next manual card MUST be Step 3 (`mkdir && rm`)!
+      // Step 2 (`mkdir /tmp/alcor-a`) auto-approves immediately; next manual card MUST be Step 3 (`mkdir && rm`)!
       const card3 = await waitFor(() =>
         app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === ws1.workSession.id && a.id !== card1.id),
       );
@@ -583,8 +583,8 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       // Session 2 (different workSessionId): `mkdir` MUST prompt again, and approving with explicit `optionId: "allow_always"`
       // binds only the first path, so a different destination must still prompt.
       const session2Scenario = [
-        { stepId: "s2_mkdir_1", toolCall: { toolCallId: "n1", title: "mkdir /tmp/mori-s2-a", kind: "execute", rawInput: { command: "mkdir /tmp/mori-s2-a" } } },
-        { stepId: "s2_mkdir_2", toolCall: { toolCallId: "n2", title: "mkdir /tmp/mori-s2-b", kind: "execute", rawInput: { command: "mkdir /tmp/mori-s2-b" } } },
+        { stepId: "s2_mkdir_1", toolCall: { toolCallId: "n1", title: "mkdir /tmp/alcor-s2-a", kind: "execute", rawInput: { command: "mkdir /tmp/alcor-s2-a" } } },
+        { stepId: "s2_mkdir_2", toolCall: { toolCallId: "n2", title: "mkdir /tmp/alcor-s2-b", kind: "execute", rawInput: { command: "mkdir /tmp/alcor-s2-b" } } },
       ];
       const ws2 = app.workSessions.spawnWorkSession({
         backgroundApprovalPolicy: "wait",
@@ -603,7 +603,7 @@ describe("ACP Permission Policy — End-to-End Executor & Per-Session Allow Simi
       });
       expect(s2Approve.status).toBe(200);
       const other = await waitFor(() => app.toolGateway.ledger.listApprovals("pending").find(a => a.sessionId === ws2.workSession.id));
-      expect(other.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("mori-s2-b") });
+      expect(other.details.acpPermission).toMatchObject({ toolTitle: expect.stringContaining("alcor-s2-b") });
       await fetch(`${base}/api/inbox/${other.id}/reject`, { method: "POST", body: "{}" });
       await ws2.completion;
 
@@ -648,7 +648,7 @@ describe("ACP Tool Execution Persistence — SQLite Ledger, Redaction, Live Upda
   });
 
   test("persists concrete ACP tool executions to SQLite, redacts/bounds previews, emits live work.updated, and returns chronological GET /api/work/:id", async () => {
-    const root = makeTempDir("mori-acp-exec-persist-");
+    const root = makeTempDir("alcor-acp-exec-persist-");
     const logFile = path.join(root, "acp-exec-log.jsonl");
     const mockBin = createScenarioAcpBinary(root, logFile);
     const dataDir = path.join(root, "data");
@@ -855,7 +855,7 @@ describe("ACP Tool Execution Persistence — SQLite Ledger, Redaction, Live Upda
   });
 
   test("WorkSessionManager fallback persists unrecorded external toolExecutions and normalizes legacy succeeded status", async () => {
-    const root = makeTempDir("mori-work-exec-fallback-");
+    const root = makeTempDir("alcor-work-exec-fallback-");
     const dataDir = path.join(root, "data");
 
     const app = bootstrapAssistant(

@@ -9,7 +9,7 @@ import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 import type { ModelProvider, ModelProviderRequest } from "../src/types.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
-const FIXTURE_PATH = path.resolve(import.meta.dir, "./fixtures/mori_replay_cases.jsonl");
+const FIXTURE_PATH = path.resolve(import.meta.dir, "./fixtures/alcor_replay_cases.jsonl");
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
 
@@ -43,7 +43,7 @@ interface ReplayCaseSpec {
 }
 
 describe("Phase 1A PR 1 — Replay fixtures, V01/V04/V05 guards, and 5-turn WeBox baseline probe", () => {
-  test("canonical mori_replay_cases.jsonl fixture loads cleanly with all 55 V1.3 cases (no U03)", () => {
+  test("canonical alcor_replay_cases.jsonl fixture loads cleanly with all 55 V1.3 cases (no U03)", () => {
     const raw = fs.readFileSync(FIXTURE_PATH, "utf8").trim();
     const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const cases: ReplayCaseSpec[] = lines.map((line) => JSON.parse(line) as ReplayCaseSpec);
@@ -186,7 +186,7 @@ describe("Phase 1A PR 1 — Replay fixtures, V01/V04/V05 guards, and 5-turn WeBo
     apps.push(app);
 
     app.credBroker.setManagedSecret("OPENAI_API_KEY", PROVIDER_SECRET);
-    app.notifications.updateSettings({ enabled: true, deviceKey: BARK_SECRET, serverUrl: "https://bark.example.test/", group: "Mori" });
+    app.notifications.updateSettings({ enabled: true, deviceKey: BARK_SECRET, serverUrl: "https://bark.example.test/", group: "Alcor" });
 
     const sessionId = app.db.getOrCreatePrimaryBotSession().id;
     const approval = app.toolGateway.ledger.createApproval({

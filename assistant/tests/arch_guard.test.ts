@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readAppsDir } from "../src/agent/core/apps_dir.ts";
 import { CredentialBroker } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 
@@ -29,7 +30,7 @@ function loadWireContract(): WireContractSnapshot {
 }
 
 function resolveLiveSwiftCoreDir(): string | null {
-  const envOverride = process.env.MORI_APPS_DIR?.trim();
+  const envOverride = readAppsDir();
   if (envOverride === "none") return null;
 
   const candidateBases = envOverride
@@ -156,6 +157,12 @@ function parseSwiftWsEventTypes(source: string): Set<string> {
 }
 
 describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
+  test("apps directory honors either opt-out and prefers a non-blank Alcor override", () => {
+    expect(readAppsDir({ ALCOR_APPS_DIR: " none ", MORI_APPS_DIR: "/old" })).toBe("none");
+    expect(readAppsDir({ ALCOR_APPS_DIR: " ", MORI_APPS_DIR: " none " })).toBe("none");
+    expect(readAppsDir({ ALCOR_APPS_DIR: " /new ", MORI_APPS_DIR: "none" })).toBe("/new");
+  });
+
   test("kernel consists strictly of the 5 Phase 2 core files and never imports from agent, eval, or main", () => {
     const kernelFiles = walkTs(kernelDir);
     expect(kernelFiles.map((f) => path.basename(f))).toEqual([

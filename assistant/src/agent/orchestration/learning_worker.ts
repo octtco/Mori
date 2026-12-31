@@ -139,7 +139,7 @@ const LEARNING_PROPOSAL_SYSTEM_PROMPT = [
 
 /**
  * Computes intersection of multiple visibilities (V1.3 §7.2):
- * - Disjoint visibilities (e.g. project:webox vs project:mori, or side_chat:A vs side_chat:B) return null (NEVER merge!).
+ * - Disjoint visibilities (e.g. project:webox vs project:alcor, or side_chat:A vs side_chat:B) return null (NEVER merge!).
  * - Narrower visibility wins when nested (side_chat inside global -> side_chat; project inside global -> project).
  */
 export function intersectVisibilities(list: readonly CognitiveVisibility[]): CognitiveVisibility | null {

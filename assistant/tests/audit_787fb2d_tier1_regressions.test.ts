@@ -12,7 +12,7 @@ const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `mori-tier1-${prefix}-`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `alcor-tier1-${prefix}-`));
   tempDirs.push(dir);
   return dir;
 }

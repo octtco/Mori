@@ -316,7 +316,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   let gatewayRef: KernelGateway | null = null;
   let executorRouterRef: WorkExecutorRouter | null = null;
-  const rawDebugWire = overrides.debugWireCapture ?? (env.MORI_TRACE_CAPTURE_WIRE === "off" || env.MORI_TRACE_CAPTURE_WIRE === "24h" ? env.MORI_TRACE_CAPTURE_WIRE : "errors_only");
+  const wireMode = env.ALCOR_TRACE_CAPTURE_WIRE ?? env.MORI_TRACE_CAPTURE_WIRE;
+  const rawDebugWire = overrides.debugWireCapture ?? (wireMode === "off" || wireMode === "24h" ? wireMode : "errors_only");
   const getDynamicSecrets = (): string[] => {
     const vals = credBroker.getSecretsForRedaction();
     if (env.ASSISTANT_API_TOKEN?.trim()) vals.push(env.ASSISTANT_API_TOKEN.trim());

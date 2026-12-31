@@ -264,7 +264,7 @@ export const READ_DIAGNOSTICS = new Set([
   "ifconfig en0", "ifconfig -a", "netstat -rn", "pwd", "whoami",
 ]);
 
-const ENV_INJECTION = /(?:^|[\s;|&(])(?:LD_\w+|DYLD_\w+|NODE_OPTIONS|PATH|PYTHONPATH|BASH_ENV|ENV|GIT_CONFIG\w*|\w*(?:API_KEY|PASSWORD|SECRET|TOKEN))\s*=|\b(?:NODE_ENV=production|ASSISTANT_DISABLE_KEYCHAIN=(?:0|false)|MORI_APPS_DIR=[^\s]*\.\.)/i;
+const ENV_INJECTION = /(?:^|[\s;|&(])(?:LD_\w+|DYLD_\w+|NODE_OPTIONS|PATH|PYTHONPATH|BASH_ENV|ENV|GIT_CONFIG\w*|\w*(?:API_KEY|PASSWORD|SECRET|TOKEN))\s*=|\b(?:NODE_ENV=production|ASSISTANT_DISABLE_KEYCHAIN=(?:0|false)|(?:ALCOR|MORI)_APPS_DIR=[^\s]*\.\.)/i;
 
 function unsafeEnvEntry(key: string, value: unknown): boolean {
   if (!/^[A-Za-z_]\w*$/.test(key) || !["string", "number", "boolean"].includes(typeof value)) return true;

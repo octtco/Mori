@@ -620,7 +620,7 @@ function isRecoverableSessionLoadError(err: unknown): boolean {
  * - Per-task warm session pool with idle TTL eviction + cross-restart `session/load` resume
  * - Real-time in-flight `steer()` returning true ONLY after the ACP agent genuinely accepts the steer RPC
  * - Explicit `stopReason` mapping (`end_turn` vs `max_tokens` / `max_turn_requests` / `refusal` / unknown)
- * - `session/request_permission` bridged directly to Mori Inbox approval cards (zero DB locks held)
+ * - `session/request_permission` bridged directly to Alcor Inbox approval cards (zero DB locks held)
  */
 export class AcpExecutor implements TaskExecutor {
   public readonly name = "acp_orchestrator";

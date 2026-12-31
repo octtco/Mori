@@ -23,7 +23,7 @@ const nowIso = () => new Date().toISOString();
  *   1) exact `current_path` match
  *   2) missing old path + matching APFS/POSIX `inode_key` (`dev:ino`)
  *   3) missing old path + unique matching non-empty `content_hash`
- * so pinned files in `MoriRecents` survive Finder/Obsidian renames without losing pin state!
+ * so pinned files in `AlcorRecents` survive Finder/Obsidian renames without losing pin state!
  */
 export class ObjectRegistryService {
   constructor(private readonly db: KernelDatabase) {}

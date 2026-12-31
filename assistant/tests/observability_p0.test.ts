@@ -16,7 +16,7 @@ import type { ModelProvider, ModelProviderRequest, ModelStreamChunk } from "../s
 const migrationsDir = path.resolve(import.meta.dir, "../migrations");
 const assistantDir = path.resolve(import.meta.dir, "..");
 
-function makeTempDir(prefix = "mori-obs-p0-"): string {
+function makeTempDir(prefix = "alcor-obs-p0-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
@@ -30,6 +30,25 @@ function makeTestApp(tmpDir: string, overrides: Parameters<typeof bootstrapAssis
 }
 
 describe("Observability P0: End-to-End Traceability, Sidecar Isolation, Redaction & Fingerprints", () => {
+  test("wire capture accepts legacy configuration and prefers Alcor even for the default mode", () => {
+    for (const [env, expected] of [
+      [{ MORI_TRACE_CAPTURE_WIRE: "24h" }, "24h"],
+      [{ ALCOR_TRACE_CAPTURE_WIRE: "off", MORI_TRACE_CAPTURE_WIRE: "24h" }, "off"],
+      [{ ALCOR_TRACE_CAPTURE_WIRE: "errors_only", MORI_TRACE_CAPTURE_WIRE: "off" }, "errors_only"],
+    ] as const) {
+      const tmpDir = makeTempDir();
+      const app = bootstrapAssistant(loadConfig(["--data-dir", tmpDir, "--provider", "mock"], {}), {
+        env, disableHttpServer: true, disableBackgroundTimers: true,
+      });
+      try {
+        expect(app.traceStore.getDebugWireCaptureMode()).toBe(expected);
+      } finally {
+        app.shutdown();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+
   test("1. End-to-end turn trace, untrusted X-Trace-Id rejection, message metadata, timeline API & runtime_audit_inspect", async () => {
     const tmpDir = makeTempDir();
     const app = makeTestApp(tmpDir, {
@@ -48,8 +67,8 @@ describe("Observability P0: End-to-End Traceability, Sidecar Isolation, Redactio
           "Content-Type": "application/json",
           "X-Trace-Id": forgedTraceId,
           "X-Client-Request-Id": "cli_req_001",
-          "X-Mori-Device-Id": "mac_test_1",
-          "X-Mori-Platform": "macos",
+          "X-Alcor-Device-Id": "mac_test_1",
+          "X-Alcor-Platform": "macos",
         },
         body: JSON.stringify({ content: "帮我检查一下全链路追踪" }),
       });
@@ -57,7 +76,7 @@ describe("Observability P0: End-to-End Traceability, Sidecar Isolation, Redactio
       const traceId = res.headers.get("X-Trace-Id") ?? "";
       expect(traceId).toMatch(/^tr_/);
       expect(traceId).not.toBe(forgedTraceId);
-      expect(res.headers.get("X-Mori-Trace-Id")).toBe(traceId);
+      expect(res.headers.get("X-Alcor-Trace-Id")).toBe(traceId);
 
       const body = (await res.json()) as {
         traceId: string;
@@ -285,9 +304,9 @@ describe("Observability P0: End-to-End Traceability, Sidecar Isolation, Redactio
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Mori-Device-Id": "iphone_diag_1",
-          "X-Mori-Platform": "ios",
-          "X-Mori-Client-Version": "0.2.0",
+          "X-Alcor-Device-Id": "iphone_diag_1",
+          "X-Alcor-Platform": "ios",
+          "X-Alcor-Client-Version": "0.2.0",
         },
         body: JSON.stringify({
           traceId: parentTrace,
@@ -308,7 +327,7 @@ describe("Observability P0: End-to-End Traceability, Sidecar Isolation, Redactio
       for (let i = 0; i < 32; i += 1) {
         const r = await fetch(`${app.server.url}/api/client-diagnostics`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-Mori-Device-Id": "iphone_diag_1" },
+          headers: { "Content-Type": "application/json", "X-Alcor-Device-Id": "iphone_diag_1" },
           body: JSON.stringify({ errorKind: "ws_disconnect", summary: `disconnect #${i}` }),
         });
         if (r.status === 429) { hit429 = true; break; }

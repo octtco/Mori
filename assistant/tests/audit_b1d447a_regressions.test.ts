@@ -80,7 +80,7 @@ async function waitFor(fn: () => boolean, timeoutMs = 4000): Promise<void> {
 
 describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () => {
   test("A01 & A02: USER.md reformat triggers zero revocations; C / C++ / C# remain three distinct memories", () => {
-    const root = makeTempDir("mori-a01-a02-");
+    const root = makeTempDir("alcor-a01-a02-");
     const app = openApp(root);
     try {
       const s = app.db.getOrCreatePrimaryBotSession().id;
@@ -111,7 +111,7 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
   });
 
   test("#05 & A11: project visibility enforced on VaultMemoryAdapter & pushed into SQL before LIMIT 40 in CognitiveIndex", () => {
-    const root = makeTempDir("mori-05-a11-");
+    const root = makeTempDir("alcor-05-a11-");
     const app = openApp(root);
     try {
       const s = app.db.getOrCreatePrimaryBotSession().id;
@@ -152,7 +152,7 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
   });
 
   test("A03, A04 & A14: incidental mention does not resume; negated context cannot confirm; explicit colon answer resumes", async () => {
-    const root = makeTempDir("mori-a03-a04-a14-");
+    const root = makeTempDir("alcor-a03-a04-a14-");
     let runs = 0;
     const app = openApp(root, {
       provider: {
@@ -233,7 +233,7 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
   });
 
   test("A05, A06 & A15: completed/stale/side-chat ordinal protection & same-session multi-approval disambiguation", async () => {
-    const root = makeTempDir("mori-a05-a06-a15-");
+    const root = makeTempDir("alcor-a05-a06-a15-");
     const app = openApp(root);
     try {
       const s = app.db.getOrCreatePrimaryBotSession().id;
@@ -327,7 +327,7 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
     ];
 
     for (const c of cases) {
-      const root = makeTempDir(`mori-trunc-${c.name}-`);
+      const root = makeTempDir(`alcor-trunc-${c.name}-`);
       const app = openApp(root, { provider: c.provider });
       try {
         const task = app.workSessions.spawnWorkSession({ title: "长文档", goal: "起草完整文档" });
@@ -344,7 +344,7 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
   });
 
   test("#09, #10, #11 & A12: substring search parity, no-note live temporaryOverride, truncated ACP steer, and user-authored system prefix edit", async () => {
-    const root = makeTempDir("mori-09-10-11-a12-");
+    const root = makeTempDir("alcor-09-10-11-a12-");
     let runs = 0;
     const app = openApp(root, {
       provider: {
@@ -432,7 +432,7 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
     }
 
     // #11: Truncated ACP steer (`max_tokens`) pauses task & preserves uncompleted intent instead of delivering stale original!
-    const acpRoot = makeTempDir("mori-11-acp-steer-");
+    const acpRoot = makeTempDir("alcor-11-acp-steer-");
     const appAcp = openApp(acpRoot);
     try {
       const bin = path.join(acpRoot, "review-acp");
@@ -483,7 +483,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   });
 
   test("LLM-Proposal Learning Invariants (#01, #04, #06, #07, #08, A09, A10, A13, §4 gates & malformed real-model retry)", async () => {
-    const root = makeTempDir("mori-llm-learn-");
+    const root = makeTempDir("alcor-llm-learn-");
     const packetsSeen: LearningContextPacket[] = [];
     const capturedPrompts: string[] = [];
     let forceMalformedJson = false;

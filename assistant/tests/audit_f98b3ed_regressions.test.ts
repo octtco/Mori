@@ -62,7 +62,7 @@ async function sendHttp(app: ReturnType<typeof openApp>, sessionId: string, cont
 
 describe("GPT f98b3ed Audit Regressions (F01–F11 + Bounded DB Window + Coalesced Batching)", () => {
   test("F01: distinct entities with shared suffix, duplicate explicit slug, or truncated long prefix never overwrite on disk across rebuild & restart", async () => {
-    const root = makeTempDir("mori-f01-");
+    const root = makeTempDir("alcor-f01-");
     let nextDecisions: Array<Partial<LearningProposalDecision>> = [];
     const makeProvider = () => ({
       name: "fixture",
@@ -124,7 +124,7 @@ describe("GPT f98b3ed Audit Regressions (F01–F11 + Bounded DB Window + Coalesc
   });
 
   test("F02 & F04: counterexample links to original candidate (and blocks cross-scope mutation); mid-inference deleted target is never recreated", async () => {
-    const root = makeTempDir("mori-f02-f04-");
+    const root = makeTempDir("alcor-f02-f04-");
     let replyFn: (p: LearningContextPacket) => LearningProposalDecision[] = () => [];
     const app = openApp(root, {
       provider: {
@@ -200,7 +200,7 @@ describe("GPT f98b3ed Audit Regressions (F01–F11 + Bounded DB Window + Coalesc
   });
 
   test("F03, F05, F06, F09, F10, F11: disabled/steered/revoked turns excluded from packets, strict schema & truncation guards, multi-source provenance & restore", async () => {
-    const root = makeTempDir("mori-f03-f11-");
+    const root = makeTempDir("alcor-f03-f11-");
     const packets: LearningContextPacket[] = [];
     let replyFn: (p: LearningContextPacket) => unknown[] = () => [];
     let finishReason = "stop";
@@ -307,7 +307,7 @@ describe("GPT f98b3ed Audit Regressions (F01–F11 + Bounded DB Window + Coalesc
   });
 
   test("F07, F08 & Perf: deferred clarification stays paused; superseded answer cannot auto-confirm; bounded DB read & coalesced turn batching", async () => {
-    const root = makeTempDir("mori-f07-f08-perf-");
+    const root = makeTempDir("alcor-f07-f08-perf-");
     let workRuns = 0;
     let learningModelCalls = 0;
     const app = openApp(root, {

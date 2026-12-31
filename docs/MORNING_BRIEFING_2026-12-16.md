@@ -1,4 +1,4 @@
-# 早安！Mori 后端深度调研与 V1.3 架构定稿晨间总览（2026-12-16）
+# 早安！Alcor 后端深度调研与 V1.3 架构定稿晨间总览（2026-12-16）
 
 > **执行纪律确认**：严格遵守「今天先不改」，**0 行业务代码变动**，所有产出均沉淀为 `refactor/backend-v1` 分支上的结构化研究报告与架构规格书。  
 > **协作方式说明**：检查右侧三方圆桌当前未连 ChatGPT 网页，因此改由 **4 路并行专业调研子代理** 完成一手联网/源码调研，再用 **1 路独立反附和红队主架构师子代理** 对 V1.3 初稿做全量代码级压力测试，并已将查出的全部 8 项 P0 + 4 项 P1 漏洞修复落地。
@@ -9,8 +9,8 @@
 
 1. **本文档 · 晨间 3 分钟总览**（先看核心发现 + 3 个需要你拍板的取舍）
 2. **[BACKEND_ARCHITECTURE_SPEC.md](./BACKEND_ARCHITECTURE_SPEC.md)（V1.3 · 红队修订版）**：整合 V1.2 + Companion/Router 合一 + Topic 软索引 + 记忆存储边界 + Harness UX 原语 + 红队全量修复后的权威规格书
-3. **[MEMORY_ARCHITECTURES_2026.md](./research/MEMORY_ARCHITECTURES_2026.md)**：2025–2026 年 4 大流派 15 套前沿/实用个人 Agent 记忆架构一手调研与 Mori 选型蓝图
-4. **[HARNESS_UX_ENGINEERING_TEARDOWN.md](./research/HARNESS_UX_ENGINEERING_TEARDOWN.md)**：Claude Code / Codex CLI / Pi / Amp / Cursor / Cline / OpenCode / Manus / DeepSeek Super-agent / OpenClaw / Gemini CLI / Goose / Devin 2.0 体验工程深度拆解 + Mori Mac 59/61 专属过滤清单
+3. **[MEMORY_ARCHITECTURES_2026.md](./research/MEMORY_ARCHITECTURES_2026.md)**：2025–2026 年 4 大流派 15 套前沿/实用个人 Agent 记忆架构一手调研与 Alcor 选型蓝图
+4. **[HARNESS_UX_ENGINEERING_TEARDOWN.md](./research/HARNESS_UX_ENGINEERING_TEARDOWN.md)**：Claude Code / Codex CLI / Pi / Amp / Cursor / Cline / OpenCode / Manus / DeepSeek Super-agent / OpenClaw / Gemini CLI / Goose / Devin 2.0 体验工程深度拆解 + Alcor Mac 59/61 专属过滤清单
 5. **[RED_TEAM_AUDIT_V1.3.md](./research/RED_TEAM_AUDIT_V1.3.md)**：独立红队对 V1.3 初稿查出的 8 项 P0 + 4 项 P1 代码级漏洞原始台账与关闭记录
 
 ---
@@ -25,13 +25,13 @@
 
 ### 2. 成熟 Harness 拉开体感差距的不是 Loop，而是 8 项“暗功夫”
 - **审批疲劳的硬数据**：Anthropic 实测人工逐条弹窗会被盲点同意 **~93%**；给 Bash 加上 OS 级沙箱（macOS Seatbelt + Unix Socket 代理）直接砍掉 **84%** 弹窗；高阶 Auto Mode 用 **Reasoning-Blind 分类器**（只看用户消息 + 工具原参数，彻底剥离模型辩解与外部网页正文）防注入。
-- **血泪反例直接帮 Mori 避坑**：
-  - OpenAI Codex 在 2026 年初**砍掉了 `/undo`（Issues #8804/#9203）**——在用户脏工作区做隐式 Git 回退极易丢代码，**彻底印证了 Mori 走独立 Git worktree / APFS 克隆的正确性**；
+- **血泪反例直接帮 Alcor 避坑**：
+  - OpenAI Codex 在 2026 年初**砍掉了 `/undo`（Issues #8804/#9203）**——在用户脏工作区做隐式 Git 回退极易丢代码，**彻底印证了 Alcor 走独立 Git worktree / APFS 克隆的正确性**；
   - Manus 复盘持续重写 `todo.md` 吃掉 **~30% Token**，Amp 更是直接删掉了 TODO 控件（*"TODOs Are Done"*）；
   - Claude Code 的 **6 秒通知迟滞**（盯着屏幕点同意时不弹烦人通知）、**`<persisted-output>` 落盘 + Codex 头尾预览**、**`Enter` Steer vs `Tab/⌥Return` Follow-Up + `↑` 撤回编辑队列**、**`clear_at_least` 批量清理**，全都是极低成本、极高体感的金矿。
 
 ### 3. Topic 软索引与现有代码的 2 个隐蔽脱节
-- 核查 Swift 源码发现：[MoriRecents.swift](file:///Users/lelele/Documents/01_Projects/personal-agent/apps/MacApp/Shell/MoriRecents.swift#L4-L65) 目前用**文件路径**作为文件 ID 且固定/隐藏仅存窗口内存（重命名就断链、重启丢固定）；且 `side_chats.topic` 已被用作旁聊标题（不可冲突）。
+- 核查 Swift 源码发现：`AlcorRecents.swift` 目前用**文件路径**作为文件 ID 且固定/隐藏仅存窗口内存（重命名就断链、重启丢固定）；且 `side_chats.topic` 已被用作旁聊标题（不可冲突）。
 - 完整设计了 **5 轴隔离（`Visibility` / `Scope` / `WorkSession` / `SideChat` 硬边界 ≠ `TopicCluster` 软索引）**、多轨挂起栈 + 2 轮迟滞缓冲、互异文件锚点禁合护栏、有上限加权（`β_max ≤ 0.20`）+ 全局多样性保底槽，并以 **3 臂离线回放（无 Topic vs 软 Topic vs Oracle）** 作为上线硬门禁。
 
 ### 4. 红队审计救下的 4 个致命隐蔽 Bug（未动一行代码前就掐死！）
@@ -48,11 +48,11 @@
 
 ### 取舍 1 · 记忆 Markdown 的写入边界（杜绝隐形双向同步）
 - **方案 A（Phase 1 推荐 · 严守单一写源）**：`identity/*.md`、`memory/rules/*.md` 与用户手写 `memory/notes/*.md` 是可编辑 Markdown 真源；自动学到的情景/双时态声明（如 Nut75 / 换键盘）严格由 SQLite `memory_claims` 独占写入，同时提供**只读编译的 `memory/wiki_view/*.md`** 供你浏览、搜索与导出（绝不反向解析自由散文回 SQLite）。**最稳、零双写冲突、Phase 1 最快落地。**
-- **方案 B（Phase 2 围栏混合 Wiki）**：`memory/wiki/*.md` 用显式围栏 `<!-- mori:claims:start/end -->` 把机器声明区与你手写的 `## 我的笔记` 物理隔开——后台整理只刷围栏内，你在 Obsidian/Mac 随便写围栏外，纠正机器声明走 Mori UI 或对话。
+- **方案 B（Phase 2 围栏混合 Wiki）**：`memory/wiki/*.md` 用显式围栏 `<!-- alcor:claims:start/end -->` 把机器声明区与你手写的 `## 我的笔记` 物理隔开——后台整理只刷围栏内，你在 Obsidian/Mac 随便写围栏外，纠正机器声明走 Alcor UI 或对话。
 - **方案 C（纯 Obsidian-First LLM Wiki）**：放弃 SQLite `memory_claims` 存长期事实，全盘纯 Markdown 为真源（Karpathy 风格），接受更粗粒度的文件级可见性、遗忘与双时态约束（会弱化 R03/A10 精度）。
 
 ### 取舍 2 · Phase 1 是「纯后端零破坏平滑升级」还是「后端 + MacApp 同步改」？
-- **方案 A（推荐 · 纯后端先跑通 Phase 1A/1B）**：通过 `routes.ts` 兼容投影保证现版 MacApp/iOS **零改动直接编译可用**，先以最快速度把 `A/B/C/D/V/R` 核心后端回放全跑绿；需要改 Swift 的体验项（`If-Match` 冲突界面、`rail_user_prefs` 耐久固定、`MoriRecents` 稳定文件 ID、本地 6s 焦点通知迟滞、排队胶囊）收拢到紧随其后的 **Phase 1.5 客户端联动批次**。
+- **方案 A（推荐 · 纯后端先跑通 Phase 1A/1B）**：通过 `routes.ts` 兼容投影保证现版 MacApp/iOS **零改动直接编译可用**，先以最快速度把 `A/B/C/D/V/R` 核心后端回放全跑绿；需要改 Swift 的体验项（`If-Match` 冲突界面、`rail_user_prefs` 耐久固定、`AlcorRecents` 稳定文件 ID、本地 6s 焦点通知迟滞、排队胶囊）收拢到紧随其后的 **Phase 1.5 客户端联动批次**。
 - **方案 B（Phase 1 后端 + Swift 同步演进）**：在 Phase 1 同步改造 `CompanionKit` 与 `MacApp` 吃透全部新 DTO 与交互，体验一步到位但 Phase 1 周期拉长约 2–3×。
 
 ### 取舍 3 · 超长主对话（几个月/数万条）上下文机制
@@ -61,4 +61,4 @@
 
 ---
 
-> 💡 **早上醒来只需回复一句**（例如：`取舍 1A + 2A + 3A，先把 Mori_Replay_Cases.jsonl 收进仓库并开始 Phase 1A PR 1`），或者把 [BACKEND_ARCHITECTURE_SPEC.md](./BACKEND_ARCHITECTURE_SPEC.md) + [RED_TEAM_AUDIT_V1.3.md](./research/RED_TEAM_AUDIT_V1.3.md) 丢给 GPT 再过一眼，我们随时开干！
+> 💡 **早上醒来只需回复一句**（例如：`取舍 1A + 2A + 3A，先把 Alcor_Replay_Cases.jsonl 收进仓库并开始 Phase 1A PR 1`），或者把 [BACKEND_ARCHITECTURE_SPEC.md](./BACKEND_ARCHITECTURE_SPEC.md) + [RED_TEAM_AUDIT_V1.3.md](./research/RED_TEAM_AUDIT_V1.3.md) 丢给 GPT 再过一眼，我们随时开干！

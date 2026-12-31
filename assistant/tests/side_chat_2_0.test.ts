@@ -22,7 +22,7 @@ import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
 const usage = { inputTokens: 2, cachedTokens: 0, outputTokens: 3, estimatedCostUsd: 0 };
 const canary = "PRIVATE_ZEBRA_77189";
 const frame = 'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
-const v2 = { "X-Mori-Capabilities": "side_chat_v2" };
+const v2 = { "X-Alcor-Capabilities": "side_chat_v2" };
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 
@@ -49,7 +49,7 @@ class Probe implements ModelProvider {
 }
 
 function fixture() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mori-side-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-side-"));
   const provider = new Probe();
   const app = bootstrapAssistant(loadConfig(["--data-dir", dir, "--provider", "mock"]), {
     provider, disableBackgroundTimers: true, disableHttpServer: true,

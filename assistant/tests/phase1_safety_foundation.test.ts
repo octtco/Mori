@@ -67,7 +67,7 @@ function startTestApp(providerOverride?: ModelProvider) {
   const headers = {
     Authorization: "Bearer p1-test-token",
     "Content-Type": "application/json",
-    "X-Mori-Capabilities": "side_chat_v2, persona_memory, group_memory_toggle",
+    "X-Alcor-Capabilities": "side_chat_v2, persona_memory, group_memory_toggle",
   };
   return { app, dataDir, baseUrl, headers };
 }
@@ -1105,7 +1105,7 @@ describe("Phase 1 Trust & Safety Foundation", () => {
         };
       },
     });
-    // Explicitly test legacy non-V2 client headers (no X-Mori-Capabilities)!
+    // Explicitly test legacy non-V2 client headers (no X-Alcor-Capabilities)!
     const legacyHeaders = {
       "Content-Type": "application/json",
       Authorization: "Bearer p1-test-token",

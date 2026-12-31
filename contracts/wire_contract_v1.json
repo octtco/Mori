@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Shared wire contract between personal-agent (backend) and personal-agent-apps (Apple clients). Backend arch_guard always verifies assistant/src/types.ts against this contract, and also cross-checks live Swift files whenever MORI_APPS_DIR or sibling ../personal-agent-apps is present.",
+  "description": "Shared wire contract between personal-agent (backend) and personal-agent-apps (Apple clients). Backend arch_guard always verifies assistant/src/types.ts against this contract, and also cross-checks live Swift files whenever ALCOR_APPS_DIR or sibling ../personal-agent-apps is present.",
   "dtos": [
     {
       "ts": "SessionRecord",

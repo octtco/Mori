@@ -1,4 +1,4 @@
-# Mori（Personal Agent）后端重构方向与目标对齐简报（供跨模型评审）
+# Alcor（Personal Agent）后端重构方向与目标对齐简报（供跨模型评审）
 
 > **文档日期**：2026-12-16  
 > **当前仓库分支**：`refactor/minimal-core`（尚未动代码，处于“彻底讨论清楚再动工”阶段）  
@@ -9,7 +9,7 @@
 ## 一、项目现状与核心痛点（基于当前仓库代码实测）
 
 ### 1. 当前形态与工程基线
-- **产品形态**：本地优先、单用户常驻的个人伴侣与后台事务助理 **Mori**，包含 Bun + TypeScript 后端（`assistant/src/`）与原生 macOS SwiftUI 客户端（`apps/MacApp/` + `apps/CompanionKit/`，Mac 59 + 61 版星轨拨盘 UI 刚重构收官）。
+- **产品形态**：本地优先、单用户常驻的个人伴侣与后台事务助理 **Alcor**，包含 Bun + TypeScript 后端（`assistant/src/`）与原生 macOS SwiftUI 客户端（`apps/MacApp/` + `apps/CompanionKit/`，Mac 59 + 61 版星轨拨盘 UI 刚重构收官）。
 - **范围边界**：7×24 Apple Watch 录音与 HealthKit 采集管线（`pipeline/`、`apps/WatchApp/`、`apps/CompanionApp/`）**本轮暂冻结、不纳入本次后端重构范围**。
 - **后端实测体量（32 个 TS 文件 / 8,547 行）**：
   - `src/kernel/`（严格 4 文件 / 1,832 行，不可自改底座）：`db.ts`（6 张 SQLite 表 + `VACUUM INTO` 热备与恢复暂停态）、`gateway.ts`（预算原子预留 + 隐私出站矩阵 + Prompt Cache 分车道）、`tool_gateway.ts`（权限策略 + 副作用状态机 + `unknown` 核实 + SSRF/密钥硬拦）、`cred_broker.ts`（macOS Keychain 凭证代理）。
@@ -86,12 +86,12 @@
 | 层次 | 选型与策略 | 理由与边界 |
 | :--- | :--- | :--- |
 | **下边界 · 模型协议与基础设施** | 引入 **`pi-ai`**（`@earendil-works/pi-ai`，MIT）+ 官方 MCP SDK / 成熟本地检索组件 | **`pi-ai` 绝不魔改**：吃社区持续维护的 15+ 厂商 / 300+ 模型协议（含原生 OpenAI / Anthropic / Google GenAI / 本地模型），严格关在自研 `KernelGateway` 后，不绕过预算、Keychain 与密级出站矩阵。 |
-| **主循环底座（Companion 层）** | 引入 **`pi-agent-core`**（MIT，原生跑 Bun） | **原版钩子优先，真撞墙才用 `bun patch` 维护几十行最小补丁，绝不直接 Fork 往里塞业务逻辑**：通过原生 `streamFn`、`transformContext`、`convertToLlm`、`beforeToolCall`/`afterToolCall`、`steer`/`followUp` 接入 Mori 的安全、缓存水印与 trace；仅针对“审批卡/浏览器接管后优雅提前收尾、细粒度读写锁、步数耗尽精确状态”这 3 个窄点实测是否需要最小 patch。 |
-| **为何不用 `Claude Agent SDK` 做本体** | 明确拒绝作为 Mori 主体，仅可作侧边界可选执行器之一 | 单厂商锁死 Claude；底层子进程黑盒系统提示词与压缩破坏多模型自由、Prompt Cache 精控与消融可控性；Anthropic 条款禁止第三方编排器借用消费级 Pro/Max OAuth（需走商业 API Key / Console 额度）。 |
+| **主循环底座（Companion 层）** | 引入 **`pi-agent-core`**（MIT，原生跑 Bun） | **原版钩子优先，真撞墙才用 `bun patch` 维护几十行最小补丁，绝不直接 Fork 往里塞业务逻辑**：通过原生 `streamFn`、`transformContext`、`convertToLlm`、`beforeToolCall`/`afterToolCall`、`steer`/`followUp` 接入 Alcor 的安全、缓存水印与 trace；仅针对“审批卡/浏览器接管后优雅提前收尾、细粒度读写锁、步数耗尽精确状态”这 3 个窄点实测是否需要最小 patch。 |
+| **为何不用 `Claude Agent SDK` 做本体** | 明确拒绝作为 Alcor 主体，仅可作侧边界可选执行器之一 | 单厂商锁死 Claude；底层子进程黑盒系统提示词与压缩破坏多模型自由、Prompt Cache 精控与消融可控性；Anthropic 条款禁止第三方编排器借用消费级 Pro/Max OAuth（需走商业 API Key / Console 额度）。 |
 | **交互与路由范式** | 参考 **DeepSeek Harness 团队 Super-agent（`dsh-superagent-prototype`，2026-10）** | 吸收其四大核心思想：① 唯一常驻全双工 **Router / Companion** 解决人类注意力瓶颈；② **Context as a Cache**（热信息 Inline，大/旧内容 Spill 留指针，按稳定 ID 走 **Chain of Recall** 逐跳按需回溯）；③ 异步并行任务不阻塞主对话；④ 独立确定性 **Watchdog**（看门狗）防死锁、超限与僵尸状态。 |
 | **简单且高隐私任务** | 留在 **Companion 层**（不抛给外部 Coding Harness） | 日历/提醒、`restricted` 私密笔记、`ego-browser` 人工接管、轻量工作区与个人检索留在 Companion 层处理（长步骤私密任务可用同构轻型后台子会话异步跑，复用同一套 `pi-agent-core` + `Kernel`，零额外框架维护成本）。 |
-| **重度执行与编码（Worker → 编排层）** | **不做自研 Coding Agent**，改为编排层调用各家原生 Harness，借鉴 **`GUYI-AI/gugu`、`KettuAI/Kettu`、`Orca`、`T3 Code`** | 各家官方 Harness 对自家模型适配最好、效果上限最高。借鉴要点：<br>· **协议统一（`gugu` / `T3 Code`）**：优先用 **ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio）** 统一驱动 `pi-acp` / `codex-acp` / `claude-agent-acp` / `OpenCode` 等，仅对关键原生能力（如 Codex 原生 OS 沙箱 Profile）做极薄扩展；<br>· **强隔离与熔断（`Orca`）**：代码任务按 **Git worktree** 隔离，本地目录任务做 **APFS 快照/副本**，配统一 `ask / reply / done` 协作闭环与熔断器；<br>· **统一资源与审阅门禁（`gugu` / `Kettu`）**：MCP / Skills 在 Mori 侧统一配置后共享分发；高危动作与代码 Diff 统一转结构化 Human-in-the-Loop 审批卡。 |
-| **真正护城河（100% 自研）** | **个人认知与复利引擎 + 不可自改 `Kernel`** | 没有任何通用 SDK/Harness 能替你做“越用越懂你”。记忆、偏好、技能、纠错、上下文装配与归因评测的唯一真源必须 100% 留在 Mori 侧。 |
+| **重度执行与编码（Worker → 编排层）** | **不做自研 Coding Agent**，改为编排层调用各家原生 Harness，借鉴 **`GUYI-AI/gugu`、`KettuAI/Kettu`、`Orca`、`T3 Code`** | 各家官方 Harness 对自家模型适配最好、效果上限最高。借鉴要点：<br>· **协议统一（`gugu` / `T3 Code`）**：优先用 **ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio）** 统一驱动 `pi-acp` / `codex-acp` / `claude-agent-acp` / `OpenCode` 等，仅对关键原生能力（如 Codex 原生 OS 沙箱 Profile）做极薄扩展；<br>· **强隔离与熔断（`Orca`）**：代码任务按 **Git worktree** 隔离，本地目录任务做 **APFS 快照/副本**，配统一 `ask / reply / done` 协作闭环与熔断器；<br>· **统一资源与审阅门禁（`gugu` / `Kettu`）**：MCP / Skills 在 Alcor 侧统一配置后共享分发；高危动作与代码 Diff 统一转结构化 Human-in-the-Loop 审批卡。 |
+| **真正护城河（100% 自研）** | **个人认知与复利引擎 + 不可自改 `Kernel`** | 没有任何通用 SDK/Harness 能替你做“越用越懂你”。记忆、偏好、技能、纠错、上下文装配与归因评测的唯一真源必须 100% 留在 Alcor 侧。 |
 
 ### 2. 目标架构全景与“防记忆割裂”桥接机制
 
@@ -99,9 +99,9 @@
 
 ```mermaid
 flowchart TB
-    UI["Mori 原生客户端 (Mac / 后续 iPhone)\n唯一连续主对话 · 旁聊 · 工作区产物/Diff · 审批收件箱 · 认知与记忆"]
+    UI["Alcor 原生客户端 (Mac / 后续 iPhone)\n唯一连续主对话 · 旁聊 · 工作区产物/Diff · 审批收件箱 · 认知与记忆"]
 
-    subgraph Brain["Mori 核心大脑（100% 自研 · 唯一真源）"]
+    subgraph Brain["Alcor 核心大脑（100% 自研 · 唯一真源）"]
         Comp["Router / Companion 层\n(基于 pi-ai + pi-agent-core)\n日常陪伴 · 简单高隐私事务 · 任务分诊 · 自然汇报"]
         Ctx["Context as a Cache 装配器\nInline / Spill · Chain of Recall 跳查图 · Prompt Cache 水位线"]
         Cog["认知与复利引擎\nSOUL/STYLE/USER/AGENTS · 分层记忆 · Skill/Workflow 结晶\n信号捕获 · 异步消化 · 离线回放与归因淘汰"]
@@ -110,7 +110,7 @@ flowchart TB
 
     subgraph Orch["重执行编排层（借鉴 gugu / Kettu / Orca / T3 Code）"]
         Adapter["ACP 统一协议客户端 + 薄原生扩展 + 隔离管理 (Git worktree / APFS)"]
-        MCP["Mori 受控只读上下文 MCP Server\n(仅按任务密级暴露相关历史/偏好/Skill 回查)"]
+        MCP["Alcor 受控只读上下文 MCP Server\n(仅按任务密级暴露相关历史/偏好/Skill 回查)"]
         Ext["各家原生 Harness\nCodex / Claude Code / Pi Coding Agent / OpenCode ..."]
     end
 
@@ -152,7 +152,7 @@ flowchart TB
    - 长期对话中，何时应该用模型主动调工具做“Chain of Recall 跳查”，何时应该在请求前由装配器做低延迟预取？
 4. **ACP 协议与多 Harness 编排的现实踩坑点**：
    - 当前 `codex-acp`、`claude-agent-acp`、`pi-acp` 等生态在实际落地中，在**中途 `steer`/补充要求、权限审批暂停与跨小时恢复、进程树强杀防孤儿、Mac 休眠/服务重启恢复**上有哪些已知限制？是否需要保留原生协议直连（如 `codex app-server`）作为主通道而非纯靠 ACP？
-   - 外部 Harness 接入 **Mori 只读上下文 MCP Server** 是否会引入新的间接提示词注入/隐私越权面，如何做最小权限隔离？
+   - 外部 Harness 接入 **Alcor 只读上下文 MCP Server** 是否会引入新的间接提示词注入/隐私越权面，如何做最小权限隔离？
 5. **`pi-agent-core` 集成细节**：
    - 用原版 `pi-agent-core` 承接 Companion 主循环时，上述 3 个潜在摩擦点（审批卡/浏览器接管后优雅提前结束循环、读写锁并发、步数上限精确状态）有没有更干净的零 patch 做法？
 6. **分期落地与验收路线**：

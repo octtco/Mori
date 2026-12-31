@@ -12,7 +12,7 @@ const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `mori-ux-${prefix}-`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `alcor-ux-${prefix}-`));
   tempDirs.push(dir);
   return dir;
 }
@@ -110,7 +110,7 @@ afterEach(() => {
   }
 });
 
-describe("Mori UX experience review regressions (UX1 – UX6)", () => {
+describe("Alcor UX experience review regressions (UX1 – UX6)", () => {
   test("UX4: natural-language clarification replies never auto-resume via regex; Companion can defer, record-while-paused, or resume, and UI button resumes directly", async () => {
     const dir = makeTempDir("ux4");
     const seenPrompts: string[] = [];

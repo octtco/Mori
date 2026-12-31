@@ -12,7 +12,7 @@ const cleanups: (() => void)[] = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 function setup() {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "mori-chat-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-chat-"));
   const pimBackend = new InMemoryPimBackend();
   const requests: ModelProviderRequest[] = [];
   class Recorded extends MockModelProvider {

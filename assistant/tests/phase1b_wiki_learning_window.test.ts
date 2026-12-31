@@ -357,7 +357,7 @@ describe("Phase 1B — 1C LLM Wiki, LearningWorker, 3A Hysteresis Window, 100k D
     expect(searchRes.messages[0]!.content).toContain("星轨拨盘");
     expect(elapsedMs).toBeLessThan(250);
 
-    // D02: Same-name decision in project webox (v1 -> v2) vs project mori -> returns webox v2 without mori leakage!
+    // D02: Same-name decision in project webox (v1 -> v2) vs project alcor -> returns webox v2 without alcor leakage!
     app.cognitiveIndex.upsertWikiPageAndSync({
       slug: "storage-decision", category: "decisions", entityKey: "decision:storage",
       scope: { projectId: "webox" }, visibility: { kind: "project", id: "webox" },
@@ -372,9 +372,9 @@ describe("Phase 1B — 1C LLM Wiki, LearningWorker, 3A Hysteresis Window, 100k D
     });
     app.cognitiveIndex.upsertWikiPageAndSync({
       slug: "storage-decision", category: "decisions", entityKey: "decision:storage",
-      scope: { projectId: "mori" }, visibility: { kind: "project", id: "mori" },
+      scope: { projectId: "alcor" }, visibility: { kind: "project", id: "alcor" },
       currentStatus: "方案 X", validFrom: "2026-12-10", title: "存储方案决定",
-      currentSection: "- Mori 项目决定采用方案 X（独立项目，不应被 WeBox 引用）（来源 `message:m1`）", sourceRefs: ["message:m1"],
+      currentSection: "- Alcor 项目决定采用方案 X（独立项目，不应被 WeBox 引用）（来源 `message:m1`）", sourceRefs: ["message:m1"],
     });
 
     const d02Webox = app.cognitiveIndex.recallCognitiveContext({
@@ -388,7 +388,7 @@ describe("Phase 1B — 1C LLM Wiki, LearningWorker, 3A Hysteresis Window, 100k D
 
     // D05: Unambiguous "继续" picks current project's latest unfinished task & latest artifact version (never switches project!)
     app.db.updateSessionScope(primary.id, { projectId: "webox" });
-    const otherProjTask = app.db.createSession({ kind: "work", title: "Mori 视觉评审", channel: "work", parentSessionId: primary.id, projectId: "mori" });
+    const otherProjTask = app.db.createSession({ kind: "work", title: "Alcor 视觉评审", channel: "work", parentSessionId: primary.id, projectId: "alcor" });
     app.db.updateSessionStatus(otherProjTask.id, "paused");
     const curProjTask = app.db.createSession({ kind: "work", title: "WeBox 1.4 发版草稿", channel: "work", parentSessionId: primary.id, projectId: "webox" });
     app.db.updateSessionStatus(curProjTask.id, "paused");

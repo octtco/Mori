@@ -110,7 +110,7 @@ export interface DeviceContext {
   clientVersion?: string;
 }
 
-/** Persistent replica identity of this local Mori backend instance (stored in state.json; never synced). */
+/** Persistent replica identity of this local Alcor backend instance (stored in state.json; never synced). */
 export interface LocalDeviceIdentity {
   deviceId: string;
   label: string;
@@ -138,7 +138,7 @@ export interface NotificationTarget {
 }
 
 /**
- * Classifies every Mori storage domain for offline-first multi-device bidirectional sync.
+ * Classifies every Alcor storage domain for offline-first multi-device bidirectional sync.
  * Derived SQLite indexes, raw WAL files, live execution locks, and secrets are strictly device-local.
  */
 export type SyncEntityClass =
@@ -238,7 +238,7 @@ export interface SyncMessagePayload {
   updatedAt: string;
 }
 
-/** Portable, transport-agnostic bidirectional sync bundle exchanged between offline-capable Mori devices. */
+/** Portable, transport-agnostic bidirectional sync bundle exchanged between offline-capable Alcor devices. */
 export interface SyncDeltaBundle {
   schemaVersion: 1;
   originDevice: LocalDeviceIdentity;

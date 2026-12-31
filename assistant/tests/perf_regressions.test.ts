@@ -32,7 +32,7 @@ function getSqliteTotalChanges(db: KernelDatabase): number {
 
 describe("Performance & Correctness Regressions (SQLite, Vault, Workspace, HTTP/WS)", () => {
   test("SQLite GROUP BY +lt.source_id uses idx_lexical_term_session, keeps exact schema + idx_cognitive_index_kind_state, fixes punctuation-only isMessageIndexComplete, and supports single-noun candidate recall while preserving A10", () => {
-    const tmpDir = makeTempDir("mori-perf-sql-");
+    const tmpDir = makeTempDir("alcor-perf-sql-");
     const db = new KernelDatabase({ dataDir: tmpDir, migrationsDir });
     const vault = new MarkdownVault(tmpDir);
     const index = new CognitiveIndex(db, vault);
@@ -163,7 +163,7 @@ describe("Performance & Correctness Regressions (SQLite, Vault, Workspace, HTTP/
   });
 
   test("MarkdownVault caches revocations, id->path lookups, and scanAll while detecting external edits/deletes; VaultMemoryModule recalls from SQLite without scanning disk", () => {
-    const tmpDir = makeTempDir("mori-perf-vault-");
+    const tmpDir = makeTempDir("alcor-perf-vault-");
     const db = new KernelDatabase({ dataDir: tmpDir, migrationsDir });
     const vault = new MarkdownVault(tmpDir);
     const index = new CognitiveIndex(db, vault);
@@ -241,7 +241,7 @@ describe("Performance & Correctness Regressions (SQLite, Vault, Workspace, HTTP/
   });
 
   test("workspace_read(action='list', dir='/') normalizes to root while blocking non-root absolute paths and traversal; GET /api/workspace/files causes strictly 0 SQLite writes on unchanged workspace", async () => {
-    const tmpDir = makeTempDir("mori-perf-ws-");
+    const tmpDir = makeTempDir("alcor-perf-ws-");
     const app = makeTestApp(tmpDir);
     try {
       app.workspace.writeFile("hello.md", "# Hello Workspace\nContent line 1.");
@@ -300,7 +300,7 @@ describe("Performance & Correctness Regressions (SQLite, Vault, Workspace, HTTP/
   });
 
   test("server.ts gzip compresses JSON >= 4KB preserving ETag, gates ws_connect traces to errors only, and routes.ts traces fast-path + deduplicates cognitive scanAll + caches async executors", async () => {
-    const tmpDir = makeTempDir("mori-perf-http-");
+    const tmpDir = makeTempDir("alcor-perf-http-");
     const app = makeTestApp(tmpDir);
     try {
       // 1. Direct unit check of maybeCompressResponse (>= 4KB compressed with ETag preserved; < 4KB untouched)

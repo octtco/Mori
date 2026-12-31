@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
+import { newTraceId } from "../src/agent/observability/trace_context.ts";
 import { handleApiRequest, type ApiRouterDeps } from "../src/agent/server/routes.ts";
 import { deriveAcpExecutionOutcome, reduceExecutionOutcome } from "../src/agent/execution/outcome.ts";
 import { buildWorkNotice, classifyWorkAction, sanitizePauseSummary, type WorkNotice } from "../src/agent/execution/work_notice.ts";
@@ -14,20 +15,71 @@ afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
 
 const token = "managed-token-canary-123456";
 function fixture() {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "mori-notice-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-notice-"));
   const app = bootstrapAssistant({ ...loadConfig([], {}), dataDir, providerMode: "mock" }, {
     disableHttpServer: true, disableBackgroundTimers: true,
     env: { ASSISTANT_API_TOKEN: token, ASSISTANT_DISABLE_KEYCHAIN: "1" },
   });
   cleanups.push(async () => { await app.shutdownGracefully(); fs.rmSync(dataDir, { recursive: true, force: true }); });
   const parent = app.db.getOrCreatePrimaryBotSession().id;
-  const api = (route: string, method = "GET", body?: unknown) => {
+  const api = (route: string, method = "GET", body?: unknown, headers: HeadersInit = { "X-Alcor-Capabilities": "side_chat_v2" }) => {
     const url = new URL("/api/" + route, "http://localhost");
-    return handleApiRequest(new Request(url, { method, body: JSON.stringify(body),
-      headers: { "X-Mori-Capabilities": "side_chat_v2" } }), url, app as unknown as ApiRouterDeps);
+    return handleApiRequest(new Request(url, { method, body: JSON.stringify(body), headers }), url, app as unknown as ApiRouterDeps);
   };
   return { ...app, api, parent, dataDir };
 }
+
+test("capability negotiation honors legacy clients and never merges conflicting headers", async () => {
+  const { api } = fixture();
+  const legacy = { "X-Mori-Capabilities": "side_chat_v2, persona_memory" };
+  const old = await api("side-chats/capabilities", "GET", undefined, legacy);
+  expect(old.headers.get("Vary")).toBe("X-Alcor-Capabilities, X-Mori-Capabilities");
+  expect((await old.json()).features.personaMemory).toBe(true);
+  const both = await api("side-chats/capabilities", "GET", undefined, { ...legacy, "X-Alcor-Capabilities": "side_chat_v2" });
+  expect(both.status).toBe(200);
+  expect((await both.json()).features).toBeUndefined();
+});
+
+test("diagnostics prefer Alcor over legacy headers and query parameters, keeping trace IDs server-owned", async () => {
+  const { api, traceQueries } = fixture();
+  const legacy = {
+    "X-Mori-Device-Id": "legacy_device",
+    "X-Mori-Device-Name": "Old phone",
+    "X-Mori-Platform": "ios",
+    "X-Mori-Client-Version": "1.0",
+    "X-Mori-Client-Request-Id": "legacy_request",
+    "X-Mori-Trace-Id": newTraceId(),
+  };
+  const standard = { ...legacy, "X-Trace-Id": newTraceId() };
+  const both = {
+    ...standard,
+    "X-Alcor-Device-Id": "current_device",
+    "X-Alcor-Device-Name": "New Mac",
+    "X-Alcor-Platform": "macos",
+    "X-Alcor-Client-Version": "2.0",
+    "X-Alcor-Client-Request-Id": "current_request",
+    "X-Alcor-Trace-Id": newTraceId(),
+  };
+  const queryDevice = { deviceId: "q", platform: "web", label: "query", clientVersion: "0" };
+  const legacyDevice = { deviceId: "legacy_device", platform: "ios", label: "Old phone", clientVersion: "1.0" };
+  const currentDevice = { deviceId: "current_device", platform: "macos", label: "New Mac", clientVersion: "2.0" };
+  for (const [headers, device, requestId, reference] of [
+    [{}, queryDevice, null, null],
+    [legacy, legacyDevice, "legacy_request", legacy["X-Mori-Trace-Id"]],
+    [standard, legacyDevice, "legacy_request", standard["X-Trace-Id"]],
+    [both, currentDevice, "current_request", both["X-Alcor-Trace-Id"]],
+  ] as const) {
+    const res = await api("client-diagnostics?deviceId=q&deviceName=query&platform=web&clientVersion=0",
+      "POST", { errorKind: "decode_error", summary: "compat" }, headers);
+    expect(res.status).toBe(202);
+    const id = res.headers.get("X-Trace-Id")!;
+    expect(res.headers.get("X-Alcor-Trace-Id")).toBe(id);
+    expect(id).not.toBe(reference);
+    const timeline = traceQueries.getTimeline(id)!;
+    expect(timeline.run.clientRequestId).toBe(requestId);
+    expect(timeline.spans[0]?.summary).toMatchObject({ device, referencedTraceId: reference });
+  }
+});
 
 const secret = "sk-proj-" + "x".repeat(32);
 const git = 'git commit -m "修复\n- Playground: ' + "修改".repeat(400) + '\n" && git push origin main';

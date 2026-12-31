@@ -154,16 +154,16 @@ describe("Phase 1A PR 2A — 1C Markdown rules, shared resolveConstraints, feedb
     expect(workPrompts[2]!).toContain("先写「影响范围」，再写「验证步骤」");
     expect(workPrompts[2]!).not.toContain("只写一句");
 
-    // A04: Mori project release-note task gets ZERO WeBox rules
-    const wMori = app.workSessions.spawnWorkSession({
+    // A04: Alcor project release-note task gets ZERO WeBox rules
+    const wAlcor = app.workSessions.spawnWorkSession({
       parentSessionId: primary.id,
-      title: "Mori 1.0 发版说明",
-      goal: "整理 Mori 1.0 的更新说明",
-      projectId: "mori",
+      title: "Alcor 1.0 发版说明",
+      goal: "整理 Alcor 1.0 的更新说明",
+      projectId: "alcor",
       taskKind: "release_note",
       fromCompanionTool: true,
     });
-    await wMori.completion;
+    await wAlcor.completion;
     expect(workPrompts[3]!).not.toContain("WeBox");
     expect(workPrompts[3]!).not.toContain("影响范围");
 
@@ -431,7 +431,7 @@ describe("Phase 1A PR 2A — 1C Markdown rules, shared resolveConstraints, feedb
     const readHash = created.document.contentHash;
     const ruleFile = created.document.filePath;
 
-    // R07(a): external editor modifies the file between Mori's read and write -> preserve external file + write .conflict.<ts>.md
+    // R07(a): external editor modifies the file between Alcor's read and write -> preserve external file + write .conflict.<ts>.md
     const externalEdited = fs.readFileSync(ruleFile, "utf8").replace("保持简洁克制。", "用户手动在 Obsidian 改成了偏轻松口语。");
     fs.writeFileSync(ruleFile, externalEdited, "utf8");
 
@@ -440,7 +440,7 @@ describe("Phase 1A PR 2A — 1C Markdown rules, shared resolveConstraints, feedb
       key: "writing.tone",
       scope: { projectId: "webox" },
       visibility: { kind: "project", id: "webox" },
-      body: "Mori 拟写入的新版本。",
+      body: "Alcor 拟写入的新版本。",
       expectedHash: readHash,
     });
     expect(conflictWrite.ok).toBe(false);
@@ -448,7 +448,7 @@ describe("Phase 1A PR 2A — 1C Markdown rules, shared resolveConstraints, feedb
       expect(conflictWrite.conflict).toBe(true);
       if (conflictWrite.conflict) {
         expect(fs.existsSync(conflictWrite.conflictPath)).toBe(true);
-        expect(fs.readFileSync(conflictWrite.conflictPath, "utf8")).toContain("Mori 拟写入的新版本");
+        expect(fs.readFileSync(conflictWrite.conflictPath, "utf8")).toContain("Alcor 拟写入的新版本");
       }
     }
     // User's external edit is 100% preserved untouched!

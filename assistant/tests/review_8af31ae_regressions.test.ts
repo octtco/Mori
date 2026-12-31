@@ -40,7 +40,7 @@ function openApp(root: string, extra: Record<string, unknown> = {}) {
 
 describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + Edge Cases)", () => {
   test("P0-01: item-only forget preserves sibling rules in same session & same message, survives restore, and allows re-expression in new message", async () => {
-    const root = makeTempDir("mori-reg-01-");
+    const root = makeTempDir("alcor-reg-01-");
     const app = openApp(root);
     try {
       const s = app.db.getOrCreatePrimaryBotSession().id;
@@ -81,7 +81,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
   });
 
   test("P1-02: side-chat memory_write and legacy global side-chat notes stay strictly isolated from main chat recall & search", async () => {
-    const root = makeTempDir("mori-reg-02-");
+    const root = makeTempDir("alcor-reg-02-");
     const app = openApp(root);
     try {
       const mainId = app.db.getOrCreatePrimaryBotSession().id;
@@ -121,7 +121,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
   });
 
   test("P1-03: manifest restore reloads state.json & artifacts into memory, preserves local device identity, and survives restart", () => {
-    const root = makeTempDir("mori-reg-03-");
+    const root = makeTempDir("alcor-reg-03-");
     let app = openApp(root);
     try {
       const mainId = app.db.getOrCreatePrimaryBotSession().id;
@@ -155,7 +155,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
   });
 
   test("P1-04: live temporaryOverride re-dispatches cleanly instead of stalling active, while cancelled tasks never auto-restart", async () => {
-    const root = makeTempDir("mori-reg-04-");
+    const root = makeTempDir("alcor-reg-04-");
     let runs = 0;
     const app = openApp(root, {
       taskExecutor: {
@@ -184,7 +184,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
   });
 
   test("P1-05: real end-to-end LLM-proposal auto-learning from natural conversation survives restart & window eviction, enforces R02/R03 & T5 forget", async () => {
-    const root = makeTempDir("mori-reg-05-");
+    const root = makeTempDir("alcor-reg-05-");
     const captured: ModelProviderRequest[] = [];
     const makeProvider = (): ModelProvider => ({
       name: "review",
@@ -264,7 +264,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
       await app.learningWorker.processDueEvents();
       expect(app.cognitiveIndex.listItems().length).toBeGreaterThanOrEqual(2);
 
-      // 2. Restart Mori on same dataDir (with original Nut75 message evicted beyond window anchor!)
+      // 2. Restart Alcor on same dataDir (with original Nut75 message evicted beyond window anchor!)
       app.shutdown();
       captured.length = 0;
       app = openApp(root, { hysteresisWindow: { minMessages: 4, maxMessages: 8 }, provider: makeProvider() });
@@ -297,7 +297,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
   });
 
   test("P1-06: pending_settlement holds both daily and research hard budget caps until explicit reconciliation", () => {
-    const root = makeTempDir("mori-reg-06-");
+    const root = makeTempDir("alcor-reg-06-");
     const app = openApp(root);
     try {
       const s = app.db.getOrCreatePrimaryBotSession().id;
@@ -319,7 +319,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
   });
 
   test("P0-07, P1-08 & P1-09: ACP startup cancel (initialize/session-new), rejected steer fallback rerun, and max_tokens pause", async () => {
-    const root = makeTempDir("mori-reg-acp-");
+    const root = makeTempDir("alcor-reg-acp-");
     const bin = path.join(root, "mock-edge-acp");
     const logPath = path.join(root, "events.txt");
     const releasePath = path.join(root, "release");
@@ -424,7 +424,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   });
 
   test("P2-10 & P2-11: search merges pre-upgrade unindexed messages & feedback stays pinned to original attempt v1", async () => {
-    const root = makeTempDir("mori-reg-10-11-");
+    const root = makeTempDir("alcor-reg-10-11-");
     // Seed pre-upgrade DB row without running lexical index
     const seed = openApp(root);
     const sid = seed.db.getOrCreatePrimaryBotSession().id;

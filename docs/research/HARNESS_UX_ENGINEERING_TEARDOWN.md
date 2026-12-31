@@ -1,7 +1,7 @@
 # 成熟与先锋 Agent Harness 体验工程深度拆解（2025–2026）
 
 > **调研日期**：2026-12-16 · **研究范围**：Claude Code、OpenAI Codex CLI（`codex-rs`）、Pi（`earendil-works/pi`）、Amp（Sourcegraph）、Cursor、Cline、OpenCode、Windsurf、Manus、DeepSeek Super-agent、OpenClaw、Gemini CLI、Goose、Devin 2.0  
-> **核心问题**：**除了常规的「LLM → Tool Call → 写回结果」循环之外，这些成熟 Harness 在提升用户体验（流畅、冷静、可控、可信、少打扰）方面到底下了哪些暗功夫？哪些应该直接搬进 Mori，哪些必须果断拒绝？**
+> **核心问题**：**除了常规的「LLM → Tool Call → 写回结果」循环之外，这些成熟 Harness 在提升用户体验（流畅、冷静、可控、可信、少打扰）方面到底下了哪些暗功夫？哪些应该直接搬进 Alcor，哪些必须果断拒绝？**
 
 ---
 
@@ -39,7 +39,7 @@
 - **双模插话**：Codex v0.163.0 起默认 **`Enter` = `turn/steer`**（带 `expectedTurnId` 乐观并发校验，防止插到刚结束的旧轮次），**`Tab` = 排队下一轮**；Claude Code 运行中输入按 `Enter` 灰显入队在当前工具批后注入，按 **`↑` 方向键可直接把排队消息拉回编辑框修改或撤回**。
 - **外科手术式回退 vs. 血泪反例**：
   - **Claude Code `/rewind`（`Esc Esc`）**：记录自身文件工具的写前快照（留 100 步 / 30 天），提供 **4 选 1**：① 回退代码+对话 ② 仅回退对话 ③ 仅回退代码（保留排查结论！） ④ 从此处局部压缩。且诚实声明不覆盖 raw Bash 副作用。
-  - **Codex `/undo` 移除教训（Issues #8804 / #9203）**：Codex 曾做后台 `ghost_commit` + `/undo`，但在 2026 年初**主动砍掉了 `/undo`**——原因是在用户已有未提交修改/未跟踪文件的脏工作区上做隐式 Git 回退，极易造成静默丢代码与目录膨胀。**这直接印证了 Mori Phase 2 采用「独立 Git worktree / APFS 写时复制克隆 + 显式 Diff 审阅」而不是在用户原目录做隐式回退有多正确！**
+  - **Codex `/undo` 移除教训（Issues #8804 / #9203）**：Codex 曾做后台 `ghost_commit` + `/undo`，但在 2026 年初**主动砍掉了 `/undo`**——原因是在用户已有未提交修改/未跟踪文件的脏工作区上做隐式 Git 回退，极易造成静默丢代码与目录膨胀。**这直接印证了 Alcor Phase 2 采用「独立 Git worktree / APFS 写时复制克隆 + 显式 Diff 审阅」而不是在用户原目录做隐式回退有多正确！**
 
 ### 3. 权限、信任与反审批疲劳（真正决定「烦不烦」）
 - **Anthropic 公开硬数据**：传统人工逐条审批下，用户因疲劳会**盲目点同意 ~93% 的请求**；给 Bash 加上 **OS 级沙箱**（macOS Seatbelt + Linux `bubblewrap` + 经 Unix Socket 强走本机域名代理）后，权限弹窗直接暴跌 **84%**。
@@ -52,7 +52,7 @@
 - **两阶段后台记忆整理**：Claude Code 的 **Auto-Dream**（200 行/25KB `MEMORY.md` 硬顶 + 空闲 4 阶段整理）与 Codex `codex-rs/memories/`（Phase 1 轨迹抽提 → Phase 2 合并精炼）异曲同工。
 
 ### 5. 工具输出、崩溃恢复与通知迟滞
-- **Claude Code `<persisted-output>` + Codex 头尾截断**：Claude Code 超 25K token / 30–50KB 写盘留 2KB 预览 + 路径句柄，杜绝截断丢信息；Codex 保留头+尾（但纯截断不落盘会丢中间报错）。**Mori 应该两者兼取：全量落 `tool_spills/` + 返回“头+尾预览 + 句柄”！**
+- **Claude Code `<persisted-output>` + Codex 头尾截断**：Claude Code 超 25K token / 30–50KB 写盘留 2KB 预览 + 路径句柄，杜绝截断丢信息；Codex 保留头+尾（但纯截断不落盘会丢中间报错）。**Alcor 应该两者兼取：全量落 `tool_spills/` + 返回“头+尾预览 + 句柄”！**
 - **Claude Code JSONL 崩溃教训**：流式崩溃或截断若破坏 `tool_use`/`tool_result` 紧邻配对或损坏 extended-thinking 签名，会话将无法续跑——要求上下文装配器做严格线协议图修复。
 - **6 秒通知迟滞（Notification Hysteresis）**：Claude Code 的 `permission_prompt` 钩子等 **~6 秒**才触发通知（`idle_prompt` 等 ~60 秒）——你正盯着屏幕秒点同意时绝不会多弹一条烦人系统通知！
 
@@ -81,9 +81,9 @@
 
 ---
 
-## 四、按 Mori 设计哲学过滤后的专属落地清单
+## 四、按 Alcor 设计哲学过滤后的专属落地清单
 
-> **过滤基准**：对照 [MORI_DESIGN_SYSTEM.md](../MORI_DESIGN_SYSTEM.md)（*“第一眼简单精致，第二眼发现惊喜；只展示已知的动作和对象，不虚构进度、不展示内部推理或整段工具日志；不为每个工具单独造卡片”*）与当前 MacApp 已有能力（已有 `MoriThinking`、文件进度行、`MoriDepthWave`、提醒时间滚轮、旁聊与工作区卡片）。
+> **过滤基准**：对照 [ALCOR_DESIGN_SYSTEM.md](../ALCOR_DESIGN_SYSTEM.md)（*“第一眼简单精致，第二眼发现惊喜；只展示已知的动作和对象，不虚构进度、不展示内部推理或整段工具日志；不为每个工具单独造卡片”*）与当前 MacApp 已有能力（已有 `AlcorThinking`、文件进度行、`AlcorDepthWave`、提醒时间滚轮、旁聊与工作区卡片）。
 
 ### P0 · Phase 1 直接融入后端契约（低成本、体感跃升最大）
 1. **工具输出「全量 Spill + 头尾预览 + 句柄」**（Claude Code + Codex + DeepSeek）→ `runtime/tool_executor.ts`：超过阈值落 `tool_spills/<id>.txt`，返回头部+尾部摘要（既看命令又看最终报错栈）+ 稳定 ID 句柄；同时**保留失败工具轨迹**（Manus 律，不洗白失败）。
@@ -95,8 +95,8 @@
 ### P1 · Phase 1B / Phase 2 高价值升级
 6. **旁聊 / 切任务支持「Amp 式可编辑 Handoff 草稿 + Pi 式 `branch_summary` 带回 + `read_thread` 按需回查」**：现有 `SideChat` 已有锚点和带回总结，补齐「按需用工具精读历史旁聊 ID」与「开旁聊时自动提炼目标相关简报」，让主对话永远清清爽爽。
 7. **撤回重发自动填回输入框（OpenCode）+ 工作区文件 3 选 1 精准回退（Claude Code / Cline）**：利用现有 `workspace_snapshots/` 与软覆盖 `supersede`，支持「仅退文件 / 仅退对话 / 同退」，且在文件被用户外部改过时显式提醒（吸取 Windsurf 反例）。
-8. **Codex `app-server` 精准动作流 + 独立 Worktree 隔离 + Token 数组前缀授权规则**：把 `item/started` 直接映射为 Mori 既有的克制状态行（“正在运行 `bun test`”），详细 Diff/日志藏在可展开二级抽屉（对应 Claude Code `Ctrl+O`）；外部编程一律走独立 worktree/APFS 克隆，绝不做 Codex 已废弃的脏目录 `/undo`。
-9. **Mac 端 `If-Match` 内容哈希保存 + 在外部编辑器/访达直达**（Claude Code `Ctrl+G`）：完美配合 Mori 的 Markdown 真源，`MoriInlineEditor` 保存带内容哈希校验，冲突保留双份。
+8. **Codex `app-server` 精准动作流 + 独立 Worktree 隔离 + Token 数组前缀授权规则**：把 `item/started` 直接映射为 Alcor 既有的克制状态行（“正在运行 `bun test`”），详细 Diff/日志藏在可展开二级抽屉（对应 Claude Code `Ctrl+O`）；外部编程一律走独立 worktree/APFS 克隆，绝不做 Codex 已废弃的脏目录 `/undo`。
+9. **Mac 端 `If-Match` 内容哈希保存 + 在外部编辑器/访达直达**（Claude Code `Ctrl+G`）：完美配合 Alcor 的 Markdown 真源，`AlcorInlineEditor` 保存带内容哈希校验，冲突保留双份。
 
 ### P2 · Phase 2–3 进阶体验打磨
 10. **旁聊「暖缓存零工具快问（`/btw` 模式）」**：借主对话热前缀亚秒级回答随口小问题，不写主历史。
@@ -104,9 +104,9 @@
 12. **安静的上下文预算透视卡（Hub 二级入口）+ `@` 极速对象引用**：不污染主聊天流，在二级弹窗透明展示 `身份 / 规则 / 观察日志 / 近轮 / 工具` Token 占比与今日费用，支持「按焦点整理上下文」。
 13. **Reasoning-Blind 审批守卫**（仅当未来开启无人值守自动审批时启用）：复刻 Claude Code Auto Mode 的防注入铁律，只看用户目标 + 有效约束 + 工具原参数，彻底屏蔽模型辩解与外部网页正文。
 
-### 明确拒绝的 6 大行业反模式（绝不引入 Mori）
+### 明确拒绝的 6 大行业反模式（绝不引入 Alcor）
 1. ❌ **每步重写 `todo.md` 塞进上下文**（Manus 实测烧掉 ~30% Token，Amp 已删除 TODO 控件）。
-2. ❌ **花哨随机等待文案或把原始 CoT 推理流直接铺满主对话**（违背 Mori「界面有教养、只报已知动作与对象」铁律）。
+2. ❌ **花哨随机等待文案或把原始 CoT 推理流直接铺满主对话**（违背 Alcor「界面有教养、只报已知动作与对象」铁律）。
 3. ❌ **在用户真实项目目录做隐式 Git `/undo` 或全局盲回退**（Codex `#8804` 丢数据教训 + Windsurf 覆写用户手改反例）。
 4. ❌ **会话中途动态增删工具表或往系统前缀塞秒级实时时间**（KV-Cache 杀手）。
 5. ❌ **后台任务往主对话刷进度流水账**（违背 DeepSeek 注意力预算与 OpenClaw 静默协议）。

@@ -444,7 +444,7 @@ export function cleanupExpiredToolSpills(
 
 /**
  * Sidecar observability store (`data/assistant/trace/trace.sqlite`).
- * Strictly fail-open: sidecar I/O, locking, or corruption NEVER blocks or fails Mori core operations.
+ * Strictly fail-open: sidecar I/O, locking, or corruption NEVER blocks or fails Alcor core operations.
  */
 export class TraceStore {
   public readonly traceDir: string;
@@ -453,6 +453,7 @@ export class TraceStore {
   public readonly spoolDir: string;
   public readonly runsDir: string;
   public readonly exportsDir: string;
+  public readonly replayExportPath: string;
   public readonly tombstonesPath: string;
 
   private db: Database | null = null;
@@ -484,6 +485,7 @@ export class TraceStore {
     this.spoolDir = path.join(this.traceDir, "spool");
     this.runsDir = path.join(this.traceDir, "runs");
     this.exportsDir = path.join(this.traceDir, "exports");
+    this.replayExportPath = path.join(this.exportsDir, "Alcor_Replay_Cases.jsonl");
     this.tombstonesPath = path.join(this.traceDir, "tombstones.jsonl");
     this.maxQueueSize = Math.max(256, options.maxQueueSize ?? DEFAULT_MAX_QUEUE);
     this.flushIntervalMs = Math.max(50, options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
@@ -1349,11 +1351,21 @@ export class TraceStore {
     }
   }
 
+  private existingReplayExports(): string[] {
+    return [this.replayExportPath, path.join(this.exportsDir, "Mori_Replay_Cases.jsonl")].filter(fs.existsSync);
+  }
+
   private scrubReplayExports(matchTokens: ReadonlySet<string>): number {
-    const exportFile = path.join(this.exportsDir, "Mori_Replay_Cases.jsonl");
-    if (matchTokens.size === 0 || !fs.existsSync(exportFile)) return 0;
     const tokens = Array.from(matchTokens).filter((t) => t.length >= 3);
     if (tokens.length === 0) return 0;
+    let scrubbed = 0;
+    for (const file of this.existingReplayExports()) {
+      scrubbed += this.scrubReplayFile(file, tokens);
+    }
+    return scrubbed;
+  }
+
+  private scrubReplayFile(exportFile: string, tokens: readonly string[]): number {
     try {
       const raw = fs.readFileSync(exportFile, "utf8");
       const kept: string[] = [];
@@ -1607,7 +1619,7 @@ export class TraceStore {
       } catch { /* fail-open */ }
     }
 
-    // 6. Scrub matching lines from `trace/exports/Mori_Replay_Cases.jsonl`
+    // 6. Scrub matching lines from both current and legacy replay exports.
     const exportMatchTokens = new Set<string>([
       ...itemIds,
       ...sourceRefs,
@@ -1741,8 +1753,7 @@ export class TraceStore {
   private collectProtectedFixtureIdentifiers(): { traceIds: Set<string>; blobHashes: Set<string> } {
     const traceIds = new Set<string>();
     const blobHashes = new Set<string>();
-    const exportFile = path.join(this.exportsDir, "Mori_Replay_Cases.jsonl");
-    if (fs.existsSync(exportFile)) {
+    for (const exportFile of this.existingReplayExports()) {
       try {
         const raw = fs.readFileSync(exportFile, "utf8");
         for (const line of raw.split(/\r?\n/)) {

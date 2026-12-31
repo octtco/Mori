@@ -196,10 +196,18 @@ function canonicalPayloadDigest(payload: object): string {
 
 const VALID_PLATFORMS = new Set<DevicePlatform>(["macos", "ios", "ipados", "watchos", "linux", "web", "cli", "unknown"]);
 
+function alcorHeader(req: Request, name: string): string | null {
+  return req.headers.get(`X-Alcor-${name}`) ?? req.headers.get(`X-Mori-${name}`);
+}
+
+function readTraceId(headers: Headers): string | null {
+  return headers.get("X-Alcor-Trace-Id") ?? headers.get("X-Trace-Id") ?? headers.get("X-Mori-Trace-Id");
+}
+
 function extractClientRequestId(req: Request): string | undefined {
   const raw = (
-    req.headers.get("X-Client-Request-Id")
-    ?? req.headers.get("X-Mori-Client-Request-Id")
+    alcorHeader(req, "Client-Request-Id")
+    ?? req.headers.get("X-Client-Request-Id")
     ?? req.headers.get("Idempotency-Key")
     ?? ""
   ).trim().slice(0, 120);
@@ -208,17 +216,17 @@ function extractClientRequestId(req: Request): string | undefined {
 
 function withTraceHeaders(res: Response, traceId: string): Response {
   const headers = new Headers(res.headers);
-  if (!headers.has("X-Trace-Id")) headers.set("X-Trace-Id", traceId);
-  if (!headers.has("X-Mori-Trace-Id")) headers.set("X-Mori-Trace-Id", headers.get("X-Trace-Id") ?? traceId);
+  headers.set("X-Trace-Id", traceId);
+  headers.set("X-Alcor-Trace-Id", traceId);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-/** Parses optional multi-device identity headers (`X-Mori-*`) or WebSocket query params without breaking legacy clients. */
+/** Parses optional multi-device identity headers (`X-Alcor-*`) or WebSocket query params without breaking legacy clients. */
 export function extractDeviceContext(req: Request, url: URL): DeviceContext | undefined {
-  const deviceId = (req.headers.get("X-Mori-Device-Id") ?? url.searchParams.get("deviceId") ?? "").trim().slice(0, 80);
-  const rawPlatform = (req.headers.get("X-Mori-Platform") ?? url.searchParams.get("platform") ?? "").trim().toLowerCase();
-  const label = (req.headers.get("X-Mori-Device-Name") ?? url.searchParams.get("deviceName") ?? "").trim().slice(0, 80);
-  const clientVersion = (req.headers.get("X-Mori-Client-Version") ?? url.searchParams.get("clientVersion") ?? "").trim().slice(0, 40);
+  const deviceId = (alcorHeader(req, "Device-Id") ?? url.searchParams.get("deviceId") ?? "").trim().slice(0, 80);
+  const rawPlatform = (alcorHeader(req, "Platform") ?? url.searchParams.get("platform") ?? "").trim().toLowerCase();
+  const label = (alcorHeader(req, "Device-Name") ?? url.searchParams.get("deviceName") ?? "").trim().slice(0, 80);
+  const clientVersion = (alcorHeader(req, "Client-Version") ?? url.searchParams.get("clientVersion") ?? "").trim().slice(0, 40);
   if (!deviceId && !rawPlatform && !label && !clientVersion) return undefined;
   const platform: DevicePlatform = VALID_PLATFORMS.has(rawPlatform as DevicePlatform) ? (rawPlatform as DevicePlatform) : "unknown";
   return {
@@ -487,8 +495,10 @@ function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string,
   return { workspacePath: file.path, basename: safeName, sizeBytes: file.sizeBytes, preview: content.slice(0, 4_000), fullIncluded, content: fullIncluded ? content : undefined };
 }
 
+const CAPABILITY_HEADERS = { Vary: "X-Alcor-Capabilities, X-Mori-Capabilities" };
+
 function parseCapabilities(req: Request): Set<string> {
-  const raw = req.headers.get("X-Mori-Capabilities") ?? "";
+  const raw = alcorHeader(req, "Capabilities") ?? "";
   return new Set(raw.split(/[\s,]+/).filter(Boolean));
 }
 
@@ -851,7 +861,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
         trustedPresetSwitch: caps.has("trusted_preset_switch"),
       }),
       200,
-      { Vary: "X-Mori-Capabilities" },
+      CAPABILITY_HEADERS,
     );
   }
   if (p === "/api/side-chats/persona-recents" && m === "GET") {
@@ -878,7 +888,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     const v2 = hasV2(req);
     const sideChats = deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined)
       .filter(s => v2 || !resolveSideChatCapabilities(deps.db.getSession(s.sessionId)).isLocalOnly);
-    return json({ sideChats });
+    return json({ sideChats }, 200, CAPABILITY_HEADERS);
   }
   if (p === "/api/side-chats" && m === "POST") {
     const input = await readJsonObject(req);
@@ -1032,7 +1042,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     const device = extractDeviceContext(req, url);
     const recorded = deps.traceStore.recordClientDiagnostic({
       clientRequestId: typeof b.clientRequestId === "string" ? b.clientRequestId : extractClientRequestId(req) ?? null,
-      traceId: typeof b.traceId === "string" && isValidTraceId(b.traceId) ? b.traceId : null,
+      traceId: isValidTraceId(b.traceId) ? b.traceId : readTraceId(req.headers),
       device,
       clientVersion: typeof b.clientVersion === "string" ? b.clientVersion : device?.clientVersion ?? null,
       errorKind: b.errorKind,
@@ -1042,7 +1052,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
       summary: b.summary,
     });
     if (!recorded.ok) return err(recorded.error, recorded.status);
-    return json({ ok: true, traceId: recorded.traceId }, 202, { "X-Trace-Id": recorded.traceId, "X-Mori-Trace-Id": recorded.traceId });
+    return json({ ok: true, traceId: recorded.traceId }, 202, { "X-Trace-Id": recorded.traceId });
   }
   return null;
 }
@@ -1178,7 +1188,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       eventEpoch: deps.runtime.getEventEpoch(),
       connectedDevices: sanitizeConnectedDevices(req, deps),
       ...(traceHealth ? { traceDegraded: traceHealth.degraded, traceHealth } : {}),
-    });
+    }, 200, CAPABILITY_HEADERS);
   }
   if (deps.notifications) {
     if (p === "/api/settings/notifications" && m === "GET") return json({ bark: deps.notifications.getSnapshot() });
@@ -1481,7 +1491,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       userMessage: res.userMessage,
       answerText: res.answerText,
       traceId: res.traceId,
-    }, 202, res.traceId ? { "X-Trace-Id": res.traceId, "X-Mori-Trace-Id": res.traceId } : undefined);
+    }, 202, res.traceId ? { "X-Trace-Id": res.traceId } : undefined);
   }
 
   const search = /^\/api\/sessions\/([^/]+)\/messages\/search$/.exec(p);
@@ -1567,7 +1577,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           return json(
             { accepted: true, deduplicated: true, session, userMessage: existing, ...(existingTraceId ? { traceId: existingTraceId } : {}) },
             200,
-            existingTraceId ? { "X-Trace-Id": existingTraceId, "X-Mori-Trace-Id": existingTraceId } : undefined,
+            existingTraceId ? { "X-Trace-Id": existingTraceId } : undefined,
           );
         }
       };
@@ -1653,10 +1663,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
             revokedApprovalIds: fast.revokedApprovalIds,
             targetTaskId: fast.targetTaskId,
             verifiedStates: fast.verifiedStates,
-          }, url.searchParams.get("sync") === "true" ? 200 : 202, {
-            "X-Trace-Id": requestTraceId,
-            "X-Mori-Trace-Id": requestTraceId,
-          });
+          }, url.searchParams.get("sync") === "true" ? 200 : 202, { "X-Trace-Id": requestTraceId });
         }
       }
       const input: SendMessageInput = {
@@ -2475,7 +2482,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         });
         deps.traceStore?.finishRun(requestTraceId, "ok");
         deps.traceStore?.flush();
-        return json({ result }, 200, { "X-Trace-Id": requestTraceId, "X-Mori-Trace-Id": requestTraceId });
+        return json({ result }, 200, { "X-Trace-Id": requestTraceId });
       } catch (e) {
         deps.traceStore?.finishSpan({
           spanId: ctrlSpanId,
@@ -2492,7 +2499,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
             error: redactSecretString(e.message).value,
             code: "TASK_REVISION_CONFLICT",
             currentTaskRevision: e.currentTaskRevision,
-          }, 409, { "X-Trace-Id": requestTraceId, "X-Mori-Trace-Id": requestTraceId });
+          }, 409, { "X-Trace-Id": requestTraceId });
         }
         throw e;
       }
@@ -2926,7 +2933,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     return json({ ok: true, resolvedDoc: res.resolvedDoc ?? null });
   }
   if (deps.objectRegistry && p === "/api/rail/prefs" && m === "GET") {
-    return json(deps.objectRegistry.listRailPrefs(hasV2(req)));
+    return json(deps.objectRegistry.listRailPrefs(hasV2(req)), 200, CAPABILITY_HEADERS);
   }
   if (deps.objectRegistry && p === "/api/rail/prefs" && m === "PUT") {
     const b = await readJson<{
@@ -2935,7 +2942,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     }>(req);
     if (!deps.objectRegistry.canAccessRail(b, hasV2(req))) return err("Upgrade required.", 426);
     const saved = deps.objectRegistry.upsertRailPref(b, hasV2(req));
-    return json({ ...saved, ...deps.objectRegistry.listRailPrefs(hasV2(req)) });
+    return json({ ...saved, ...deps.objectRegistry.listRailPrefs(hasV2(req)) }, 200, CAPABILITY_HEADERS);
   }
 
   // --- Phase 2 Unified ACP External Coding Agent Executors ---
@@ -3444,7 +3451,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       peerCursors: deps.multiDeviceSync?.listPeerCursors() ?? deps.db.listSyncCursors(),
       transport: deps.multiDeviceSync?.getTransportName() ?? null,
       syncDomainPolicy: SYNC_DOMAIN_POLICY,
-    });
+    }, 200, CAPABILITY_HEADERS);
   }
   if (p === "/api/sync/events" && m === "GET") {
     const afterEventSeq = Number(url.searchParams.get("afterEventSeq") ?? "0");
@@ -3528,7 +3535,7 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
       return res;
     }
     if (policy.isLocalOnly && /^\/api\/side-chats\/[^/]+\/(?:images\/[^/]+|messages\/[^/]+\/illustrate)$/.test(url.pathname)) return res;
-    const existingTraceId = res.headers.get("X-Trace-Id");
+    const existingTraceId = readTraceId(res.headers);
     if (existingTraceId) {
       return withTraceHeaders(res, existingTraceId);
     }

@@ -58,7 +58,7 @@ function readTailAudit(dataDir: string, limit = 200): AuditEventRecord[] {
 
 function usage(): void {
   console.log([
-    "Mori End-to-End Trace CLI (P0/P1)",
+    "Alcor End-to-End Trace CLI (P0/P1)",
     "",
     "Usage:",
     "  bun run trace show <traceId> [--payloads] [--depth N] [--json]",

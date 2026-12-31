@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 function createApp() {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "mori-p15-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-p15-"));
   cleanupDirs.push(dataDir);
   const config = {
     ...loadConfig([], { ASSISTANT_DATA_DIR: dataDir, ASSISTANT_PROVIDER: "mock" }),

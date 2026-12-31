@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readAppsDir } from "../src/agent/core/apps_dir.ts";
 import { spawnSync } from "node:child_process";
 
 const assistantDir = path.resolve(import.meta.dir, "..");
@@ -128,7 +129,7 @@ function runTests(): void {
 }
 
 function resolveSwiftXcodeProject(allowSiblingLookup: boolean): string | null {
-  const envDir = process.env.MORI_APPS_DIR?.trim();
+  const envDir = readAppsDir();
   const bases: string[] = [];
   if (envDir && envDir !== "none") {
     bases.push(path.resolve(envDir));
@@ -154,13 +155,13 @@ function runSwiftBuild(): void {
     console.log("Skipping Swift macOS build (non-macOS host).");
     return;
   }
-  const explicitSwift = onlyArg === "swift" || process.env.MORI_VERIFY_SWIFT === "1";
+  const explicitSwift = onlyArg === "swift" || process.env.ALCOR_VERIFY_SWIFT === "1" || process.env.MORI_VERIFY_SWIFT === "1";
   const xcodeproj = resolveSwiftXcodeProject(explicitSwift);
   if (!xcodeproj) {
     if (explicitSwift) {
-      throw new Error("Swift Xcode project not found. Set MORI_APPS_DIR to your personal-agent-apps directory.");
+      throw new Error("Swift Xcode project not found. Set ALCOR_APPS_DIR to your personal-agent-apps directory.");
     }
-    console.log("Skipping Swift build (standalone backend repo; verify clients in personal-agent-apps or pass MORI_APPS_DIR=... with --only=swift).");
+    console.log("Skipping Swift build (standalone backend repo; verify clients in personal-agent-apps or pass ALCOR_APPS_DIR=... with --only=swift).");
     return;
   }
   const res = runCommand(

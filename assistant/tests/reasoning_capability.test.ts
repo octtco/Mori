@@ -33,7 +33,7 @@ afterEach(() => {
 });
 
 function makeFixture(provider: ModelProvider) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mori-reasoning-cap-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-reasoning-cap-"));
   dirs.push(dir);
   const db = new KernelDatabase({ dataDir: dir, migrationsDir });
   dbs.push(db);

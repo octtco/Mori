@@ -61,7 +61,7 @@ function fixture(fetchImpl: ImageFetch = success, transcode?: (source: string, o
   const router = transcode ? { ...deps, localImageService: new LocalImageService(app.db, () => {}, fetchImpl, transcode) } : deps;
   const api = (route: string, body?: unknown, method = body === undefined ? "GET" : "POST", modern = true) => {
     const url = new URL(route, "http://localhost");
-    const headers = modern ? { "X-Mori-Capabilities": "side_chat_v2" } : undefined;
+    const headers = modern ? { "X-Alcor-Capabilities": "side_chat_v2" } : undefined;
     return handleApiRequest(new Request(url, { method, headers, body: JSON.stringify(body) }), url, url.searchParams.has("preview") ? router : deps);
   };
   const create = () => {

@@ -20,8 +20,8 @@ function makeGitRepo(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "README.md"), "# demo repo\n", "utf8");
   spawnSync("git", ["init"], { cwd: dir });
-  spawnSync("git", ["config", "user.email", "test@mori.local"], { cwd: dir });
-  spawnSync("git", ["config", "user.name", "Mori Test"], { cwd: dir });
+  spawnSync("git", ["config", "user.email", "test@alcor.local"], { cwd: dir });
+  spawnSync("git", ["config", "user.name", "Alcor Test"], { cwd: dir });
   spawnSync("git", ["add", "."], { cwd: dir });
   spawnSync("git", ["commit", "-m", "initial"], { cwd: dir });
 }
@@ -127,7 +127,7 @@ rl.on("line", async (raw) => {
 
 describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T6 Forget-Restore & TTL GC", () => {
   test("1. Hop 2 ContextManifest captures included & suppressed memories/rules with exact reasons + component-level debug_wire_capture (24h & truncated)", async () => {
-    const dataDir = makeTempDir("mori-p1-hop2-");
+    const dataDir = makeTempDir("alcor-p1-hop2-");
     let mode: "normal" | "truncated" = "normal";
     const provider: ModelProvider = {
       name: "mock",
@@ -288,7 +288,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("2. Hop 4 ToolExecutor spans, tool_spills ref, Approval waitMs/bridgeMs + Work task_followup link", async () => {
-    const dataDir = makeTempDir("mori-p1-hop4-");
+    const dataDir = makeTempDir("alcor-p1-hop4-");
     let turnStep = 0;
     let scenario: "spill" | "approval" = "spill";
     const provider: ModelProvider = {
@@ -428,7 +428,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("3. Hop 5 Crash-safe ACP .acp.ndjson frames, permission bridge trace, worktree SHA & startup orphan recovery", async () => {
-    const dataDir = makeTempDir("mori-p1-hop5-");
+    const dataDir = makeTempDir("alcor-p1-hop5-");
     const repoDir = path.join(dataDir, "sample_repo");
     makeGitRepo(repoDir);
     const mockBin = createMockAcpScript(dataDir);
@@ -552,7 +552,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("4. Hop 6 LearningWorker proposal attribution + MarkdownVault mutation span + NotificationManager sent/suppressed trace", async () => {
-    const dataDir = makeTempDir("mori-p1-hop6-");
+    const dataDir = makeTempDir("alcor-p1-hop6-");
     let fetchCalls = 0;
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
@@ -642,7 +642,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("5. T5 Full Forget scrubs component blobs, audit.jsonl, live runs & replay exports while preserving span skeletons & static blocks", async () => {
-    const dataDir = makeTempDir("mori-p1-t5-");
+    const dataDir = makeTempDir("alcor-p1-t5-");
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
       secretStore: new LocalFileSecretStore(dataDir),
@@ -683,7 +683,9 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
       const liveRunFile = path.join(runDir, "att_forget.acp.ndjson");
       fs.writeFileSync(liveRunFile, JSON.stringify({ seq: 1, payload: { secret: "FORGET_ME_OMEGA_991" } }) + "\n", "utf8");
       fs.mkdirSync(app.traceStore.exportsDir, { recursive: true });
-      const exportPath = path.join(app.traceStore.exportsDir, "Mori_Replay_Cases.jsonl");
+      const exportPath = app.traceStore.replayExportPath;
+      expect(path.basename(exportPath)).toBe("Alcor_Replay_Cases.jsonl");
+      const legacyPath = path.join(app.traceStore.exportsDir, "Mori_Replay_Cases.jsonl");
       fs.writeFileSync(
         exportPath,
         [
@@ -693,6 +695,8 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
         "utf8",
       );
 
+      fs.copyFileSync(exportPath, legacyPath);
+
       // Execute T5 Full Forget on both the rule item and the message sourceRef
       const report1 = app.forgetAndBackup.forget({ itemId: ruleId, matchText: "FORGET_ME_OMEGA_991", reason: "user_privacy_t5" });
       const report2 = app.forgetAndBackup.forget({ sourceRef: `message:${msgId}`, matchText: "FORGET_ME_OMEGA_991", reason: "user_privacy_t5" });
@@ -700,7 +704,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
       expect(report1.tombstonedTraceBlobs + report2.tombstonedTraceBlobs).toBeGreaterThan(0);
       expect(report1.scrubbedAuditEvents + report2.scrubbedAuditEvents).toBeGreaterThanOrEqual(1);
       expect(report1.deletedTraceRunFiles + report2.deletedTraceRunFiles).toBe(1);
-      expect(report1.scrubbedReplayFixtures + report2.scrubbedReplayFixtures).toBe(1);
+      expect(report1.scrubbedReplayFixtures + report2.scrubbedReplayFixtures).toBe(2);
 
       // 1) Timeline preserves span skeletons, but tombstoned blobs render `[redacted: forgotten_source]`
       const tl = app.traceQueries.getTimeline(traceId, { includePayloads: true });
@@ -718,9 +722,10 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
 
       // 3) Live .acp.ndjson deleted; replay export scrubbed while keeping unrelated entry
       expect(fs.existsSync(liveRunFile)).toBe(false);
-      const remainingExports = fs.readFileSync(exportPath, "utf8").trim().split("\n");
-      expect(remainingExports.length).toBe(1);
-      expect(remainingExports[0]).toContain("tr_keep_other");
+      for (const file of [exportPath, legacyPath]) {
+        const remaining = fs.readFileSync(file, "utf8").trim().split("\n");
+        expect(remaining).toEqual([JSON.stringify({ sourceTraceId: "tr_keep_other", summary: "unrelated fixture" })]);
+      }
 
       // 4) audit.jsonl contains zero forgotten text / ruleId and only public count-only `cognition.forgotten_t5`
       const auditText = fs.readFileSync(app.db.auditPath, "utf8");
@@ -739,7 +744,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("6. T6 Old Backup Restore enforces tombstone union + path safety + orphaned_after_restore & TTL GC preserves fixtures/fingerprints/tombstones", async () => {
-    const dataDir = makeTempDir("mori-p1-t6-gc-");
+    const dataDir = makeTempDir("alcor-p1-t6-gc-");
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
       secretStore: new LocalFileSecretStore(dataDir),
@@ -821,7 +826,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
         spanId: oldSpan,
         role: "fixture_pinned",
         kind: "context_manifest",
-        ttlHours: -24, // expired timestamp, but referenced by Mori_Replay_Cases.jsonl!
+        ttlHours: -24, // expired timestamp, but referenced by Alcor_Replay_Cases.jsonl!
         payload: { keep: "fixture_referenced_blob" },
       });
       expect(expiredBlobHash).toBeTruthy();
@@ -832,10 +837,10 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
       const tdb = app.traceStore.getReadableDb()!;
       tdb.query("UPDATE trace_runs SET root_at = ?, last_at = ? WHERE trace_id = ?").run(oldDate, oldDate, oldTraceId);
 
-      // Reference `keptFixtureBlobHash` in `trace/exports/Mori_Replay_Cases.jsonl`
+      // Reference `keptFixtureBlobHash` in `trace/exports/Alcor_Replay_Cases.jsonl`
       fs.mkdirSync(app.traceStore.exportsDir, { recursive: true });
       fs.writeFileSync(
-        path.join(app.traceStore.exportsDir, "Mori_Replay_Cases.jsonl"),
+        app.traceStore.replayExportPath,
         `${JSON.stringify({ fixtureVersion: 1, blobHashes: [keptFixtureBlobHash] })}\n`,
         "utf8",
       );
@@ -888,7 +893,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("7. Review regressions: P0-1 wire messageId alignment under scope filtering, P1-8 suppressed manifest taint, P1-9 backup trace/tombstones.jsonl", async () => {
-    const dataDir = makeTempDir("mori-p1-review-a-");
+    const dataDir = makeTempDir("alcor-p1-review-a-");
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
       secretStore: new LocalFileSecretStore(dataDir),
@@ -991,7 +996,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("8. Review regressions: P1-1 spool quarantine, P1-4 GC stale runs, P1-5 multi-hop DAG cycle, P2-1 degraded recovery", async () => {
-    const dataDir = makeTempDir("mori-p1-review-b-");
+    const dataDir = makeTempDir("alcor-p1-review-b-");
     try {
       // P1-1: Pre-seed a spool file containing 1 valid op and 1 corrupt truncated line -> valid op replays, corrupt line is quarantined into `.corrupt`!
       const spoolDayDir = path.join(dataDir, "trace", "spool", "2026-12-18");
@@ -1072,7 +1077,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
   });
 
   test("9. Review regressions: P1-2/P1-3 ACP crash-safe archive & tail preservation, P1-7 handoff error span closure, P1-10 mid-stream error headers", async () => {
-    const dataDir = makeTempDir("mori-p1-review-c-");
+    const dataDir = makeTempDir("alcor-p1-review-c-");
     try {
       // P1-3: `compactNdjsonForArchive()` preserves head + critical middle + tail frames when > maxBytes!
       const headFrame = JSON.stringify({ seq: 1, at: "2026-12-18T00:00:00Z", direction: "meta", rpcId: null, method: "attempt/start", eventKind: "attempt_start", payloadHash: "a", payload: { ok: true } });
@@ -1155,7 +1160,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
       expect(directStreamErr.providerRequestId).toBe("req_anth_888");
 
       // P1-7: When `digestForParent()` model call throws, `work_handoff` span & run MUST finish as `error` (never stuck `running`)!
-      const appDir = makeTempDir("mori-p1-handoff-err-");
+      const appDir = makeTempDir("alcor-p1-handoff-err-");
       let callCount = 0;
       const failHandoffProvider: ModelProvider = {
         name: "mock-fail-handoff",

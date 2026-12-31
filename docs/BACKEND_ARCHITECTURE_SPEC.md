@@ -1,4 +1,4 @@
-# Mori 后端架构规格书 V1.3（定稿 · 已拍板 `1C + 2A + 3A`）
+# Alcor 后端架构规格书 V1.3（定稿 · 已拍板 `1C + 2A + 3A`）
 
 > **日期**：2026-12-16 · **分支**：`refactor/backend-v1` · **状态**：已定稿（已融合 V1.2、独立红队 8 P0 + 4 P1 修复，以及用户拍板的 **`1C` 纯 Markdown 真源 + `2A` Phase 1 纯后端零破坏 + `3A` 锚定滞后窗口**）  
 > **配套文档**：[晨间总览](./MORNING_BRIEFING_2026-12-16.md) · [前沿记忆调研](./research/MEMORY_ARCHITECTURES_2026.md) · [Harness UX 拆解](./research/HARNESS_UX_ENGINEERING_TEARDOWN.md) · [红队审计台账](./research/RED_TEAM_AUDIT_V1.3.md)  
@@ -15,13 +15,13 @@
    - 明确并接受 `1C` 的清晰工程边界：可见性隔离与版本快照以**单个 `.md` 文件（按可见范围目录物理分区）**为基本粒度，遗忘某条聚合页内经历时重写页面并清理含该经历的历史快照。
 2. **`2A` · Phase 1 纯后端零破坏平滑交付**：
    - Phase 1A / 1B **不改动 Swift 客户端代码**，由 `server/routes.ts` 提供向后兼容 DTO 投影（`/api/memories`、`/api/inbox`、工作执行状态），确保现有 Mac/iOS 客户端零错误编译与运行；
-   - 依赖 Swift 改造的体验升级（`If-Match` 冲突对比 UI、`rail_user_prefs` 耐久固定、`MoriRecents` 稳定文件 ID、Mac 本地 6 秒焦点通知迟滞、排队编辑胶囊）统一收口至紧随其后的 **Phase 1.5 客户端联动批次**。
+   - 依赖 Swift 改造的体验升级（`If-Match` 冲突对比 UI、`rail_user_prefs` 耐久固定、`AlcorRecents` 稳定文件 ID、Mac 本地 6 秒焦点通知迟滞、排队编辑胶囊）统一收口至紧随其后的 **Phase 1.5 客户端联动批次**。
 3. **`3A` · 锚定滞后窗口 + 压缩前静默入队（保 Prompt Cache）**：
    - 废除每轮滑动丢弃最老一条的 `LIMIT 40`（会永久打穿历史缓存），改用按 `(session_id, created_at, rowid) > anchor` 的**持久化锚定窗口**；
    - 窗口从 20 条**纯追加增长**到 ~60 条（40 轮内历史前缀字节稳定），达上限时（优先在缓存冷窗 >5 分钟）整批推进锚点并先静默把未落账线索写入 `learning_outbox`；按会话观察日志（Mastra OM）留待 Phase 2+ 可选评估。
 
 ### 1.2 两组同等重要的首版核心体验
-1. **约定可靠执行（Rule Execution）**：主聊说「以后 WeBox 发版说明先写影响范围，再写验证步骤」→ 隔天后台派单自动遵守 → 临时改口「给老板看只写一句」仅改当前交付 → 下次正式发版自动恢复原顺序 → 换到 Mori 项目不串台。
+1. **约定可靠执行（Rule Execution）**：主聊说「以后 WeBox 发版说明先写影响范围，再写验证步骤」→ 隔天后台派单自动遵守 → 临时改口「给老板看只写一句」仅改当前交付 → 下次正式发版自动恢复原顺序 → 换到 Alcor 项目不串台。
 2. **经历自然接续（Episodic & Wiki Continuity）**：聊过「我最后买了 Nut75，最喜欢那个羽毛」→ 日后问「我那把键盘想换静音轴」自然接上 Nut75，且不把“喜欢羽毛”过泛化到无关购物 → 后续说「我已经换掉那把键盘了（未说型号）」时，Nut75 退入历史记录，当前键盘记为未知。
 
 ### 1.3 沿用的产品与安全边界（敏感度去耦合 + 字段预留）
@@ -47,7 +47,7 @@ data/assistant/
 │   ├── wiki/                              # 编译型 LLM Wiki 页面（含 [[wikilinks]]、## 当前 / ## 历史、sourceRefs）
 │   │   ├── global/                        # visibility = global（如 entities/keyboard.md、preferences/writing.md）
 │   │   └── projects/<projectId>/          # visibility = project:<id>（项目级经历、决定与背景，物理隔离不串项目）
-│   ├── notes/                             # 用户手写自由笔记（Mori 不未经确认静默改写）
+│   ├── notes/                             # 用户手写自由笔记（Alcor 不未经确认静默改写）
 │   ├── side_chats/<sideChatId>.md         # 未共享旁聊专属隔离区（绝不合入 global/ 或 projects/，守住 A09/R04/V02）
 │   ├── candidates/<id>.md                 # 单次推断候选暂存（state: candidate；不自动升格为强制规则或全局偏好）
 │   └── skills/<slug>.md                   # 【Phase 3】经重复验证与审阅的可复用技能（trigger_scope + 禁用条件）
@@ -62,7 +62,7 @@ data/assistant/
 ```
 
 > **为何这套 `1C` 架构比“SQLite 声明 + 双向编辑 Wiki”干净一个量级？**
-> - **零双向同步冲突**：磁盘 `.md` 是唯一真源；你在 Obsidian 或 Mac 改完保存，Mori 下次启动/同步只需单向重解析 frontmatter 与正文刷新 SQLite 派生索引，永远不会出现“两份库打架”或“拿正则反解析自由散文回写 SQLite”；
+> - **零双向同步冲突**：磁盘 `.md` 是唯一真源；你在 Obsidian 或 Mac 改完保存，Alcor 下次启动/同步只需单向重解析 frontmatter 与正文刷新 SQLite 派生索引，永远不会出现“两份库打架”或“拿正则反解析自由散文回写 SQLite”；
 > - **严格守住全部 4 类认知边界**：
 >   - **明确约定** → `memory/rules/<id>.md`（`authority: user_explicit`，同步写入，按 `(visibility, scope, key)` 精确解析）；
 >   - **情景与实体状态（Nut75 / 换键盘）** → `memory/wiki/{global|projects/<id>}/entities/<slug>.md`（frontmatter 显式记录 `entityKey / currentStatus / validFrom / validTo`，正文分 `## 当前` 与 `## 历史`，更新时把 Nut75 移入 `## 历史` 并置 `currentStatus: unknown`）；
@@ -167,7 +167,7 @@ evidence:
 - **核心边界**：保留唯一连续主对话与可长期回访旁聊；1 条消息可关联 `0..N` 话题；Topic 只提供**有上限排序加权（`β_max ≤ 0.20`）**与右栏柔和分组，绝不整包灌入历史、绝不激活规则或扩大权限、绝不屏蔽跨话题联想（保留 1–2 个忽略 Topic 的全局多样性槽位）；**右栏可见 ≠ 注入模型**。
 - **分期落地**：
   - **Phase 1（纯后端）**：稳定运行**无 Topic 基线**；
-  - **Phase 1.5（客户端联动 PR）**：补齐 `object_registry`（工作区文件稳定 `file_<id>` 取代 `MoriRecents.swift` 路径主键）、`object_links`（耐久 M:N 引用边）与 `rail_user_prefs`（耐久固定/隐藏）；
+  - **Phase 1.5（客户端联动 PR）**：补齐 `object_registry`（工作区文件稳定 `file_<id>` 取代 `AlcorRecents.swift` 路径主键）、`object_links`（耐久 M:N 引用边）与 `rail_user_prefs`（耐久固定/隐藏）；
   - **Phase 3（Topic 门禁）**：上线可重建 `topics` / `topic_memberships` / `conversation_focus_state`（含 `suspendedStack` 挂起栈 + 2 轮 `pendingSwitchCandidate` 迟滞 + 互异锚点禁合护栏 + 右栏详情/旁聊焦点冻结），**必须通过 3 臂离线回放（无 Topic vs 软 Topic vs Oracle）与 `T01–T04` 对抗集门禁**（中断续接 Recall@K ≥ +8%、跨话题衰减 ≤ 2%、误切 FSR < 5%、右栏 Hit@4 ≥ +15%、前景延迟 ≤ +20ms、Cache 命中零劣化）才默认启用，否则永久保留无 Topic 基线。
 
 ---
@@ -207,8 +207,8 @@ evidence:
 ## 06　Markdown 文件编辑、一致性事务与完整备份遗忘
 
 ### 6.1 Markdown 并发冲突与外部变更规则（`1C` 核心护栏）
-- **写前哈希防覆盖（`R07`）**：读取记录 SHA-256 哈希与版本；内部写前二次核对磁盘哈希，若已被 Obsidian/外部编辑器改动，**完整保留用户外部版本，把 Mori 拟写版本另存为 `<name>.conflict.<ts>.md` 并出诊断提示**，绝不用时间戳强覆；明确声明检查与替换间隙的外部 TOCTOU 边界，强一致走应用内编辑。
-- **单向索引同步 + 防越权提权**：外部编辑 `.md` 经格式、ID 唯一性与归属校验后单向同步进 SQLite `cognitive_index` / `lexical_terms`；对比上次索引元数据，**禁止外部文件靠自行改写 `authority: user_explicit` 或把 `side_chat` 改成 `global` 静默提权/破界**（须在 Mori 内确认）；格式损坏暂停该条投递并保留原文件诊断。
+- **写前哈希防覆盖（`R07`）**：读取记录 SHA-256 哈希与版本；内部写前二次核对磁盘哈希，若已被 Obsidian/外部编辑器改动，**完整保留用户外部版本，把 Alcor 拟写版本另存为 `<name>.conflict.<ts>.md` 并出诊断提示**，绝不用时间戳强覆；明确声明检查与替换间隙的外部 TOCTOU 边界，强一致走应用内编辑。
+- **单向索引同步 + 防越权提权**：外部编辑 `.md` 经格式、ID 唯一性与归属校验后单向同步进 SQLite `cognitive_index` / `lexical_terms`；对比上次索引元数据，**禁止外部文件靠自行改写 `authority: user_explicit` 或把 `side_chat` 改成 `global` 静默提权/破界**（须在 Alcor 内确认）；格式损坏暂停该条投递并保留原文件诊断。
 - **外部删除 ≠ 彻底遗忘**：外部编辑器删除 `.md` 仅标记 `paused_external_delete` 并暂停投递/移除索引，绝不静默写永久 `revocations.jsonl` 墓碑，防止编辑器临时替换或 Obsidian 跨文件剪切误毁历史。
 
 ### 6.2 6 条一致性边界与非阻塞 DB 原则
@@ -247,7 +247,7 @@ evidence:
 - **最小 `delivery_feedback` 契约（`B01`/`B03`）**：记录 `taskId / taskRevision / attemptId / ruleId@version / audience / decision / artifactId@version / verified_followed / user_feedback`；区分入选、送达、产物符合；支持次日精准绑定历史产物 v1；用户沉默记 `unknown`；绝不按使用次数自动删除用户明确约定。
 
 ### 7.3 客户端零破坏兼容桥（`2A`）与 `arch_guard.test.ts` 演进
-- **`/api/memories` 兼容投影**：将 `memory/rules/*.md` 与活跃 `memory/wiki/**/*.md` 投影为现有 `MemoryDTO`（`scope` 序列化为可读字符串如 `"webox / release_note"`、`kind` 兼容映射、`POST /api/memories/:id/correct` 原地更新同 ID 文件新版本而非换新 ID 导致 `MoriLibrary` 折叠或把整页正文拉黑）；
+- **`/api/memories` 兼容投影**：将 `memory/rules/*.md` 与活跃 `memory/wiki/**/*.md` 投影为现有 `MemoryDTO`（`scope` 序列化为可读字符串如 `"webox / release_note"`、`kind` 兼容映射、`POST /api/memories/:id/correct` 原地更新同 ID 文件新版本而非换新 ID 导致 `AlcorLibrary` 折叠或把整页正文拉黑）；
 - **`/api/inbox` 与工作执行兼容投影**：按 §05 将双状态映射回旧 `status` 枚举，确保现有 Mac/iOS 零改动编译与正常显示；
 - **`arch_guard.test.ts` 演进**：按阶段更新显式表白名单（9 张运行态真源表 + 2 类可重建派生索引表）、确立 5 层单向依赖与唯一写源守卫（仅 `markdown_vault.ts` 可写 `memory/**/*.md`，仅 `cognitive_index.ts` 可写派生索引表），Phase 2 切受控依赖白名单。
 
@@ -257,8 +257,8 @@ evidence:
 
 | 阶段 | 本期精确范围 | 核心放行门禁 |
 | :--- | :--- | :--- |
-| **Phase 1A · 少重复交代（纯后端零破坏）** | ① 收进 `Mori_Replay_Cases.jsonl` + 固定五轮基线失败测试；② 按 §1.3 精准取消自然语言敏感度拦截（保密钥/SSRF/旧限制隔离）+ Bark 固定文案；③ 迁移 `002`（独立 `task_revision`、`work_attempts`、`delivery_feedback`、`learning_outbox`、双状态 `approval_state/execution_state`、`cognitive_index`、`lexical_terms`）+ `routes.ts` 旧 DTO 兼容投影；④ `markdown_vault.ts`（`rules/*.md` 5 版快照 + 哈希冲突双份）+ 共享 `resolveConstraints`（含前台候选规则）+ 后台版本化 Brief；⑤ L3 0ms 确定性控制快路径 + `last_presented_task_list_json`；⑥ `tool_spills/` 头尾预览 + `spill_read` ACL | `A01–A09`、`B01`、`B03`、`C01–C03`、`C09`（假追加队列夹具）、`V01`、`V04`、`R01`、`R04–R08`、`R10`、`U01` 全绿；现有 Mac/iOS 零改动编译与回归全绿 |
+| **Phase 1A · 少重复交代（纯后端零破坏）** | ① 收进 `Alcor_Replay_Cases.jsonl` + 固定五轮基线失败测试；② 按 §1.3 精准取消自然语言敏感度拦截（保密钥/SSRF/旧限制隔离）+ Bark 固定文案；③ 迁移 `002`（独立 `task_revision`、`work_attempts`、`delivery_feedback`、`learning_outbox`、双状态 `approval_state/execution_state`、`cognitive_index`、`lexical_terms`）+ `routes.ts` 旧 DTO 兼容投影；④ `markdown_vault.ts`（`rules/*.md` 5 版快照 + 哈希冲突双份）+ 共享 `resolveConstraints`（含前台候选规则）+ 后台版本化 Brief；⑤ L3 0ms 确定性控制快路径 + `last_presented_task_list_json`；⑥ `tool_spills/` 头尾预览 + `spill_read` ACL | `A01–A09`、`B01`、`B03`、`C01–C03`、`C09`（假追加队列夹具）、`V01`、`V04`、`R01`、`R04–R08`、`R10`、`U01` 全绿；现有 Mac/iOS 零改动编译与回归全绿 |
 | **Phase 1B · 接上旧事（纯后端 `1C` LLM Wiki）** | ① 扩展 `markdown_vault.ts` 支持 `wiki/{global,projects}/`、`notes/`、`side_chats/`、`candidates/` + 双时态当前/历史更新；② `learning_worker`（按事件独立状态重试 + 锁定原模型）+ `recovery_watchdog`；③ `cognitive_index.ts` 双源 `lexical_terms` 短词/二元词倒排（取代 `db.ts:519` 全表 JS 扫描）+ FTS5；④ **`3A` 锚定滞后窗口（20→60 纯追加批压缩）** + 边缘线协议修复 + 压缩前静默入队；⑤ T5 遗忘全链路（含 Brief & spill）+ T6 含 `state.json`/`audit.jsonl` 清单备份恢复 | `A10`、`B02`、`B04–B05`、`C04`、`D01–D02`、`D05`、`V02–V03`、`V05`、`R02–R03`、`R09`、`R11–R12`、`U02` 全绿；WeBox + Nut75 两组体验真实复现；10 万条热查/缓存指标达标 |
-| **Phase 1.5 · Mac 客户端体验联动（独立批次）** | Swift `CompanionKit`/`MacApp`：`If-Match` 内容哈希与冲突对比 UI、本地 `NSApplication.isActive` 6 秒通知迟滞、`object_registry`（文件稳定 ID）+ `object_links` + `rail_user_prefs`（耐久固定）、`MoriLibrary` Wiki/规则分栏编辑、`Steer` vs `Follow-Up` 排队胶囊 | 外部编辑冲突对比、重命名不丢固定、零误弹通知实测通过 |
+| **Phase 1.5 · Mac 客户端体验联动（独立批次）** | Swift `CompanionKit`/`MacApp`：`If-Match` 内容哈希与冲突对比 UI、本地 `NSApplication.isActive` 6 秒通知迟滞、`object_registry`（文件稳定 ID）+ `object_links` + `rail_user_prefs`（耐久固定）、`AlcorLibrary` Wiki/规则分栏编辑、`Steer` vs `Follow-Up` 排队胶囊 | 外部编辑冲突对比、重命名不丢固定、零误弹通知实测通过 |
 | **Phase 2 · 引擎替换 + 首个外部执行器** | 独立 PR 换 `pi-ai`（验证 Keychain 拒绝零出网）→ 独立 PR 零 Patch 验证 `pi-agent-core`（`finishTurn` / `Steer` / `Follow-Up` / 步数上限）→ `kernel/process_control.ts` + `codex_executor.ts`（直连 `codex app-server` + Git worktree / APFS 隔离，绝不做脏目录 `/undo`）；确有高频缺材料痛点后再开受限只读 MCP | `C01–C10`、`V06`、`R05–R06`、`R10`、`U04` 在真实适配器与 Mac 真机休眠/断线/进程组残留实测通过 |
 | **Phase 3 · 经验复用、Topic 门禁与克制主动性** | 技能候选影子验证与 `memory/skills/*.md` 晋升；用真实语料跑 **3 臂离线回放** 决定是否默认开启软 `Topic`（`T01–T04`）；克制主动性（`HEARTBEAT_OK` + 专注模式 + 窗口去重）；按真实缺口再评估第二个执行器（ACP）、`sqlite-vec` 4 路 RRF 或按会话观察日志 | `D01–D05`、`T01–T04` 全绿；5 个真实高频场景返工下降且每项增量可独立停用 |

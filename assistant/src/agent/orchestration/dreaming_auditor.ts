@@ -3,6 +3,7 @@ import { causeMetadata } from "./evolution_candidates.ts";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { readAppsDir } from "../core/apps_dir.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
@@ -105,7 +106,7 @@ const ALLOWED_BACKEND_EXACT = new Set(["README.md", "assistant/package.json", "a
 const ALLOWED_CLIENT_PREFIXES = [
   "CompanionKit/",
   "WebBundle/",
-  "MoriApp/",
+  "AlcorApp/",
   "Sources/",
   "Tests/",
   "apps/",
@@ -359,7 +360,7 @@ function computeSpanDurationMs(startedAt: string, endedAt: string | null): numbe
 
 function detectSiblingClientRepo(repoRoot: string | undefined): string | null {
   if (!repoRoot) return null;
-  const envDir = process.env.MORI_APPS_DIR?.trim();
+  const envDir = readAppsDir();
   const candidates = envDir && envDir !== "none"
     ? [path.resolve(envDir)]
     : [path.resolve(repoRoot, "..", "personal-agent-apps")];
