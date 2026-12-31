@@ -14,6 +14,7 @@ import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestra
 import { DeviceNodeHub, type DeviceNodeHubOptions } from "./agent/orchestration/device_node_hub.ts";
 import { DreamingAuditAgent } from "./agent/orchestration/dreaming_auditor.ts";
 import { DreamingService, type DreamGitDiffSummary, type DreamRunResult } from "./agent/orchestration/dreaming_service.ts";
+import { DEFAULT_ACP_HARD_STALL_SEC, DEFAULT_ACP_SOFT_STALL_SEC } from "./agent/orchestration/executors/acp_client.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
 import { AssistantBackupService, ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
@@ -106,10 +107,17 @@ export interface AssistantConfig {
   openaiModel: string; openaiBaseUrl: string; dailyBudgetUsd: number; researchDailyBudgetUsd: number;
   turnBudgetUsd: number; maxOutputTokens: number; maxBackups: number; maxConcurrentSessions: number; backupOnly: boolean;
   maxToolSteps: number; maxWorkerToolSteps: number;
+  acpHardStallSec: number; acpSoftStallSec: number;
 }
 
 const MAX_TOOL_STEPS_CAP = 200;
 const MAX_WORKER_TOOL_STEPS_CAP = 300;
+const MAX_ACP_STALL_SEC = 1800;
+
+function parseAcpStallSec(value: string | undefined, fallback: number): number {
+  const raw = value?.trim();
+  return raw && /^\d+$/.test(raw) ? Math.min(Number(raw), MAX_ACP_STALL_SEC) : fallback;
+}
 
 function posInt(value: string | undefined, fallback: number, cap: number): number {
   const n = Number(value);
@@ -143,8 +151,14 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
     else if (a === "--backup-only") backupOnly = true;
   }
 
+  const acpHardStallSec = parseAcpStallSec(env.ASSISTANT_ACP_HARD_STALL_SEC, DEFAULT_ACP_HARD_STALL_SEC);
+  const halfHardStallSec = Math.floor(acpHardStallSec / 2);
+  let acpSoftStallSec = parseAcpStallSec(env.ASSISTANT_ACP_SOFT_STALL_SEC, Math.min(DEFAULT_ACP_SOFT_STALL_SEC, halfHardStallSec));
+  if (acpHardStallSec > 0 && acpSoftStallSec >= acpHardStallSec) acpSoftStallSec = halfHardStallSec;
+
   return {
     dataDir, migrationsDir: path.join(assistantRoot, "migrations"), host, port, providerMode,
+    acpHardStallSec, acpSoftStallSec,
     openaiModel: env.OPENAI_MODEL ?? "gpt-4.1",
     openaiBaseUrl: (env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, ""),
     dailyBudgetUsd: posNum(env.ASSISTANT_DAILY_BUDGET_USD, Number.POSITIVE_INFINITY),
@@ -853,11 +867,14 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   });
 
   const worktreesBaseDir = overrides.acpConfig?.worktreesBaseDir ?? path.join(config.dataDir, "worktrees");
+  const hasHardStallOverride = overrides.acpConfig?.hardStallMs !== undefined || overrides.acpConfig?.hardStallSec !== undefined;
   const acpExecutor = new AcpExecutor(
     {
       defaultCwd: workspace.workspaceDir,
       worktreesBaseDir,
       env,
+      hardStallSec: config.acpHardStallSec,
+      softStallSec: hasHardStallOverride ? undefined : config.acpSoftStallSec,
       ...overrides.acpConfig,
     },
     {

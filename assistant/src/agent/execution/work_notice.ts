@@ -77,7 +77,9 @@ export function buildWorkNotice(code: string, actionKind?: WorkActionKind, devic
     case "exhausted_steps": return notice("已达到本轮操作步数上限，进度已保存，可恢复继续。", "resume");
     case "output_truncated": return notice("输出达到长度上限，任务已暂停，可恢复继续。", "resume");
     case "browser_handoff": return notice("浏览器已交由用户接管，处理后可恢复任务。", "resume");
-    case "acp_idle_stall": case "acp_execution_timeout": case "execution_timeout": case "timeout":
+    case "acp_idle_stall":
+      return notice("外部代理长时间无输出（可能正在生成大文件或上游卡顿），已暂停并保留进度，可直接恢复。", "resume");
+    case "acp_execution_timeout": case "execution_timeout": case "timeout":
       return notice("任务执行超时，请先核对已完成的操作。");
     case "unknown": return notice("操作结果未知，请先核实外部结果，避免重复执行。", "review");
     case "no_change": return notice("本次执行未产生有效改动，请核对任务。", "review");
@@ -101,6 +103,7 @@ export function sanitizePauseSummary(text?: string): string {
   if (/权限.*(?:拒绝|拦截)/s.test(raw)) return buildWorkNotice("permission_denied").summary;
   if (/结果未知|核实外部结果/.test(raw)) return buildWorkNotice("unknown").summary;
   if (/后端进程重启|进程重启/.test(raw)) return buildWorkNotice("process_restart").summary;
+  if (/acp_idle_stall|连续.*无响应|长时间无输出/i.test(raw)) return buildWorkNotice("acp_idle_stall").summary;
   if (/超时|timed out/i.test(raw)) return buildWorkNotice("execution_timeout").summary;
   return buildWorkNotice("needs_human").summary;
 }

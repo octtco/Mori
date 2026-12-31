@@ -125,6 +125,20 @@ test("legacy pending delivery never echoes technical text", async () => {
   expect(msg.metadata.workerDigest).toMatchObject({ pauseReason: msg.content });
 });
 
+test("ACP idle stalls are resumable and take precedence over timeout wording in legacy summaries", () => {
+  const stall = buildWorkNotice("acp_idle_stall");
+  expect(stall).toMatchObject({
+    summary: "外部代理长时间无输出（可能正在生成大文件或上游卡顿），已暂停并保留进度，可直接恢复。",
+    nextAction: "resume",
+  });
+  const timeout = buildWorkNotice("acp_execution_timeout");
+  expect(timeout).toMatchObject({ summary: "任务执行超时，请先核对已完成的操作。", nextAction: "open_work" });
+  expect(sanitizePauseSummary("acp_idle_stall")).toBe(stall.summary);
+  expect(sanitizePauseSummary("连续 180 秒无响应，已超时")).toBe(stall.summary);
+  expect(sanitizePauseSummary(stall.summary)).toBe(stall.summary);
+  expect(sanitizePauseSummary("session/prompt timed out")).toBe(timeout.summary);
+});
+
 test("classification respects quoted argv and summaries use fixed, safe copy", () => {
   expect(classifyWorkAction("git commit -m '&& git push'")).toBe("git_commit");
   expect(classifyWorkAction("git -C /repo push")).toBe("git_push");
@@ -133,7 +147,7 @@ test("classification respects quoted argv and summaries use fixed, safe copy", (
   expect(classifyWorkAction("ls", "execute")).toBe("command");
   expect(sanitizePauseSummary("Error:\n" + python)).not.toMatch(/python|\.env|\n/);
   for (const code of ["approval_required", "approval_expired", "permission_denied", "scope_violation",
-    "isolation_unavailable", "device_offline", "background_paused", "exhausted_steps", "acp_execution_timeout", "unknown", "no_change", "failed"]) {
+    "isolation_unavailable", "device_offline", "background_paused", "exhausted_steps", "acp_idle_stall", "acp_execution_timeout", "unknown", "no_change", "failed"]) {
     const notice = buildWorkNotice(code, "git_commit_push");
     expect(notice.summary).not.toMatch(/[\r\n`/]|[a-z]/i);
     expect([...notice.summary].length).toBeLessThanOrEqual(48);

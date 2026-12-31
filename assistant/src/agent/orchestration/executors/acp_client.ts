@@ -2,6 +2,11 @@ import type { ChildProcess } from "node:child_process";
 import { buildSanitizedChildEnv, spawnManagedProcess, terminateProcessGroup } from "../../../kernel/process_control.ts";
 import type { AcpRawFrameEvent } from "../../observability/acp_frame_recorder.ts";
 
+export const DEFAULT_ACP_HARD_STALL_SEC = 420;
+export const DEFAULT_ACP_SOFT_STALL_SEC = 180;
+export const DEFAULT_ACP_HARD_STALL_MS = DEFAULT_ACP_HARD_STALL_SEC * 1000;
+export const DEFAULT_ACP_SOFT_STALL_MS = DEFAULT_ACP_SOFT_STALL_SEC * 1000;
+
 export interface AcpMcpServerConfig {
   name: string;
   command: string;
@@ -109,9 +114,9 @@ export interface AcpPromptResult {
 
 export interface AcpPromptOptions {
   timeoutMs?: number;
-  /** Soft idle stall warning threshold in ms (default 90_000; <= 0 disables soft warning). */
+  /** Soft idle warning in ms (defaults to DEFAULT_ACP_SOFT_STALL_MS capped at half the hard limit; <= 0 disables). */
   softStallMs?: number;
-  /** Hard idle stall abort threshold in ms (default 180_000; <= 0 disables hard stall abort). */
+  /** Hard idle abort in ms (defaults to DEFAULT_ACP_HARD_STALL_MS; <= 0 disables). */
   hardStallMs?: number;
   /** Invoked once per idle streak when softStallMs elapses without activity while not paused. */
   onSoftStall?: (info: { sessionId: string; idleMs: number }) => void;
@@ -555,10 +560,9 @@ export class AcpStdioClient {
   ): Promise<AcpPromptResult> {
     if (!this.isAlive()) return Promise.reject(new Error("ACP client is not alive for session/prompt."));
     const timeoutMs = options.timeoutMs ?? 900_000;
-    const hardStallMs = options.hardStallMs !== undefined ? options.hardStallMs : 180_000;
-    const softStallMs = options.softStallMs !== undefined
-      ? options.softStallMs
-      : (hardStallMs > 0 ? Math.min(90_000, Math.floor(hardStallMs / 2)) : 0);
+    const hardStallMs = options.hardStallMs ?? DEFAULT_ACP_HARD_STALL_MS;
+    const softStallMs = options.softStallMs
+      ?? (hardStallMs > 0 ? Math.min(DEFAULT_ACP_SOFT_STALL_MS, Math.floor(hardStallMs / 2)) : 0);
 
     const id = this.nextId++;
     const key = String(id);

@@ -11,6 +11,7 @@ import type { ExternalExecutorUsage, TaskExecutionRequest, TaskExecutionResult, 
 import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import {
   AcpPromptStallError, AcpPromptTimeoutError, AcpRpcError, AcpStdioClient,
+  DEFAULT_ACP_HARD_STALL_MS, DEFAULT_ACP_SOFT_STALL_MS,
   type AcpMcpServerConfig, type AcpPermissionOption, type AcpPermissionRequest,
   type AcpPermissionResponse, type AcpSessionNewResult, type AcpSessionUpdateEvent, type AcpSessionUpdatePayload, type AcpToolCallInfo,
   type AcpUsageMetrics,
@@ -61,7 +62,7 @@ export interface AcpExecutorConfig {
   sandbox?: boolean;
   worktreeIsolation?: boolean;
   timeoutSec?: number;
-  /** Two-tier ACP idle stall thresholds (seconds or ms overrides; default 90s soft / 180s hard). */
+  /** Two-tier ACP idle stall thresholds (seconds or ms overrides; default 180s soft / 420s hard). */
   softStallSec?: number;
   hardStallSec?: number;
   softStallMs?: number;
@@ -2262,14 +2263,12 @@ export class AcpExecutor implements TaskExecutor {
     });
 
     const timeoutMs = Math.max(30, agentConfig.timeoutSec) * 1000;
-    const hardStallMs = this.config.hardStallMs !== undefined
-      ? this.config.hardStallMs
-      : (this.config.hardStallSec !== undefined ? this.config.hardStallSec * 1000 : 180_000);
-    const softStallMs = this.config.softStallMs !== undefined
-      ? this.config.softStallMs
-      : (this.config.softStallSec !== undefined
-          ? this.config.softStallSec * 1000
-          : (hardStallMs > 0 ? Math.min(90_000, Math.floor(hardStallMs / 2)) : 0));
+    const { hardStallSec, softStallSec } = this.config;
+    const hardStallMs = this.config.hardStallMs
+      ?? (hardStallSec !== undefined ? hardStallSec * 1000 : DEFAULT_ACP_HARD_STALL_MS);
+    const defaultSoftStallMs = hardStallMs > 0 ? Math.min(DEFAULT_ACP_SOFT_STALL_MS, Math.floor(hardStallMs / 2)) : 0;
+    const softStallMs = this.config.softStallMs
+      ?? (softStallSec !== undefined ? softStallSec * 1000 : defaultSoftStallMs);
     let promptError: string | undefined;
     let stack: string | undefined;
     let promptErrorCode: string | null = null;

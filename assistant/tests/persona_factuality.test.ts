@@ -202,6 +202,7 @@ describe("Identity Factuality Regression & Companion/Worker Split", () => {
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
     const ledger = new SideEffectLedger(db);
     const identity = new IdentityStore(db, ledger);
+    expect(identity.read("AGENTS.md")).toContain("生成大型前端样机或超长文件时，优先按模块拆分文件或分步写入");
     const customAgents = "# ACP 专用契约\n- 改动后必须跑 bun run verify\n";
     const proposal = identity.propose("AGENTS.md", customAgents, db.getOrCreatePrimaryBotSession().id, "配置 ACP 契约");
     identity.resolveProposal(proposal.id, "approved");

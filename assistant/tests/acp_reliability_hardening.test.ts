@@ -17,7 +17,7 @@ import { newSpanId, newTraceId, runWithTraceContext } from "../src/agent/observa
 import { TraceStore } from "../src/agent/observability/trace_store.ts";
 import { AcpCapabilityStore } from "../src/agent/orchestration/acp_capability_store.ts";
 import type { DeviceNodeHub } from "../src/agent/orchestration/device_node_hub.ts";
-import { AcpExecutor, normalizeAcpDiffPath, type AcpTaskExecutionResult } from "../src/agent/orchestration/executors/acp_executor.ts";
+import { AcpExecutor, normalizeAcpDiffPath, type AcpExecutorConfig, type AcpTaskExecutionResult } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { COMPANION_GROUNDING_PROTOCOL } from "../src/agent/identity/kernel_prompt.ts";
 import {
   clearAcpProbeCache,
@@ -40,9 +40,10 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function makeTestApp(tmpDir: string) {
+function makeTestApp(tmpDir: string, acpConfig?: AcpExecutorConfig) {
   const cfg = loadConfig(["--data-dir", tmpDir, "--port", "0", "--provider", "mock"], {});
   return bootstrapAssistant(cfg, {
+    acpConfig,
     secretStore: new LocalFileSecretStore(tmpDir),
     disableHttpServer: true,
     disableBackgroundTimers: true,
@@ -336,6 +337,45 @@ rl.on("line", async (raw) => {
 }
 
 describe("ACP Reliability, Async Probing, Health Routing, Live Progress & Scope Guard Hardening", () => {
+  test("loadConfig defaults, caps and orders ACP idle thresholds in seconds", () => {
+    const thresholds = (hard?: string, soft?: string) => {
+      const config = loadConfig([], { ASSISTANT_ACP_HARD_STALL_SEC: hard, ASSISTANT_ACP_SOFT_STALL_SEC: soft });
+      return [config.acpHardStallSec, config.acpSoftStallSec];
+    };
+    expect(thresholds()).toEqual([420, 180]);
+    expect(thresholds("600", "400")).toEqual([600, 400]);
+    expect(thresholds("121")).toEqual([121, 60]);
+    expect(thresholds("0")).toEqual([0, 0]);
+    expect(thresholds("0", "45")).toEqual([0, 45]);
+    expect(thresholds("120", "0")).toEqual([120, 0]);
+    expect(thresholds("1801")).toEqual([1800, 180]);
+    expect(thresholds("0", "1801")).toEqual([0, 1800]);
+    expect(thresholds("601", "601")).toEqual([601, 300]);
+    expect(thresholds("121", "122")).toEqual([121, 60]);
+    for (const invalid of ["", "  ", "-1", "1.5", "NaN", "30s"]) {
+      expect(thresholds(invalid, invalid)).toEqual([420, 180]);
+      expect(thresholds("121", invalid)).toEqual([121, 60]);
+    }
+  });
+
+  test("bootstrap derives a soft warning from a hard-only ACP stall override", async () => {
+    const tmpDir = makeTempDir("mori-acp-hard-only-");
+    const app = makeTestApp(tmpDir, { hardStallMs: 200 });
+    try {
+      app.acpExecutor.updateConfig({ agentId: "agy", binaryPath: createHardeningMockAcpBinary(tmpDir), worktreeIsolation: false });
+      let warned = false;
+      const result = await app.acpExecutor.execute({
+        workSession: app.db.createSession({ kind: "work", title: "hard-only" }),
+        prompt: "[STALL_SILENT]", dataClass: "personal", cwd: tmpDir,
+        onProgress: ({ stepState }) => { if (stepState?.startsWith("stalled:")) warned = true; },
+      });
+      expect({ warned, stopReason: result.stopReason }).toEqual({ warned: true, stopReason: "acp_idle_stall" });
+    } finally {
+      await app.shutdownGracefully();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   test("1. Two-tier stall watchdog fires soft warning then hard acp_idle_stall, PAUSES during pendingPermissions, and settles unanswered permissions on explicit expiresAt timer", async () => {
     const tmpDir = makeTempDir("mori-acp-watchdog-");
     const db = new KernelDatabase({ dataDir: tmpDir, migrationsDir });
