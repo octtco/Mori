@@ -6,6 +6,8 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type SideEffectLedger, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord } from "../../types.ts";
+import { newFilePatch, proposalDiff, safeWorktreeFile, type SelfEvolutionDiffSnapshot } from "./evolution_diff.ts";
+export type { SelfEvolutionDiffFile, SelfEvolutionDiffSnapshot } from "./evolution_diff.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import {
   evaluateStructuredReview,
@@ -340,6 +342,11 @@ export class SelfEvolutionService {
     return found ? cloneProposal(found) : null;
   }
 
+  public getProposalDiff(proposalId: string): SelfEvolutionDiffSnapshot | null {
+    const proposal = this.proposals.get(proposalId);
+    return proposal ? proposalDiff(proposal, this.evolutionDir, this.repoRoot, this.readDynamicSecrets()) : null;
+  }
+
   public assignAgents(proposalId: string, agents: { implementerAgentId: string; reviewerAgentId: string }): SelfEvolutionProposal {
     const proposal = this.requireProposal(proposalId);
     if (proposal.status !== "draft") {
@@ -658,38 +665,30 @@ export class SelfEvolutionService {
 
       const untracked = parseNulSeparatedPaths(untrackedRes.stdout);
       const trackedChanged = parseNulSeparatedPaths(diffFilesRes.stdout);
-      const safeTracked = trackedChanged.filter((f) => validateEvolutionPatchPaths([f]).allowed);
-      const safeUntracked = untracked.filter(
-        (f) => validateEvolutionPatchPaths([f]).allowed && inspectWorktreeSymlinkViolations(worktreePath, [f]).length === 0,
-      );
+      const safe = (file: string) => safeWorktreeFile(worktreePath, file);
+      const safeTracked = trackedChanged.filter(safe);
+      const safeUntracked = untracked.filter(safe);
       if (safeTracked.length === 0 && safeUntracked.length === 0) return null;
 
+      let omitted = safeTracked.length !== trackedChanged.length || safeUntracked.length !== untracked.length;
       const sections: string[] = [];
       if (safeTracked.length > 0) {
-        const diffRes = runGitText(worktreePath, ["diff", "--no-ext-diff", "--binary", baseCommitSha, "--", ...safeTracked]);
-        if (diffRes.ok && diffRes.stdout.trim()) {
-          sections.push(diffRes.stdout);
-        }
+        const diffRes = runGitText(worktreePath, [
+          "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--binary", baseCommitSha, "--", ...safeTracked,
+        ]);
+        if (diffRes.ok && diffRes.stdout.trim()) sections.push(diffRes.stdout);
+        else omitted = true;
       }
       for (const relPath of safeUntracked) {
-        const absPath = path.resolve(worktreePath, relPath);
-        if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) continue;
-        const raw = fs.readFileSync(absPath, "utf8");
-        const lines = raw.split("\n");
-        const body = lines.map((l) => `+${l}`).join("\n");
-        sections.push([
-          `diff --git a/${relPath} b/${relPath}`,
-          "new file mode 100644",
-          "--- /dev/null",
-          `+++ b/${relPath}`,
-          `@@ -0,0 +1,${lines.length} @@`,
-          body,
-        ].join("\n"));
+        const patch = newFilePatch(worktreePath, relPath);
+        if (patch) sections.push(patch);
+        else omitted = true;
       }
       if (sections.length === 0) return null;
 
       const dynamicSecrets = this.readDynamicSecrets();
-      const rawPatch = sections.join("\n\n");
+      // Git ignores the preamble, while the preview flags non-diff sections as incomplete.
+      const rawPatch = (omitted ? "# Some files were omitted.\n" : "") + sections.join("");
       const redacted = redactSecretString(rawPatch, dynamicSecrets).value;
       const bounded = truncateBoundedOutput(redacted, 512 * 1024);
 

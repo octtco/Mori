@@ -275,6 +275,13 @@ export const evolutionRoutes = [
     return json({ proposal: deps.selfEvolution.rejectProposal(id, typeof b.reason === "string" ? b.reason : undefined) });
   }),
 
+  route("GET", "/api/evolution/proposals/:id/diff", (_ctx, deps, params) => {
+    if (!deps.selfEvolution) return err("Self-evolution service unavailable.", 503);
+    const diff = deps.selfEvolution.getProposalDiff(decodeURIComponent(params.id));
+    if (!diff) return err("Self-evolution proposal not found.", 404);
+    return json({ diff }, 200, { "Cache-Control": "private, no-store", Vary: "Authorization" });
+  }),
+
   route("GET", "/api/evolution/proposals/:id", (_ctx, deps, params) => {
     if (!deps.selfEvolution) return err("Self-evolution service unavailable.", 503);
     const id = decodeURIComponent(params.id);

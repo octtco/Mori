@@ -15,6 +15,7 @@
 | [D007](./D007-acp-resilience-and-elicitation.md) | `policy/acp_registry.ts`, `orchestration/executors/acp_*.ts`, `execution/execution_boundary.ts` | 注册表声明式 ACP 弹性开关 + 表单提问降级 `decline` + MCP 破坏性注解硬拦 | `-32601` 炸断整轮、副作用重放、破坏性 MCP 误放行 |
 | [D008](./D008-ui-table-sugar-unified-siu.md) | `cards/siu/{ui_table_sugar,inline-cards}.ts`, `cards/siu/prompt/guide.ts` | `ui` 表格简写单围栏编译进 SIU `<card>` + 无损回退原表 + 零静态提示词膨胀 | 双引擎分裂、后续交互卡 `range` 偏移、Prompt Cache 膨胀 |
 | [D009](./D009-work-live-progress-and-identity.md) | `execution/work_{contracts,sessions}.ts`, `executors/acp_executor.ts`, `server/routes/work.ts` | 内置/ACP 后台任务统一上报实时代理进度 + `/api/work` 内存快照 + 先扫后截脱敏 | 后台盲等、WS 序号反序、重连丢进度、跨分片密钥泄漏 |
+| [D010](./D010-evolution-readonly-diff-binding.md) | `orchestration/evolution_diff.ts`, `self_evolution_service.ts`, `routes/evolution.ts` | 自进化只读 Diff 接口锁定已验证提交 + 硬链接/引号路径/二进制与先脱敏围栏 | 所审非所合、恢复补丁禁区/二进制绕过、本地路径无法审查 |
 
 ## 怎么记（保持轻量）
 
