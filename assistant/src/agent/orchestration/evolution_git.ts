@@ -42,8 +42,13 @@ const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
 // --- Git & Worktree Inspection Helpers ---
 
-export function runGitText(cwd: string, args: string[], extraEnv?: Record<string, string>) {
-  const res = spawnSync("git", args, { cwd, env: extraEnv ? { ...process.env, ...extraEnv } : process.env, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER });
+export function runGitText(
+  cwd: string, args: string[], extraEnv?: Record<string, string>, options?: { maxBuffer?: number; timeoutMs?: number },
+) {
+  const res = spawnSync("git", args, {
+    cwd, env: extraEnv ? { ...process.env, ...extraEnv } : process.env, encoding: "utf8",
+    maxBuffer: options?.maxBuffer ?? GIT_MAX_BUFFER, timeout: options?.timeoutMs,
+  });
   const exitCode = typeof res.status === "number" ? res.status : null;
   const signal = res.signal ?? null;
   const spawnError = res.error ? res.error.message : null;

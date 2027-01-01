@@ -11,6 +11,7 @@ import { TraceQueryService } from "../src/agent/observability/trace_queries.ts";
 import { TraceStore } from "../src/agent/observability/trace_store.ts";
 import { AcpCapabilityStore } from "../src/agent/orchestration/acp_capability_store.ts";
 import { DreamingService } from "../src/agent/orchestration/dreaming_service.ts";
+import { handleApiRequest } from "../src/agent/server/routes.ts";
 import { AcpExecutor } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "../src/agent/orchestration/executors/executor_router.ts";
 import {
@@ -173,6 +174,96 @@ function seedSideChat(db: KernelDatabase, parentSessionId: string, topic: string
 }
 
 describe("Phase 2A — DreamingService (Offline Consolidation, No-Op Gating & Tail Notices)", () => {
+  test("async manual route acknowledges immediately, exposes progress and never queues a second forced run", async () => {
+    const h = createHarness();
+    const gate = Promise.withResolvers<void>();
+    try {
+      let runs = 0;
+      h.acpCapabilityStore.refreshStatusesAsync = async () => {
+        runs++;
+        await gate.promise;
+        return h.acpCapabilityStore.getRosterSnapshot();
+      };
+      const dreamingService = new DreamingService({ ...h, repoRoot: h.dataDir });
+      const request = (body?: object) => {
+        const url = new URL("http://localhost/api/dreaming/" + (body ? "run" : "status"));
+        const req = new Request(url, body && { method: "POST", body: JSON.stringify(body) });
+        return handleApiRequest(req, url, { dreamingService } as Parameters<typeof handleApiRequest>[2]);
+      };
+      const invalid = await request({ async: "true" });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toEqual({ error: "`async` must be a boolean." });
+      const body = { force: true, async: true };
+      const first = await request(body);
+      expect(first.status).toBe(202);
+      expect(await first.json()).toMatchObject({ started: true, alreadyRunning: false, status: { inFlight: true } });
+      expect(await (await request()).json()).toMatchObject({ inFlight: true });
+      const second = await request(body);
+      expect(second.status).toBe(202);
+      expect(await second.json()).toMatchObject({ started: false, alreadyRunning: true, status: { inFlight: true } });
+      const joined = dreamingService.runDream();
+      gate.resolve();
+      expect((await joined).ran).toBe(true);
+      expect(await (await request()).json()).toMatchObject({ inFlight: false });
+      expect(runs).toBe(1);
+      expect(dreamingService.listReports()).toHaveLength(1);
+      const sync = await request({ async: false });
+      expect(sync.status).toBe(200);
+      expect(await sync.json()).toMatchObject({ ran: false, skippedReason: "cooldown" });
+    } finally {
+      gate.resolve();
+      h.cleanup();
+    }
+  });
+
+  test("concurrent forced waiters serialize behind an async run and keep the slot occupied", async () => {
+    const h = createHarness();
+    const service = new DreamingService({ ...h, repoRoot: h.dataDir });
+    const runs = Array.from({ length: 3 }, () => ({
+      started: Promise.withResolvers<void>(), finish: Promise.withResolvers<void>(),
+    }));
+    let count = 0, active = 0, peak = 0;
+    service["executeDreamRun"] = async () => {
+      const run = runs[count++]!;
+      peak = Math.max(peak, ++active);
+      run.started.resolve();
+      await run.finish.promise;
+      active--;
+      return { ran: true };
+    };
+    try {
+      expect(service.startDreamAsync({ force: true }).started).toBe(true);
+      const first = service.runDream({ force: true });
+      const second = service.runDream({ force: true });
+      runs[0]!.finish.resolve();
+      for (const run of runs.slice(1)) {
+        await run.started.promise;
+        expect(service.getStatus().inFlight).toBe(true);
+        expect(service.startDreamAsync({ force: true })).toMatchObject({ started: false, alreadyRunning: true });
+        run.finish.resolve();
+      }
+      await Promise.all([first, second]);
+      expect(peak).toBe(1);
+      expect(count).toBe(3);
+      expect(service.getStatus().inFlight).toBe(false);
+    } finally {
+      for (const run of runs) run.finish.resolve();
+      h.cleanup();
+    }
+  });
+
+  test("detached rejection releases the dreaming slot without an unhandled rejection", async () => {
+    const h = createHarness();
+    try {
+      const service = new DreamingService({ ...h, now: () => { throw new Error("clock failed"); } });
+      expect(service.startDreamAsync({ force: true }).status.inFlight).toBe(true);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(service.getStatus().inFlight).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("enforces cooldown, unchanged_fingerprint zero-write gating, pause flags, and manual force bypass", async () => {
     const h = createHarness();
     try {

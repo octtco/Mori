@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi";
 import fs from "node:fs";
 import path from "node:path";
 import { redactSecretString } from "../observability/redaction.ts";
@@ -30,7 +31,12 @@ export interface SelfEvolutionDiffSnapshot {
 
 const recoveryLimit = 512 * 1024;
 const untrackedLimit = 256 * 1024;
+const maxUntrackedFiles = 64;
+const maxUntrackedTotalBytes = 2 * 1024 * 1024;
+const liveScanBudgetMs = 4_000;
+const maxDiffFiles = 100;
 const rawLimit = 16 * 1024 * 1024;
+const gitLimits = { maxBuffer: rawLimit, timeoutMs: 5_000 };
 const gitEnv = { GIT_LITERAL_PATHSPECS: "1", GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" };
 
 function allowed(file: string): boolean {
@@ -43,15 +49,67 @@ function inside(root: string, file: string): boolean {
     && fs.realpathSync(file).startsWith(fs.realpathSync(root) + path.sep);
 }
 
-function readText(file: string, limit: number, allowPrefix = false) {
-  if (!fs.lstatSync(file).isFile()) return null;
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+function loadOpenat() {
+  try {
+    return dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
+      openat: { args: [FFIType.i32, FFIType.cstring, FFIType.i32], returns: FFIType.i32 },
+    });
+  } catch {
+    return null;
+  }
+}
+
+let libc: ReturnType<typeof loadOpenat> | undefined;
+const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC } = fs.constants as
+  typeof fs.constants & { O_CLOEXEC?: number };
+const fileFlags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (O_CLOEXEC ?? 0);
+const directoryFlags = fileFlags | O_DIRECTORY;
+
+function openConfinedFile(root: string, relPath: string): number | null {
+  const segments = relPath.split("/");
+  if (relPath.includes("\0") || relPath.includes("\\")
+    || segments.some(seg => !seg || seg === "." || seg === "..")) return null;
+  if (libc === undefined) libc = loadOpenat();
+  if (!libc) return null;
+  const { openat } = libc.symbols;
+  return readArtifact(() => {
+    const expected = fs.lstatSync(root);
+    if (!expected.isDirectory()) return null;
+    let dirFd = fs.openSync(fs.realpathSync(root), directoryFlags);
+    try {
+      const opened = fs.fstatSync(dirFd);
+      if (opened.dev !== expected.dev || opened.ino !== expected.ino) return null;
+      // Resolve one component per syscall so O_NOFOLLOW applies at every level.
+      for (const seg of segments.slice(0, -1)) {
+        const next = openat(dirFd, Buffer.from(seg + "\0"), directoryFlags);
+        if (next < 0) return null;
+        const previous = dirFd;
+        dirFd = next;
+        fs.closeSync(previous);
+      }
+      const leaf = segments.at(-1)!;
+      const fd = openat(dirFd, Buffer.from(leaf + "\0"), fileFlags);
+      return fd < 0 ? null : fd;
+    } finally {
+      fs.closeSync(dirFd);
+    }
+  });
+}
+
+function readText(root: string, relPath: string, limit: number, allowPrefix = false, budget?: { remaining: number }) {
+  const fd = openConfinedFile(root, relPath);
+  if (fd === null) return null;
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || (!allowPrefix && stat.size > limit)) return null;
+    if (budget && stat.size > budget.remaining) {
+      budget.remaining = 0;
+      return null;
+    }
     const bytes = Buffer.alloc(Math.min(stat.size, limit));
     const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
-    if (size !== bytes.length || bytes.includes(0)) return null;
+    if (budget) budget.remaining -= size; // Binary files also consume the read budget.
+    if (fs.fstatSync(fd).nlink !== 1 || size !== bytes.length || bytes.includes(0)) return null;
     return { raw: bytes.toString("utf8"), truncated: stat.size > limit };
   } finally {
     fs.closeSync(fd);
@@ -63,8 +121,8 @@ function gitDiff(root: string, revision: string, files?: string[]) {
   const result = runGitText(root, [
     "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
     "--src-prefix=a/", "--dst-prefix=b/", revision, "--", ...(files ?? []),
-  ], gitEnv);
-  return result.ok && result.stdout.length <= rawLimit ? result.stdout : null;
+  ], gitEnv, gitLimits);
+  return result.ok && Buffer.byteLength(result.stdout) <= rawLimit ? result.stdout : null;
 }
 
 export function safeWorktreeFile(root: string, file: string): boolean {
@@ -73,8 +131,8 @@ export function safeWorktreeFile(root: string, file: string): boolean {
   return !stat || (stat.isFile() && stat.nlink === 1); // Tracked deletions have no inode.
 }
 
-export function newFilePatch(root: string, file: string, limit = Infinity): string | null {
-  const text = readText(path.join(root, file), limit);
+export function newFilePatch(root: string, file: string, limit = Infinity, budget?: { remaining: number }): string | null {
+  const text = readText(root, file, limit, false, budget);
   if (!text) return null;
   const { raw } = text;
   const quote = (name: string) => name.includes('"') ? JSON.stringify(name) : name;
@@ -91,11 +149,11 @@ function livePatch(proposal: SelfEvolutionProposal, evolutionDir: string) {
   if (!root || !base || !GIT_SHA_RE.test(base) || !fs.existsSync(root)) return null;
   const managed = path.join(evolutionDir, "worktrees");
   if (path.resolve(root) !== path.resolve(managed, proposal.id) || !inside(evolutionDir, root)
-    || !inside(managed, root) || fs.lstatSync(root).isSymbolicLink()) return null;
-  const tracked = runGitText(root, ["diff", "-z", "--name-only", "--no-renames", base], gitEnv);
-  const others = runGitText(root, ["ls-files", "-z", "--others", "--exclude-standard"], gitEnv);
-  if (!tracked.ok || !others.ok) return null;
-  let truncated = false;
+    || !inside(managed, root) || fs.lstatSync(managed).isSymbolicLink() || fs.lstatSync(root).isSymbolicLink()) return null;
+  const tracked = runGitText(root, ["diff", "-z", "--name-only", "--no-renames", base], gitEnv, gitLimits);
+  if (!tracked.ok) return null;
+  const others = runGitText(root, ["ls-files", "-z", "--others", "--exclude-standard"], gitEnv, gitLimits);
+  let truncated = !others.ok;
   const safe = (file: string) => {
     const ok = safeWorktreeFile(root, file);
     if (!ok) truncated = true;
@@ -104,29 +162,44 @@ function livePatch(proposal: SelfEvolutionProposal, evolutionDir: string) {
   const diff = gitDiff(root, base, parseNulSeparatedPaths(tracked.stdout).filter(safe));
   if (diff === null) return null;
   let raw = diff;
-  for (const file of parseNulSeparatedPaths(others.stdout).filter(safe)) {
-    const patch = newFilePatch(root, file, untrackedLimit);
+  let rawBytes = Buffer.byteLength(diff);
+  const budget = { remaining: maxUntrackedTotalBytes };
+  const deadline = performance.now() + liveScanBudgetMs;
+  const paths = others.ok ? others.stdout.split("\0", maxUntrackedFiles + 1) : [];
+  for (const [index, file] of paths.entries()) {
+    if (!file) continue;
+    if (index >= maxUntrackedFiles || budget.remaining === 0 || performance.now() >= deadline) {
+      truncated = true;
+      break;
+    }
+    if (!safe(file)) continue;
+    const patch = newFilePatch(root, file, untrackedLimit, budget);
     if (!patch) {
       truncated = true;
       continue;
     }
+    rawBytes += Buffer.byteLength(patch);
+    if (rawBytes > rawLimit || performance.now() >= deadline) {
+      truncated = true;
+      break;
+    }
     raw += patch;
-    if (raw.length > rawLimit) return null;
   }
-  const head = runGitText(root, ["rev-parse", "--verify", "HEAD"], gitEnv);
+  const head = runGitText(root, ["rev-parse", "--verify", "HEAD"], gitEnv, gitLimits);
   return { raw, truncated, head: head.ok ? head.stdout.trim() : proposal.headSha };
 }
 
 function recoveryPatch(proposal: SelfEvolutionProposal, evolutionDir: string) {
   const file = proposal.recoveryPatchPath || path.join(evolutionDir, proposal.id, "recovery.patch");
-  if (!fs.existsSync(file) || !inside(evolutionDir, file)) return null;
-  return readText(file, recoveryLimit, true);
+  const rel = path.relative(path.resolve(evolutionDir), path.resolve(file));
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return readText(evolutionDir, rel, recoveryLimit, true);
 }
 
 function commitPatch(root: string, base: string | null, head: string | null, files?: string[]) {
   if (!base || !head || files?.length === 0) return null;
   for (const sha of [base, head]) {
-    if (!GIT_SHA_RE.test(sha) || !runGitText(root, ["cat-file", "-e", sha + "^{commit}"], gitEnv).ok) return null;
+    if (!GIT_SHA_RE.test(sha) || !runGitText(root, ["cat-file", "-e", sha + "^{commit}"], gitEnv, gitLimits).ok) return null;
   }
   const raw = gitDiff(root, base + ".." + head, files);
   return raw === null ? null : { raw, base, head };
@@ -210,6 +283,10 @@ function parsePatch(snapshot: SelfEvolutionDiffSnapshot, patch: string, secrets:
   const sections = patch.split(/(?=^diff --git\b)/m);
   for (const [index, section] of sections.entries()) {
     if (!section) continue;
+    if (snapshot.files.length >= maxDiffFiles) {
+      snapshot.truncated = true;
+      break;
+    }
     const lines = section.split("\n");
     const hunk = lines.findIndex(line => line.startsWith("@@ "));
     const file = sectionPaths(lines[0]!, lines.slice(1, hunk < 0 ? lines.length : hunk), secrets);
@@ -225,10 +302,11 @@ function parsePatch(snapshot: SelfEvolutionDiffSnapshot, patch: string, secrets:
         if (lines[i]!.startsWith("-")) deletions++;
       }
     }
-    const redacted = binary ? "" : redactSecretString(section, secrets).value;
+    const omitted = binary || remaining <= 0;
+    const redacted = omitted ? "" : redactSecretString(section, secrets).value;
     const diff = redacted.slice(0, Math.min(32_768, remaining));
     remaining -= diff.length;
-    const truncated = binary || diff.length < redacted.length || (incompleteTail && index === sections.length - 1)
+    const truncated = omitted || diff.length < redacted.length || (incompleteTail && index === sections.length - 1)
       || /^\.\.\.\[truncated \d+ chars\]\.\.\.$/m.test(section);
     snapshot.files.push({ ...file, additions, deletions, diff, truncated });
     snapshot.truncated ||= truncated;

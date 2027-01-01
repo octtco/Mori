@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
+import { newFilePatch } from "../src/agent/orchestration/evolution_diff.ts";
 import { SelfEvolutionService, SELF_EVOLUTION_STATE_KEY } from "../src/agent/orchestration/self_evolution_service.ts";
 import { handleApiRequest } from "../src/agent/server/routes.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
@@ -61,6 +62,76 @@ test("live patch fences paths, omits symlinks and binary files and redacts befor
   expect(JSON.stringify(result)).not.toContain("forbidden");
 });
 
+test("newFilePatch rejects a symlinked parent without a worktree precheck", () => {
+  const { root, dataDir } = fixture();
+  fs.writeFileSync(path.join(dataDir, "escape.txt"), "outside\n");
+  fs.symlinkSync(dataDir, path.join(root, "sub"));
+  expect(newFilePatch(root, "sub/escape.txt")).toBeNull();
+});
+
+test("newFilePatch rejects symlinked leaves, roots and non-canonical paths", () => {
+  const { root, write } = fixture();
+  write("sub/file", "inside\n");
+  fs.symlinkSync("file", path.join(root, "sub/link"));
+  fs.symlinkSync("sub", path.join(root, "alias"));
+  expect(newFilePatch(root, "sub/file")).toContain("+inside");
+  expect(newFilePatch(path.join(root, "alias"), "file")).toBeNull();
+  for (const file of ["sub/link", "", "/sub/file", "sub/file/", "sub//file", "sub/./file",
+    "sub/../sub/file", "../" + path.basename(root) + "/sub/file", "sub/file\0extra", "sub\\file"]) {
+    expect(newFilePatch(root, file)).toBeNull();
+  }
+});
+
+test("openat rejects a parent replaced by a symlink after opening the root", () => {
+  const { root, dataDir, write } = fixture();
+  write("sub/escape.txt", "inside\n");
+  fs.writeFileSync(path.join(dataDir, "escape.txt"), "outside\n");
+  const sub = path.join(root, "sub");
+  const open = fs.openSync;
+  const spy = spyOn(fs, "openSync").mockImplementationOnce((...args) => {
+    const fd = open(...args);
+    fs.renameSync(sub, path.join(root, "original"));
+    fs.symlinkSync(dataDir, sub);
+    return fd;
+  });
+  try {
+    expect(newFilePatch(root, "sub/escape.txt")).toBeNull();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]![0]).toBe(fs.realpathSync(root));
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("live diff rejects a symlinked worktrees directory inside evolutionDir", () => {
+  const { root, service, id } = fixture();
+  const managed = path.dirname(root);
+  fs.renameSync(managed, managed + "-original");
+  fs.symlinkSync(managed + "-original", managed);
+  expect(service.getProposalDiff(id)?.source).toBe("unavailable");
+});
+
+test("live diff keeps tracked changes and only scans the first 64 untracked files", () => {
+  const { service, id, write } = fixture();
+  write(sample, "tracked\n");
+  for (let i = 0; i < 70; i++) write(`assistant/src/agent/new-${100 + i}.ts`, "new\n");
+  const result = service.getProposalDiff(id)!;
+  expect(result).toMatchObject({ source: "worktree", totalFiles: 65, truncated: true });
+  expect(result.files[0]!.diff).toContain("+tracked");
+  expect(result.files.at(-1)!.path).toBe("assistant/src/agent/new-163.ts");
+});
+
+test("untracked byte budget counts binary reads and stops before a file that would overflow", () => {
+  const { service, id, write } = fixture();
+  const block = "界".repeat(80 * 1024); // 240 KiB in UTF-8
+  write("assistant/src/agent/0.bin", "\0" + block);
+  for (let i = 1; i <= 9; i++) write(`assistant/src/agent/${i}.ts`, block);
+  write("assistant/src/agent/last.ts", "must not resume\n");
+  const result = service.getProposalDiff(id)!;
+  expect(result).toMatchObject({ source: "worktree", totalFiles: 7, totalAdditions: 7, truncated: true });
+  expect(result.files.at(-1)!.path).toBe("assistant/src/agent/7.ts");
+});
+
 test("counts survive per-file and combined limits, including a secret crossing the cut", () => {
   const { service, id, write } = fixture();
   for (let i = 0; i < 7; i++) write("assistant/src/agent/file" + i, (secret + "\n").repeat(1800));
@@ -73,6 +144,28 @@ test("counts survive per-file and combined limits, including a secret crossing t
   expect(large.files[0]!.diff.length).toBe(32768);
   expect(large.files.every(f => f.truncated)).toBe(true);
   expect(large.files.reduce((n, f) => n + f.diff.length, 0)).toBe(180000);
+  expect(large.files[6]).toMatchObject({ diff: "", additions: 6000, truncated: true });
+});
+
+test("post-budget sections retain counts and path fences, with at most 100 visible files", () => {
+  const { service, id, dataDir, root } = fixture();
+  fs.rmSync(root, { recursive: true });
+  const patch = path.join(dataDir, "evolution", id, "recovery.patch");
+  fs.mkdirSync(path.dirname(patch), { recursive: true });
+  const section = (name: string, line = "new") =>
+    `diff --git a/${name} b/${name}\n@@ -1 +1 @@\n-old\n+${line}\n`;
+  const small = Array.from({ length: 101 }, (_, i) => section(`assistant/src/agent/small-${i}.ts`));
+  fs.writeFileSync(patch, small.join(""));
+  expect(service.getProposalDiff(id)).toMatchObject({ totalFiles: 100, truncated: true, totalAdditions: 100 });
+  const large = Array.from({ length: 6 }, (_, i) => section(`assistant/src/agent/big-${i}.ts`, "x".repeat(33_000)));
+  fs.writeFileSync(patch, large.join("") + section("assistant/src/kernel/db.ts")
+    + section("assistant/src/agent/" + secret) + small.join(""));
+  const result = service.getProposalDiff(id)!;
+  expect(result).toMatchObject({ totalFiles: 100, totalAdditions: 100, totalDeletions: 100, truncated: true });
+  expect(result.files[6]).toMatchObject({ path: "assistant/src/agent/small-0.ts", diff: "", truncated: true });
+  expect(result.files.at(-1)).toMatchObject({ path: "assistant/src/agent/small-93.ts", diff: "", additions: 1, deletions: 1 });
+  expect(JSON.stringify(result)).not.toContain(secret);
+  expect(JSON.stringify(result)).not.toContain("kernel");
 });
 
 test("recovery patch rechecks both paths and refuses traversal and symlink escape", () => {
@@ -94,6 +187,17 @@ test("recovery patch rechecks both paths and refuses traversal and symlink escap
   state.proposals[0].recoveryPatchPath = outside;
   db.setState(SELF_EVOLUTION_STATE_KEY, JSON.stringify(state));
   expect(makeService().getProposalDiff(id)?.source).toBe("unavailable");
+});
+
+test("recovery rejects a symlinked parent even when its target is inside evolutionDir", () => {
+  const { service, id, dataDir, root } = fixture();
+  fs.rmSync(root, { recursive: true });
+  const evolutionDir = path.join(dataDir, "evolution");
+  const target = path.join(evolutionDir, "other-proposal");
+  fs.mkdirSync(target);
+  fs.writeFileSync(path.join(target, "recovery.patch"), "diff --git a/" + sample + " b/" + sample + "\n");
+  fs.symlinkSync(target, path.join(evolutionDir, id));
+  expect(service.getProposalDiff(id)).toMatchObject({ source: "unavailable", files: [] });
 });
 
 test("recovery prefix marks a cut file and never displays partial final lines or unsafe metadata", () => {
