@@ -10,7 +10,7 @@ import type {
 } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { normalizeVisibility, type VaultDocument } from "../cognition/markdown_vault.ts";
-import { formatLocalTimestamp } from "../core/rolling_context.ts";
+import { formatLocalTimestamp } from "../model_wire/time.ts";
 import type {
   CorrectionRecord, MemoryAddInput, MemoryAddResult, MemoryKind, MemoryModule, MemoryRecallResult, MemoryRecord,
 } from "../extensions/types.ts";

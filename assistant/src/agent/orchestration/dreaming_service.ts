@@ -1,13 +1,12 @@
 import { resolveSideChatCapabilities } from "../cognition/side_chat_policy.ts";
-import { causeMetadata, rankCandidates, proposalPriority, type RootCause } from "./evolution_candidates.ts";
-import { spawnSync } from "node:child_process";
+import { causeMetadata, rankCandidates, proposalPriority } from "./evolution_candidates.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
-import type { AuditEventRecord, DeliveryFeedbackRecord, PersistedToolTraceEntry } from "../../types.ts";
+import type { DeliveryFeedbackRecord, PersistedToolTraceEntry } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { countIndependentCandidateSupport } from "../cognition/markdown_vault.ts";
@@ -15,18 +14,38 @@ import { redactSecretString } from "../observability/redaction.ts";
 import { getCurrentTraceContext, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService, TraceRunRow, TraceSpanRow, TraceTimelineResult } from "../observability/trace_queries.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
-import type { DecisionPointRubric, DecisionPointStore } from "../eval/decision_point_store.ts";
+import type { DecisionPointStore } from "../eval/decision_point_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore } from "./acp_capability_store.ts";
 import type {
-  DreamingAuditAgent,
+  DreamAuditor, DreamDecisionPointCandidate, DreamEvolutionProposalDraft, DreamPainPointClassification,
+  DreamProposalCategory, DreamTracePainPoint, DreamUxFrictionEpisode, DreamUxFrictionSignalKind,
+  DreamUxReflectionFinding, DreamUxReflectionResult,
   DreamingAuditDecisionPointCandidate,
   DreamingAuditResult,
-} from "./dreaming_auditor.ts";
+} from "./dreaming_contracts.ts";
+import {
+  type DreamGitDiffSummary, MAX_GIT_DIFF_BYTES, MAX_NOTICE_CHARS, sanitizeText, sanitizeSingleLine,
+  truncateUtf8Bytes, extractSpanToolName, extractSpanSampleMessage, extractSpanHttpStatus,
+  extractSpanEffectiveDurationMs, isToolSpanEmptyResult, extractToolArgsTextFromSpan,
+  isToolTraceEntryEmptyResult, isWebLookupToolName, extractTraceIdFromMessageMeta,
+  detectDefensivePolicyChange, classifyTracePainPoint, suggestFilesForPainPoint, runDefaultGitDiff,
+  isNegativeAuditEvent,
+} from "./dreaming_diagnostics.ts";
+import {
+  type DreamPromotedPreference, type DreamAcpResearchItem, type DreamAcpLowPassItem, type DreamFeedbackSignal,
+  type DreamReportSummary, type DreamReport, formatAgenticAuditCompleteness, formatAgenticAuditNote,
+  renderReportMarkdown,
+} from "./dreaming_report.ts";
 
-export interface DreamGitDiffSummary {
-  headSha: string | null;
-  diffStat: string;
-}
+export type {
+  DreamDecisionPointCandidate, DreamEvolutionProposalDraft, DreamPainPointClassification, DreamProposalCategory,
+  DreamTracePainPoint, DreamUxFrictionEpisode, DreamUxFrictionSignalKind, DreamUxReflectionFinding, DreamUxReflectionResult,
+};
+export { type DreamGitDiffSummary, classifyTracePainPoint } from "./dreaming_diagnostics.ts";
+export type {
+  DreamPromotedPreference, DreamAcpResearchItem, DreamAcpLowPassItem, DreamFeedbackSignal, DreamReportSummary,
+  DreamReport,
+} from "./dreaming_report.ts";
 
 export interface DreamingServiceDeps {
   dataDir: string;
@@ -38,7 +57,7 @@ export interface DreamingServiceDeps {
   traceStore?: TraceStore;
   gateway?: KernelGateway;
   decisionPointStore?: DecisionPointStore;
-  agenticAuditor?: DreamingAuditAgent;
+  agenticAuditor?: DreamAuditor;
   repoRoot?: string;
   now?: () => Date;
   gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
@@ -54,127 +73,6 @@ export interface DreamStatusSnapshot {
   lastReportId: string | null;
   lastHeadSha: string | null;
   pendingNoticeCount: number;
-}
-
-export interface DreamPromotedPreference {
-  candidateId: string;
-  wikiId: string;
-  title: string;
-  supportCount: number;
-}
-
-export type DreamPainPointClassification =
-  | "config_or_credential_error"
-  | "expected_human_wait"
-  | "provider_transient_error"
-  | "client_connectivity"
-  | "cache_efficiency_issue"
-  | "runtime_bug";
-
-export type DreamUxFrictionSignalKind =
-  | "user_correction_or_frustration"
-  | "high_step_or_empty_tool_loop"
-  | "slow_user_turn"
-  | "builtin_capability_web_lookup"
-  | "defensive_policy_change"
-  | "unacted_delegation_dump"
-  | "repeated_identical_tool_error"
-  | "truncated_claim_mismatch"
-  | "unnecessary_inline_card";
-
-export interface DreamUxFrictionEpisode {
-  id: string;
-  signals: DreamUxFrictionSignalKind[];
-  sessionId: string | null;
-  traceId: string | null;
-  messageId: string | null;
-  at: string;
-  durationMs: number | null;
-  toolCallCount: number;
-  maxToolDurationMs: number | null;
-  toolsUsed: string[];
-  userSnippet: string | null;
-  assistantSnippet: string | null;
-  followUpUserSnippet: string | null;
-  summary: string;
-  severity: number;
-}
-
-export interface DreamUxReflectionFinding {
-  title: string;
-  blindSpot: string;
-  minimalImprovement: string;
-  evidenceRefs: string[];
-  suggestedArea?: string;
-}
-
-export interface DreamDecisionPointCandidate {
-  episodeId: string;
-  title?: string;
-  rubric: Partial<DecisionPointRubric>;
-}
-
-export interface DreamUxReflectionResult {
-  summary: string | null;
-  findings: DreamUxReflectionFinding[];
-  decisionPointCandidates?: DreamDecisionPointCandidate[];
-  truncated?: boolean;
-}
-
-export interface DreamTracePainPoint {
-  key: string;
-  traceId: string;
-  traceIds: string[];
-  errorCode: string;
-  toolName: string | null;
-  spanKind: string;
-  spanName: string;
-  count: number;
-  avgDurationMs: number | null;
-  sampleMessage: string | null;
-  classification?: DreamPainPointClassification;
-  approvalWaitMs?: number | null;
-}
-
-export interface DreamAcpResearchItem {
-  agentId: string;
-  nodeId: string;
-  version: string | null;
-  previousVersion: string | null;
-  versionChangedAt: string | null;
-}
-
-export interface DreamAcpLowPassItem {
-  agentId: string;
-  nodeId: string;
-  totalRuns: number;
-  completedRuns: number;
-  failedRuns: number;
-  reworkCount: number;
-  passRate: number;
-}
-
-export type DreamProposalCategory = "memory_or_prompt" | "agent_code_fix" | "acp_routing";
-
-export interface DreamEvolutionProposalDraft extends RootCause {
-  occurrences?: number;
-  title: string;
-  category: DreamProposalCategory;
-  summary: string;
-  rationale: string;
-  evidenceRefs: string[];
-  suggestedFiles: string[];
-}
-
-export interface DreamFeedbackSignal {
-  id: string;
-  source: "delivery_feedback" | "audit_event" | "turn_trace";
-  taskId: string | null;
-  ruleId: string | null;
-  artifactId: string | null;
-  kind: string;
-  note: string | null;
-  at: string;
 }
 
 export interface DreamCandidateSnapshotItem {
@@ -206,60 +104,6 @@ export interface DreamSynthesisOutput {
   evolutionProposals?: DreamEvolutionProposalDraft[];
   oneLineNotice?: string | null;
   notes?: string[];
-}
-
-export interface DreamReportSummary {
-  runId: string;
-  createdAt: string;
-  windowHours: number;
-  inputFingerprint: string;
-  headSha: string | null;
-  promotedCount: number;
-  painPointCount: number;
-  acpResearchCount: number;
-  proposalCount: number;
-  uxFrictionCount?: number;
-  oneLineNotice: string | null;
-}
-
-export interface DreamReport {
-  runId: string;
-  traceId?: string | null;
-  createdAt: string;
-  windowHours: number;
-  inputFingerprint: string;
-  headSha: string | null;
-  gitDiffStat: string;
-  promotedPreferences: DreamPromotedPreference[];
-  mergedCandidateGroups: number;
-  supersededCandidateIds: string[];
-  tracePainPoints: DreamTracePainPoint[];
-  feedbackSignals: DreamFeedbackSignal[];
-  acpResearchNeeded: DreamAcpResearchItem[];
-  acpLowPassAgents: DreamAcpLowPassItem[];
-  evolutionProposals: DreamEvolutionProposalDraft[];
-  suggestions?: DreamEvolutionProposalDraft[];
-  uxFrictionEpisodes?: DreamUxFrictionEpisode[];
-  uxReflectionSummary?: string | null;
-  uxReflectionFindings?: DreamUxReflectionFinding[];
-  agenticAuditMeta?: {
-    stepsUsed: number;
-    toolCallsUsed: number;
-    healthScore: number | null;
-    truncated?: boolean;
-    reportTruncated?: boolean;
-    reportTruncationReason?: string;
-    structuredRecovered?: boolean;
-    structuredRecoveryFailed?: boolean;
-    structuredExtractionTruncated?: boolean;
-    structuredExtractionTruncationReason?: string;
-  };
-  capturedDecisionPointIds?: string[];
-  oneLineNotice: string | null;
-  notes: string[];
-  reportJsonPath: string;
-  reportMarkdownPath: string;
-  reflectionMarkdownPath?: string;
 }
 
 export type DreamSkippedReason =
@@ -321,7 +165,6 @@ const DREAMING_STATE_KEY = "dreaming_state_v1";
 const DEFAULT_COOLDOWN_HOURS = 4;
 const DEFAULT_WINDOW_HOURS = 24;
 const MAX_WINDOW_HOURS = 168;
-const MAX_GIT_DIFF_BYTES = 6 * 1024;
 const SLOW_TRACE_THRESHOLD_MS = 30_000;
 const ACP_SLOW_ACTIVE_THRESHOLD_MS = 300_000;
 const STUCK_RUNNING_THRESHOLD_MS = 30 * 60_000;
@@ -334,7 +177,6 @@ const MAX_UX_REFLECTION_INPUT_CHARS = 60_000;
 const MAX_UX_REFLECTION_OUTPUT_TOKENS = 16_384;
 const MAX_TAIL_NOTICES = 5;
 const MAX_SESSION_CURSORS = 200;
-const MAX_NOTICE_CHARS = 160;
 const VALID_RUN_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const VALID_NOTICE_SOURCES = new Set<DreamTailNoticeSource>(["dreaming", "memory", "evolution"]);
 const VALID_PROPOSAL_CATEGORIES = new Set<DreamProposalCategory>(["memory_or_prompt", "agent_code_fix", "acp_routing"]);
@@ -344,15 +186,6 @@ const USER_CORRECTION_FRUSTRATION_RE =
 
 const BUILTIN_CAPABILITY_LOOKUP_RE =
   /(?:simple[-_\s]?intelligent[-_\s]?ui|intelligent[-_\s]?ui|\balcor\b)/i;
-
-const EMPTY_TOOL_OUTPUT_RE =
-  /(?:"(?:results|matches|entries|files|items|events|reminders|hits)"\s*:\s*\[\s*\]|"(?:count|total|matchCount|resultCount|hitCount)"\s*:\s*0\b|\b0\s+(?:results|matches|files|items)\b|未找到|没有找到|无匹配|空结果|no\s+(?:results|matches|files)\s+found)/i;
-
-const TRUST_PROFILE_STRICTNESS: Readonly<Record<string, number>> = {
-  strict: 2,
-  balanced: 1,
-  autonomous: 0,
-};
 
 const UX_SIGNAL_ORDER: Readonly<Record<DreamUxFrictionSignalKind, number>> = {
   user_correction_or_frustration: 0,
@@ -391,48 +224,6 @@ const ACKNOWLEDGES_TRUNCATION_RE =
 const INLINE_CARD_TAG_RE = /<card\b/i;
 const INTERACTIVE_OR_CHART_CARD_RE =
   /(?:<(?:choice|select|slider|checkbox|checklist|input|form|button|chart|bar-chart|line-chart|pie-chart|sparkline|plot|graph|bar|line|pie)\b|type\s*=\s*["'](?:choice|form|chart|bar|line|pie|slider|checklist)["'])/i;
-
-const NEGATIVE_AUDIT_PATTERNS = [
-  "correction",
-  "user_corrected",
-  "feedback",
-  "rejected",
-  "revoked",
-  "egress_blocked",
-];
-
-function sanitizeText(raw: string | null | undefined, maxChars = 400): string {
-  const input = typeof raw === "string" ? raw : "";
-  if (!input.trim()) return "";
-  let clean = redactSecretString(input).value;
-  if (detectInlineSecretPattern([clean]) || classifyLocalSensitivity(clean).level === "secret") {
-    clean = clean
-      .replace(/\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g, "[REDACTED:API_KEY]")
-      .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED:PRIVATE_KEY]")
-      .replace(/(?:密码|口令|\bpassword|\bpasscode)\s*[:：=]\s*[\x21-\x7e]{6,}/gi, "[REDACTED:PASSWORD]");
-    if (detectInlineSecretPattern([clean]) || classifyLocalSensitivity(clean).level === "secret") {
-      return "[REDACTED:SECRET]";
-    }
-  }
-  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
-}
-
-function sanitizeSingleLine(raw: string | null | undefined, maxChars = MAX_NOTICE_CHARS): string {
-  const collapsed = sanitizeText(raw, maxChars + 64).replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
-  if (!collapsed) return "";
-  if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
-function truncateUtf8Bytes(raw: string, maxBytes: number): string {
-  const buf = Buffer.from(raw, "utf8");
-  if (buf.byteLength <= maxBytes) return raw;
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return `${buf.subarray(0, end).toString("utf8").trimEnd()}\n…[truncated to ${maxBytes} bytes]`;
-}
 
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
@@ -475,632 +266,6 @@ function clampWindowHours(raw?: number): number {
   return Math.min(MAX_WINDOW_HOURS, Math.max(1, Math.round(raw)));
 }
 
-function extractSpanToolName(span: TraceSpanRow): string | null {
-  const summaryTool = span.summary.toolName ?? span.summary.tool ?? span.summary.name;
-  if (typeof summaryTool === "string" && summaryTool.trim()) {
-    return summaryTool.trim().slice(0, 80);
-  }
-  if (span.kind === "tool" && span.name.trim()) {
-    return span.name.replace(/^tool[.:/]/, "").trim().slice(0, 80) || null;
-  }
-  return null;
-}
-
-function extractSpanSampleMessage(span: TraceSpanRow): string | null {
-  const candidates = [
-    span.summary.errorMessage,
-    span.summary.errorText,
-    span.summary.error,
-    span.summary.reason,
-    span.summary.message,
-    span.summary.detail,
-    span.summary.summary,
-    span.summary.note,
-  ];
-  for (const cand of candidates) {
-    if (typeof cand === "string" && cand.trim()) {
-      const cleaned = sanitizeSingleLine(cand, 200);
-      if (cleaned) return cleaned;
-    }
-  }
-  return null;
-}
-
-function extractSpanHttpStatus(span: TraceSpanRow): number | null {
-  if (typeof span.summary.httpStatus === "number") return span.summary.httpStatus;
-  if (typeof span.summary.statusCode === "number") return span.summary.statusCode;
-  if (typeof span.summary.status === "number") return span.summary.status;
-  return null;
-}
-
-function extractSpanEffectiveDurationMs(span: TraceSpanRow): number | null {
-  if (span.durationMs !== null && Number.isFinite(span.durationMs) && span.durationMs >= 0) {
-    return Math.round(span.durationMs);
-  }
-  const summaryMs = span.summary.durationMs;
-  if (typeof summaryMs === "number" && Number.isFinite(summaryMs) && summaryMs >= 0) {
-    return Math.round(summaryMs);
-  }
-  return null;
-}
-
-function isToolSpanEmptyResult(span: TraceSpanRow): boolean {
-  if (span.summary.dataClass === "restricted") return false;
-  const s = span.summary;
-  if (s.empty === true || s.emptyResult === true) return true;
-  for (const key of ["resultCount", "matchCount", "hitCount", "count", "total"] as const) {
-    if (typeof s[key] === "number" && s[key] === 0) return true;
-  }
-  for (const key of ["outputPreview", "resultPreview", "summary", "detail", "message"] as const) {
-    const val = s[key];
-    if (typeof val === "string" && EMPTY_TOOL_OUTPUT_RE.test(val)) return true;
-  }
-  return false;
-}
-
-function extractToolArgsTextFromSpan(span: TraceSpanRow): string {
-  if (span.summary.dataClass === "restricted") return "";
-  const parts: string[] = [];
-  for (const key of ["argsSummary", "argsPreview", "query", "url", "argumentsJson", "input"] as const) {
-    const v = span.summary[key];
-    if (typeof v === "string" && v.trim()) parts.push(v);
-  }
-  if (span.summary.args && typeof span.summary.args === "object") {
-    try {
-      parts.push(JSON.stringify(span.summary.args));
-    } catch {
-      // Ignore non-serializable tool args objects.
-    }
-  } else if (typeof span.summary.args === "string" && span.summary.args.trim()) {
-    parts.push(span.summary.args);
-  }
-  return parts.join(" ");
-}
-
-function isToolTraceEntryEmptyResult(entry: PersistedToolTraceEntry): boolean {
-  if (entry.dataClass === "restricted") return false;
-  return typeof entry.outputPreview === "string" && EMPTY_TOOL_OUTPUT_RE.test(entry.outputPreview);
-}
-
-function isWebLookupToolName(toolName: string | null | undefined): boolean {
-  const normalized = (toolName ?? "").trim().toLowerCase();
-  return normalized === "web_search" || normalized === "web_fetch";
-}
-
-function extractTraceIdFromMessageMeta(meta: Record<string, unknown>): string | null {
-  if (typeof meta.traceId === "string" && meta.traceId.trim()) return meta.traceId.trim();
-  const carrier = meta._trace;
-  if (carrier && typeof carrier === "object" && !Array.isArray(carrier)) {
-    const tid = (carrier as Record<string, unknown>).traceId;
-    if (typeof tid === "string" && tid.trim()) return tid.trim();
-  }
-  return null;
-}
-
-function detectDefensivePolicyChange(ev: AuditEventRecord): string | null {
-  const et = ev.eventType.toLowerCase();
-  const payload = ev.payload ?? {};
-  if (et === "permission_policy.profile_updated" || et === "policy.profile_updated") {
-    const from = typeof payload.from === "string"
-      ? payload.from.trim().toLowerCase()
-      : (typeof payload.previousProfile === "string" ? payload.previousProfile.trim().toLowerCase() : "");
-    const to = typeof payload.to === "string"
-      ? payload.to.trim().toLowerCase()
-      : (typeof payload.profile === "string" ? payload.profile.trim().toLowerCase() : "");
-    if (!to || from === to) return null;
-    const fromScore = TRUST_PROFILE_STRICTNESS[from];
-    const toScore = TRUST_PROFILE_STRICTNESS[to];
-    const loosened =
-      (to === "autonomous" && from !== "autonomous")
-      || (fromScore !== undefined && toScore !== undefined && toScore < fromScore);
-    if (!loosened) return null;
-    return sanitizeSingleLine(`权限策略放宽：trust profile ${from || "unknown"} -> ${to}`, 180);
-  }
-  if (et === "policy.rule_updated") {
-    const mode = typeof payload.mode === "string" ? payload.mode.trim().toLowerCase() : "";
-    const enabled = payload.enabled !== false;
-    if (mode !== "auto_allow" || !enabled) return null;
-    const toolName = typeof payload.toolName === "string" ? payload.toolName.trim() : "unknown";
-    return sanitizeSingleLine(`权限策略放宽：工具 ${toolName} 设为 auto_allow`, 180);
-  }
-  if (et === "permission_policy.rule_added") {
-    const decision = typeof payload.decision === "string" ? payload.decision.trim().toLowerCase() : "";
-    if (decision !== "allow") return null;
-    const pattern = typeof payload.pattern === "string" ? payload.pattern.trim() : "*";
-    return sanitizeSingleLine(`权限策略放宽：新增持久 allow 规则 (${pattern})`, 180);
-  }
-  return null;
-}
-
-export function classifyTracePainPoint(input: {
-  errorCode: string;
-  spanKind: string;
-  spanName: string;
-  toolName: string | null;
-  sampleMessage: string | null;
-  httpStatus?: number | null;
-}): DreamPainPointClassification {
-  const code = input.errorCode.toLowerCase();
-  const kind = input.spanKind.toLowerCase();
-  const name = input.spanName.toLowerCase();
-  const msg = (input.sampleMessage ?? "").toLowerCase();
-  const hay = `${code} ${kind} ${name} ${msg}`;
-  const httpStatus = input.httpStatus ?? null;
-
-  // Expected human waits & approval expiries (NEVER route to agent_code_fix!).
-  if (
-    code === "expected_human_wait"
-    || code === "acp_permission_expired"
-    || code === "approval.resolved.expired"
-    || name === "approval.resolved.expired"
-    || (kind === "approval_resolved" && (name.includes("expired") || code.includes("expired") || msg.includes("expired")))
-    || /(?:acp_permission_expired|approval\.resolved\.expired|approval_stale_expired|approval\s+request\s+expired|expired\s+past\s+expiresat|acp\s+permission\s+request\s+expired)/.test(hay)
-  ) {
-    return "expected_human_wait";
-  }
-
-  if (code === "low_prompt_cache_hit_rate" || name.startsWith("prompt_cache.")) {
-    return "cache_efficiency_issue";
-  }
-
-  // Client connectivity & HTTP 404 noise (NEVER route to agent_code_fix or turn_loop.ts!).
-  const isWsConnectivity =
-    code === "ws.abnormal_close"
-    || code === "ws.close_abnormal"
-    || code === "client.ws_disconnect"
-    || code === "ws_disconnect"
-    || name === "ws.abnormal_close"
-    || name === "ws.close_abnormal"
-    || name === "client.ws_disconnect"
-    || (/(?:\bws\b|ws[._-]|websocket)/.test(hay)
-      && /(?:abnormal[_\s.-]?close|close[_\s.-]?abnormal|disconnect|inactivity[_\s.-]?timeout|idle[_\s.-]?timeout|pong[_\s.-]?timeout|closed?\s*\(\s*100[56]\s*\))/.test(hay))
-    || (kind === "ws_connect" && /(?:inactivity|idle|timeout|disconnect|close)/.test(hay));
-  if (isWsConnectivity) {
-    return "client_connectivity";
-  }
-
-  const isHttpRequestSpan =
-    kind === "http_request"
-    || kind === "http"
-    || name.startsWith("http.")
-    || name.startsWith("http_")
-    || /^(?:get|post|put|patch|delete|head|options)\s+\//.test(name);
-  const isHttp404 =
-    code === "http_404"
-    || httpStatus === 404
-    || /\bhttp[_\s]?404\b/.test(hay);
-  if (isHttpRequestSpan && isHttp404) {
-    return "client_connectivity";
-  }
-
-  // Budget cap / quota limit configured by the user (NEVER route to agent_code_fix!).
-  if (
-    code === "budget_exceeded"
-    || code === "budgetexceedederror"
-    || /(?:budget[_\s-]?exceeded|budgetexceedederror|daily[_\s-]?budget|research[_\s-]?budget|exceeds\s+turn\s+limit|超出(?:每日|单轮|后台研究)?预算|预算上限)/.test(hay)
-  ) {
-    return "config_or_credential_error";
-  }
-
-  // Config / credential / device-key / OS-permission errors (NEVER route to agent_code_fix!).
-  const isBarkOrNotification = kind === "notification" || kind === "notification_delivery" || hay.includes("bark");
-  const isConfigHttp = httpStatus === 400 || httpStatus === 401 || httpStatus === 403 || /\bhttp[_\s]?40[013]\b/.test(hay);
-  const hasConfigSignal = /(device[_\s-]?key|device[_\s-]?token|设备密钥|invalid[_\s-]?key|invalid[_\s-]?api[_\s-]?key|authentication_error|unauthorized|missing_secret|forbidden|permission_denied|未授权|暂不可读)/.test(hay);
-  if ((isBarkOrNotification && (isConfigHttp || hasConfigSignal || code.includes("bark_failed"))) || (hasConfigSignal && !hay.includes("tool_policy"))) {
-    if (!(isBarkOrNotification && /\b(50[0234]|network|timeout|econnreset|etimedout)\b/.test(hay))) {
-      return "config_or_credential_error";
-    }
-  }
-  if ((kind === "model" || code.startsWith("gateway.")) && (httpStatus === 401 || httpStatus === 403 || /\bhttp[_\s]?40[13]\b/.test(hay))) {
-    return "config_or_credential_error";
-  }
-
-  // Provider transient / upstream rate-limit / 5xx network errors (not local tool bugs).
-  const isProviderOrNetworkScope = kind === "provider_retry" || kind === "model" || code.startsWith("gateway.") || isBarkOrNotification;
-  if (
-    kind === "provider_retry"
-    || (isProviderOrNetworkScope && (
-      httpStatus === 429 || (httpStatus !== null && httpStatus >= 500 && httpStatus < 600)
-      || /\b(429|500|502|503|504|overloaded|rate_limit|econnreset|etimedout|socket hang up|network_error|temporarily unavailable)\b/.test(hay)
-    ))
-  ) {
-    return "provider_transient_error";
-  }
-
-  return "runtime_bug";
-}
-
-function suggestFilesForPainPoint(painPoint: DreamTracePainPoint): string[] {
-  const lowerCode = painPoint.errorCode.toLowerCase();
-  const lowerKind = painPoint.spanKind.toLowerCase();
-  const lowerName = painPoint.spanName.toLowerCase();
-  const lowerTool = (painPoint.toolName ?? "").toLowerCase();
-
-  if (painPoint.classification === "cache_efficiency_issue" || lowerCode === "low_prompt_cache_hit_rate") {
-    return [
-      "assistant/src/agent/core/context_builder.ts",
-      "assistant/src/agent/providers/chat_completions.ts",
-    ];
-  }
-  if (lowerKind === "notification" || lowerKind === "notification_delivery" || lowerCode.includes("bark") || lowerName.includes("notification")) {
-    return ["assistant/src/agent/execution/notifications.ts"];
-  }
-  if (
-    lowerCode === "orphaned_running_trace"
-    || lowerCode === "stuck_running_trace"
-    || lowerCode === "trace_carrier_invalid"
-    || lowerKind === "orphan_reconciled"
-    || lowerKind === "carrier_reconcile"
-  ) {
-    return [
-      "assistant/src/agent/observability/trace_store.ts",
-      "assistant/src/agent/observability/trace_context.ts",
-    ];
-  }
-  if (lowerKind === "acp_execute" || lowerKind === "acp_tool" || lowerKind.startsWith("acp_") || lowerCode.includes("acp") || lowerName.includes("acp")) {
-    return [
-      "assistant/src/agent/orchestration/executors/acp_executor.ts",
-      "assistant/src/agent/orchestration/executors/acp_client.ts",
-    ];
-  }
-  if (lowerKind === "tool" || lowerTool) {
-    if (lowerTool.startsWith("browser_")) {
-      return ["assistant/src/agent/tools/browser_tools.ts", "assistant/src/agent/core/tool_executor.ts"];
-    }
-    if (lowerTool.startsWith("workspace_")) {
-      return ["assistant/src/agent/tools/workspace.ts"];
-    }
-    if (lowerTool.startsWith("calendar_") || lowerTool.startsWith("reminder_")) {
-      return ["assistant/src/agent/tools/macos_pim.ts"];
-    }
-    if (lowerTool.startsWith("web_")) {
-      return ["assistant/src/agent/tools/web_tools.ts"];
-    }
-    if (lowerTool === "runtime_audit_inspect") {
-      return ["assistant/src/agent/tools/runtime_inspect.ts"];
-    }
-    return ["assistant/src/agent/core/tool_executor.ts"];
-  }
-  if (lowerKind === "routine" || lowerKind === "routine_run" || lowerCode.startsWith("routine_")) {
-    return ["assistant/src/agent/execution/routines.ts"];
-  }
-  if (lowerKind === "side_distill") {
-    return ["assistant/src/agent/execution/side_chats.ts"];
-  }
-  if (lowerKind === "card_action" || lowerKind === "card_values") {
-    return ["assistant/src/agent/cards/inline_cards_service.ts"];
-  }
-  if (lowerKind === "work_handoff" || lowerKind === "work_attempt" || lowerCode.startsWith("work_")) {
-    return ["assistant/src/agent/execution/work_sessions.ts"];
-  }
-  if (lowerKind === "learning" || lowerKind === "learning_event" || lowerKind.startsWith("learning_")) {
-    return ["assistant/src/agent/orchestration/learning_worker.ts"];
-  }
-  if (lowerKind === "dreaming" || lowerKind.startsWith("dreaming_")) {
-    return ["assistant/src/agent/orchestration/dreaming_service.ts"];
-  }
-  if (lowerKind === "self_evolution" || lowerKind === "evolution_phase") {
-    return [
-      "assistant/src/agent/orchestration/auto_evolution_runner.ts",
-      "assistant/src/agent/orchestration/self_evolution_service.ts",
-    ];
-  }
-  if (lowerKind === "ws_connect" || lowerCode.startsWith("ws.")) {
-    return ["assistant/src/agent/server/server.ts"];
-  }
-  if (lowerKind === "http_request" || lowerKind === "client_diagnostic" || lowerCode.startsWith("client.")) {
-    return ["assistant/src/agent/server/routes.ts"];
-  }
-  if (lowerKind === "context" || lowerKind === "context_manifest") {
-    return ["assistant/src/agent/core/context_builder.ts"];
-  }
-  if (lowerKind === "model" || lowerKind === "provider_retry" || lowerCode.startsWith("gateway.")) {
-    return [
-      "assistant/src/agent/providers/http_retry.ts",
-      "assistant/src/agent/core/turn_loop.ts",
-    ];
-  }
-  return ["assistant/src/agent/core/turn_loop.ts"];
-}
-
-function runDefaultGitDiff(repoRoot: string, sinceSha: string | null): DreamGitDiffSummary {
-  if (!repoRoot.trim() || !fs.existsSync(repoRoot)) {
-    return { headSha: null, diffStat: "" };
-  }
-  try {
-    const headRes = spawnSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-      timeout: 3000,
-    });
-    if (headRes.status !== 0) {
-      return { headSha: null, diffStat: "" };
-    }
-    const headSha = headRes.stdout.trim() || null;
-    if (!headSha) return { headSha: null, diffStat: "" };
-
-    let rawDiff = "";
-    if (sinceSha && sinceSha.trim()) {
-      if (sinceSha.trim() === headSha) {
-        return { headSha, diffStat: "" };
-      }
-      const verifyBase = spawnSync("git", ["-C", repoRoot, "rev-parse", "--verify", `${sinceSha.trim()}^{commit}`], {
-        encoding: "utf8",
-        timeout: 2000,
-      });
-      if (verifyBase.status === 0) {
-        const diffRes = spawnSync("git", ["-C", repoRoot, "diff", "--stat", `${sinceSha.trim()}..${headSha}`], {
-          encoding: "utf8",
-          timeout: 4000,
-        });
-        rawDiff = diffRes.status === 0 ? diffRes.stdout : "";
-      } else {
-        const logRes = spawnSync("git", ["-C", repoRoot, "log", "-n", "5", "--oneline", "--stat"], {
-          encoding: "utf8",
-          timeout: 4000,
-        });
-        rawDiff = logRes.status === 0 ? logRes.stdout : "";
-      }
-    } else {
-      const logRes = spawnSync("git", ["-C", repoRoot, "log", "-n", "5", "--oneline", "--stat"], {
-        encoding: "utf8",
-        timeout: 4000,
-      });
-      rawDiff = logRes.status === 0 ? logRes.stdout : "";
-    }
-
-    const redacted = redactSecretString(rawDiff.trim()).value;
-    return {
-      headSha,
-      diffStat: truncateUtf8Bytes(redacted, MAX_GIT_DIFF_BYTES),
-    };
-  } catch {
-    // Fail-open when git is unavailable or directory is not a git repository.
-    return { headSha: null, diffStat: "" };
-  }
-}
-
-function isNegativeAuditEvent(event: AuditEventRecord): boolean {
-  if (event.dataClass === "restricted") return false;
-  if (event.eventType.startsWith("dreaming.")) return false;
-  const lower = event.eventType.toLowerCase();
-  return NEGATIVE_AUDIT_PATTERNS.some((pattern) => lower.includes(pattern));
-}
-
-function describeTruncationStatus(reason: string | undefined, target: "prose" | "extraction"): string {
-  const normalized = reason?.trim().toLowerCase();
-  const subject = target === "prose" ? "正文" : "结构化 JSON 补提取";
-  switch (normalized) {
-    case "length":
-    case "max_tokens":
-    case "max_output_tokens":
-      return target === "prose" ? "正文输出触及上限已截断" : "结构化 JSON 补提取触及上限截断";
-    case "model_context_window_exceeded":
-      return `${subject}因模型上下文窗口超限已截断`;
-    case "content_filter":
-      return `${subject}因触发内容安全过滤已截断`;
-    default:
-      return target === "prose" ? "正文输出已截断" : "结构化 JSON 补提取已截断";
-  }
-}
-
-function describeTruncationCauseForNote(reason?: string): string {
-  switch (reason?.trim().toLowerCase()) {
-    case "length":
-    case "max_tokens":
-    case "max_output_tokens":
-      return "触及 token 上限";
-    case "model_context_window_exceeded":
-      return "触及模型上下文窗口上限";
-    case "content_filter":
-      return "触发内容安全过滤";
-    default:
-      return "发生截断";
-  }
-}
-
-function formatAgenticAuditCompleteness(audit: DreamingAuditResult): string | null {
-  const reportTruncated = audit.reportTruncated ?? (audit.truncated === true && !audit.structuredExtractionTruncated);
-  const structuredExtractionTruncated = audit.structuredExtractionTruncated === true;
-  const structuredRecovered = audit.structuredRecovered === true;
-  const structuredRecoveryFailed = audit.structuredRecoveryFailed === true;
-  if (!reportTruncated && !structuredExtractionTruncated && !structuredRecovered && !structuredRecoveryFailed) {
-    return null;
-  }
-  const proseStatus = reportTruncated
-    ? describeTruncationStatus(audit.reportTruncationReason, "prose")
-    : "正文完整";
-  if (structuredExtractionTruncated) {
-    const extractStatus = describeTruncationStatus(audit.structuredExtractionTruncationReason, "extraction");
-    if (structuredRecovered) {
-      return `${proseStatus}；${extractStatus}（部分恢复）`;
-    }
-    return `${proseStatus}；${extractStatus}，补提取失败（未完整恢复）`;
-  }
-  if (structuredRecovered) {
-    return `${proseStatus}；结构化 JSON 已通过补提取恢复`;
-  }
-  if (structuredRecoveryFailed) {
-    return `${proseStatus}；结构化 JSON 补提取失败（未完整恢复）`;
-  }
-  return `${proseStatus}；未触发结构化补提取，末尾结构化内容可能不完整`;
-}
-
-function formatAgenticAuditNote(audit: DreamingAuditResult): string | null {
-  const reportTruncated = audit.reportTruncated ?? (audit.truncated === true && !audit.structuredExtractionTruncated);
-  const structuredExtractionTruncated = audit.structuredExtractionTruncated === true;
-  const structuredRecovered = audit.structuredRecovered === true;
-  const structuredRecoveryFailed = audit.structuredRecoveryFailed === true;
-  if (!audit.truncated && !reportTruncated && !structuredExtractionTruncated && !structuredRecoveryFailed) {
-    return null;
-  }
-  const proseCause = describeTruncationCauseForNote(audit.reportTruncationReason);
-  const extractCause = describeTruncationCauseForNote(audit.structuredExtractionTruncationReason);
-  if (reportTruncated && structuredRecovered && !structuredExtractionTruncated) {
-    return `Agentic 审计正文输出${proseCause}（正文可能不完整），结构化 JSON 已通过补提取恢复。`;
-  }
-  if (reportTruncated && structuredExtractionTruncated) {
-    return structuredRecovered
-      ? `Agentic 审计正文输出${proseCause}且结构化补提取${extractCause}，正文可能不完整，结构化 JSON 仅部分恢复。`
-      : `Agentic 审计正文输出${proseCause}且结构化补提取${extractCause}，补提取失败，结构化内容未完整恢复。`;
-  }
-  if (reportTruncated && structuredRecoveryFailed) {
-    return `Agentic 审计正文输出${proseCause}（正文可能不完整），结构化 JSON 补提取失败，结构化内容未完整恢复。`;
-  }
-  if (!reportTruncated && structuredExtractionTruncated) {
-    return structuredRecovered
-      ? `Agentic 审计正文完整，但结构化补提取${extractCause}，结构化 JSON 仅部分恢复。`
-      : `Agentic 审计正文完整，但结构化补提取${extractCause}且补提取失败，结构化内容未完整恢复。`;
-  }
-  if (!reportTruncated && structuredRecoveryFailed) {
-    return "Agentic 审计正文完整，但结构化 JSON 补提取失败，结构化内容未完整恢复。";
-  }
-  return `Agentic 审计正文输出${proseCause}，未完成结构化补提取，正文及末尾结构化内容可能不完整。`;
-}
-
-function renderReportMarkdown(report: DreamReport): string {
-  const lines: string[] = [
-    `# Alcor Dreaming Report · ${report.runId}`,
-    "",
-    `- Created At: ${report.createdAt}`,
-    `- Window: past ${report.windowHours}h`,
-    `- Input Fingerprint: \`${report.inputFingerprint}\``,
-    `- Git HEAD: \`${report.headSha ?? "n/a"}\``,
-    ...(report.oneLineNotice ? [`- One-Line Notice: ${report.oneLineNotice}`] : ["- One-Line Notice: (quiet run)"]),
-    "",
-  ];
-
-  lines.push("## Promoted Preferences");
-  if (report.promotedPreferences.length === 0) {
-    lines.push("- (none)");
-  } else {
-    for (const p of report.promotedPreferences) {
-      lines.push(`- **${p.title}** (\`${p.wikiId}\`, from \`${p.candidateId}\`, support=${p.supportCount})`);
-    }
-  }
-  if (report.mergedCandidateGroups > 0) {
-    lines.push(`- Merged duplicate candidate groups: ${report.mergedCandidateGroups} (superseded: ${report.supersededCandidateIds.join(", ") || "none"})`);
-  }
-  lines.push("");
-
-  lines.push("## Trace Pain Points");
-  if (report.tracePainPoints.length === 0) {
-    lines.push("- (none)");
-  } else {
-    for (const tp of report.tracePainPoints) {
-      const clsTag = tp.classification ? ` {${tp.classification}}` : "";
-      const toolTag = tp.toolName ? ` tool=\`${tp.toolName}\`` : "";
-      const avgTag = tp.avgDurationMs !== null ? ` avg=${tp.avgDurationMs}ms` : "";
-      const waitTag = tp.approvalWaitMs ? ` approvalWait=${tp.approvalWaitMs}ms` : "";
-      const sampleTag = tp.sampleMessage ? ` — ${tp.sampleMessage}` : "";
-      lines.push(`- [${tp.errorCode}]${clsTag} (${tp.spanKind}/${tp.spanName}${toolTag}) x${tp.count}${avgTag}${waitTag} | traces: ${tp.traceIds.slice(0, 5).map((id) => `\`${id}\``).join(", ")}${sampleTag}`);
-    }
-  }
-  lines.push("");
-
-  const uxEpisodes = Array.isArray(report.uxFrictionEpisodes) ? report.uxFrictionEpisodes : [];
-  const uxFindings = Array.isArray(report.uxReflectionFindings) ? report.uxReflectionFindings : [];
-  const uxSummary = typeof report.uxReflectionSummary === "string" && report.uxReflectionSummary.trim()
-    ? report.uxReflectionSummary.trim()
-    : null;
-  lines.push("## Conversation UX & Soft-Friction Review");
-  if (uxEpisodes.length === 0 && uxFindings.length === 0 && !uxSummary) {
-    lines.push("- (no soft-friction episodes detected)");
-  } else {
-    for (const ep of uxEpisodes) {
-      const refs: string[] = [];
-      if (ep.sessionId) refs.push(`session=\`${ep.sessionId}\``);
-      if (ep.traceId) refs.push(`trace=\`${ep.traceId}\``);
-      if (!ep.traceId && ep.messageId) refs.push(`msg=\`${ep.messageId}\``);
-      if (refs.length === 0) refs.push(`ref=\`${ep.id}\``);
-      const metrics: string[] = [];
-      if (ep.toolCallCount > 0) metrics.push(`tools=${ep.toolCallCount}`);
-      if (ep.maxToolDurationMs !== null && ep.maxToolDurationMs > 0) metrics.push(`maxTool=${ep.maxToolDurationMs}ms`);
-      if (ep.durationMs !== null && ep.durationMs > 0) metrics.push(`dur=${ep.durationMs}ms`);
-      const metricPart = metrics.length > 0 ? ` (${metrics.join(", ")})` : "";
-      lines.push(`- [${ep.signals.join(", ")}] ${refs.join(" ")}${metricPart} — ${ep.summary}`);
-      if (ep.userSnippet) {
-        lines.push(`  - User: ${sanitizeSingleLine(ep.userSnippet, 240)}`);
-      }
-      if (ep.followUpUserSnippet) {
-        lines.push(`  - Follow-up: ${sanitizeSingleLine(ep.followUpUserSnippet, 240)}`);
-      }
-    }
-    if (uxSummary || uxFindings.length > 0) {
-      lines.push("");
-      lines.push("### UX Reflection Findings");
-      if (uxSummary) {
-        lines.push(`- Summary: ${uxSummary}`);
-      }
-      for (const f of uxFindings) {
-        const areaTag = f.suggestedArea ? ` [${f.suggestedArea}]` : "";
-        const evTag = f.evidenceRefs.length > 0 ? ` | evidence: ${f.evidenceRefs.map((r) => `\`${r}\``).join(", ")}` : "";
-        lines.push(`- **${f.title}**${areaTag}${evTag}`);
-        if (f.blindSpot) lines.push(`  - Blind spot: ${f.blindSpot}`);
-        if (f.minimalImprovement) lines.push(`  - Minimal improvement: ${f.minimalImprovement}`);
-      }
-    }
-  }
-  lines.push("");
-
-  lines.push("## ACP Capability Watchlist");
-  if (report.acpResearchNeeded.length === 0 && report.acpLowPassAgents.length === 0) {
-    lines.push("- (all tracked ACP agents stable)");
-  } else {
-    for (const item of report.acpResearchNeeded) {
-      lines.push(`- Version changed: \`${item.nodeId}/${item.agentId}\` (${item.previousVersion ?? "unknown"} -> ${item.version ?? "unknown"})`);
-    }
-    for (const lp of report.acpLowPassAgents) {
-      lines.push(`- Low empirical pass rate: \`${lp.nodeId}/${lp.agentId}\` (${lp.completedRuns}/${lp.totalRuns} ok = ${Math.round(lp.passRate * 100)}%, failed=${lp.failedRuns}, rework=${lp.reworkCount})`);
-    }
-  }
-  lines.push("");
-
-  if (report.suggestions?.length) {
-    lines.push("## 建议池（仅供审阅）", ...report.suggestions.map(p => `- ${p.title} — ${p.summary} (${p.evidenceRefs.join(", ")})`), "");
-  }
-  lines.push("## Evidence-Backed Evolution Proposals");
-  if (report.evolutionProposals.length === 0) {
-    lines.push("- (none)");
-  } else {
-    for (const prop of report.evolutionProposals) {
-      lines.push(`### [${prop.category}] ${prop.title}`);
-      lines.push(`- Summary: ${prop.summary}`);
-      lines.push(`- Rationale: ${prop.rationale}`);
-      lines.push(`- Evidence: ${prop.evidenceRefs.map((r) => `\`${r}\``).join(", ")}`);
-      if (prop.suggestedFiles.length > 0) {
-        lines.push(`- Suggested Files: ${prop.suggestedFiles.map((f) => `\`${f}\``).join(", ")}`);
-      }
-      lines.push("");
-    }
-  }
-
-  if (report.feedbackSignals.length > 0) {
-    lines.push("## Recent Negative / Correction Feedback");
-    for (const fb of report.feedbackSignals.slice(0, 15)) {
-      lines.push(`- [${fb.source}/${fb.kind}] id=\`${fb.id}\`${fb.taskId ? ` task=\`${fb.taskId}\`` : ""}${fb.note ? ` — ${fb.note}` : ""}`);
-    }
-    lines.push("");
-  }
-
-  if (report.gitDiffStat.trim()) {
-    lines.push("## Bounded Git Diff Summary");
-    lines.push("```text");
-    lines.push(report.gitDiffStat.trim());
-    lines.push("```");
-    lines.push("");
-  }
-
-  if (report.notes.length > 0) {
-    lines.push("## Notes");
-    for (const n of report.notes) {
-      lines.push(`- ${n}`);
-    }
-    lines.push("");
-  }
-
-  return lines.join("\n");
-}
-
 function emptyState(): PersistedDreamingState {
   return {
     schemaVersion: 1,
@@ -1137,7 +302,7 @@ export class DreamingService {
   private readonly traceStore?: TraceStore;
   private readonly gateway?: KernelGateway;
   private readonly decisionPointStore?: DecisionPointStore;
-  private readonly agenticAuditor?: DreamingAuditAgent;
+  private readonly agenticAuditor?: DreamAuditor;
   private readonly repoRoot?: string;
   private readonly nowFn: () => Date;
   private readonly gitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
@@ -2975,7 +2140,7 @@ export class DreamingService {
         ),
         evidenceRefs: [`acp_version:${acp.nodeId}:${acp.agentId}:${acp.previousVersion ?? "none"}->${acp.version ?? "unknown"}`],
         suggestedFiles: [
-          "assistant/src/agent/orchestration/executors/acp_registry.ts",
+          "assistant/src/agent/policy/acp_registry.ts",
           "assistant/src/agent/orchestration/acp_capability_store.ts",
         ],
       });

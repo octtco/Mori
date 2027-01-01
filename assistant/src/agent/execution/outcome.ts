@@ -1,103 +1,10 @@
 import type { SessionStatus, WorkAttemptRecord } from "../../types.ts";
-import { buildWorkNotice, classifyWorkAction, isWorkActionKind, type WorkNotice } from "./work_notice.ts";
-import type { DiagnosticInput } from "./work_diagnostics.ts";
+import { buildWorkNotice, classifyWorkAction, isWorkActionKind } from "./work_notice.ts";
 import { redactSecretString } from "../observability/redaction.ts";
+import type { ExecutionEvidence, ExecutionOutcome, ExecutionReport } from "../contracts/execution.ts";
+export type { ExecutionBlockReason, ExecutionEvidence, ExecutionOutcome, ExecutionOutcomeKind } from "../contracts/execution.ts";
 
 export type WorkAttemptStatus = WorkAttemptRecord["status"];
-
-export type ExecutionOutcomeKind =
-  | "succeeded"
-  | "blocked"
-  | "failed"
-  | "cancelled"
-  | "unknown"
-  | "no_change";
-
-export type ExecutionBlockReason =
-  | "approval_required"
-  | "approval_expired"
-  | "permission_denied"
-  | "isolation_unavailable"
-  | "scope_violation"
-  | "device_offline"
-  | "background_paused"
-  | "clarification_required"
-  | "needs_human"
-  | "exhausted_steps";
-
-export interface ExecutionEvidence {
-  finalMessageText?: string;
-  changedFiles?: string[];
-  headSha?: string | null;
-  patchSha256?: string | null;
-  toolSucceededCount?: number;
-  toolFailedCount?: number;
-  permissionDeniedCount?: number;
-  approvalExpiredCount?: number;
-  approvalId?: string | null;
-  negotiatedMode?: string | null;
-  isolationVerified?: boolean;
-}
-
-interface ExecutionReport {
-  notice?: WorkNotice;
-  diagnostic?: DiagnosticInput;
-}
-
-export type ExecutionOutcome = ExecutionReport & (
-  | {
-      kind: "succeeded";
-      taskId?: string;
-      attemptId?: string;
-      taskRevision?: number;
-      evidence?: ExecutionEvidence;
-    }
-  | {
-      kind: "blocked";
-      taskId?: string;
-      attemptId?: string;
-      taskRevision?: number;
-      reason: ExecutionBlockReason;
-      detail: string;
-      approvalId?: string | null;
-      evidence?: ExecutionEvidence;
-    }
-  | {
-      kind: "failed";
-      taskId?: string;
-      attemptId?: string;
-      taskRevision?: number;
-      reason: string;
-      errorCode?: string;
-      retryable: boolean;
-      evidence?: ExecutionEvidence;
-    }
-  | {
-      kind: "cancelled";
-      taskId?: string;
-      attemptId?: string;
-      taskRevision?: number;
-      reason: "user" | "superseded";
-      detail?: string;
-      evidence?: ExecutionEvidence;
-    }
-  | {
-      kind: "unknown";
-      taskId?: string;
-      attemptId?: string;
-      taskRevision?: number;
-      detail: string;
-      operationIds: string[];
-      evidence?: ExecutionEvidence;
-    }
-  | {
-      kind: "no_change";
-      taskId?: string;
-      attemptId?: string;
-      taskRevision?: number;
-      detail: string;
-      evidence?: ExecutionEvidence;
-    });
 
 export interface ReducedAttemptState extends ExecutionReport {
   attemptStatus: WorkAttemptStatus;

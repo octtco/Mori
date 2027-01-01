@@ -2,7 +2,8 @@ import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import type { DevicePlatform, StoredDataClass, WorkHandoffContext } from "../../types.ts";
 import type { ExternalExecutorUsage } from "../extensions/types.ts";
 import { redactSecretString } from "../observability/redaction.ts";
-import { ALL_ACP_AGENT_IDS, VALID_ACP_AGENT_IDS, type AcpAgentPresetId } from "./executors/acp_registry.ts";
+import { ALL_ACP_AGENT_IDS, VALID_ACP_AGENT_IDS } from "../policy/acp_registry.ts";
+import type { AcpAgentPresetId } from "../contracts/acp.ts";
 
 export const ALCOR_NODE_PROTOCOL_VERSION = 1;
 export const MAX_NODE_FRAME_BYTES = 4 * 1024 * 1024;

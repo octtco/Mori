@@ -14,8 +14,8 @@ import { buildTraceCarrier, getCurrentTraceContext, newSpanId, runWithTraceConte
 import type { TraceStore } from "../observability/trace_store.ts";
 import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
 import { toolTaskContext, type ToolTurnSource } from "./permission_policy.ts";
-import { writeToolReplay } from "./tool_replay_store.ts";
-import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+import { writeToolReplay } from "../replay/tool_replay_store.ts";
+import { parseToolArguments, reserveToolCallId } from "../model_wire/tool_calls.ts";
 
 export const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
 export const MAX_IDENTICAL_TOOL_CALLS_PER_TURN = 2;

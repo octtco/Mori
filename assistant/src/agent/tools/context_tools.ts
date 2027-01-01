@@ -1,7 +1,7 @@
 import { resolveEffectiveDataClass, toStoredDataClass } from "../../kernel/gateway.ts";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ChannelDataScope, StoredDataClass } from "../../types.ts";
-import { estimateTokens } from "../core/rolling_context.ts";
+import { estimateTokens } from "../model_wire/token_estimation.ts";
 import {
   formatWorkingStateBlock,
   type ContextCompressionRangeInput,

@@ -7,10 +7,11 @@
 | ID | 涉及范围 | 决策一句话 | 防范什么坑 |
 | :--- | :--- | :--- | :--- |
 | [D001](./D001-markdown-sot-and-hysteresis.md) | `cognition/`, `turn_loop.ts`, `db.ts` | 1C 纯 Markdown 记忆真源 + `20→60` 滞回窗口 | 双向同步冲突、滑窗每轮打穿 KV Cache |
-| [D002](./D002-wire-exact-tool-replay.md) | `tool_replay_store.ts`, `context_builder.ts`, `gateway.ts` | 本地侧车字节级工具回放 + 诚实回执 + 缓存分道 | `item_mutated` 缓存失配、模型误判空读 |
-| [D003](./D003-acp-boundaries-and-stall.md) | `acp_*.ts`, `execution_policy.ts`, `work_notice.ts` | 前台高信任与自进化强隔离分离 + `420s/180s` stall | 无人值守越权、短超时误杀大文件写入 |
-| [D004](./D004-evolution-apply-blocked.md) | `self_evolution_service.ts`, `routes.ts` | 审批后失败持久化 `apply_blocked` + 三态 `MERGE_HEAD` | 丢失审批态、把 git 报错误判为无合并冲突 |
+| [D002](./D002-wire-exact-tool-replay.md) | `replay/tool_replay_store.ts`, `context_builder.ts`, `gateway.ts` | 本地侧车字节级工具回放 + 诚实回执 + 缓存分道 | `item_mutated` 缓存失配、模型误判空读 |
+| [D003](./D003-acp-boundaries-and-stall.md) | `acp_*.ts`, `policy/acp_registry.ts`, `execution_policy.ts`, `work_notice.ts` | 前台高信任与自进化强隔离分离 + `420s/180s` stall | 无人值守越权、短超时误杀大文件写入 |
+| [D004](./D004-evolution-apply-blocked.md) | `self_evolution_service.ts`, `evolution_git.ts`, `server/routes/{approvals,evolution}.ts` | 审批后失败持久化 `apply_blocked` + 三态 `MERGE_HEAD` | 丢失审批态、把 git 报错误判为无合并冲突 |
 | [D005](./D005-relay-502-idle-timeout.md) | `server/server.ts`, `ops-huawei` Caddy | `Bun.serve` `idleTimeout: 120` 配 Caddy `keepalive 30s` | 空闲 10s 后反向代理复用断链触发 POST 502 |
+| [D006](./D006-zero-cycle-dag-and-modular-architecture.md) | `agent/{contracts,model_wire,policy,server/routes}/`, `bootstrap/`, `tests/support/architecture/` | AST 三图零环 DAG + 窄依赖领域路由 + 分阶段组合根 | 循环依赖回流、路由遮蔽、巨型入口高扇出耦合 |
 
 ## 怎么记（保持轻量）
 

@@ -1,6 +1,10 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
-import { createToolCallIdMap, parseToolArguments, splitTurnContextEnvelope } from "../core/rolling_context.ts";
-import { isDirector, extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamIdleTimeoutError, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
+import { createToolCallIdMap, parseToolArguments } from "../model_wire/tool_calls.ts";
+import { splitTurnContextEnvelope } from "../model_wire/turn_envelope.ts";
+import { isDirector, extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
+import { parseSseStream } from "./sse.ts";
+
+export { parseSseStream };
 
 export interface OpenAIResponsesOptions extends ProviderRetryOptions {
   apiKey: string; model: string; baseUrl?: string; fetchImpl?: typeof fetch;
@@ -27,46 +31,6 @@ function messageContent({ content, images }: ModelProviderRequest["messages"][nu
     ...(content ? [{ type: "input_text", text: content }] : []),
     ...images.map(({ mimeType, dataBase64 }) => ({ type: "input_image", image_url: `data:${mimeType};base64,${dataBase64}` })),
   ];
-}
-
-function readSseChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | undefined, idleMs: number) {
-  signal?.throwIfAborted();
-  return new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
-    const onAbort = () => fail(signal?.reason);
-    const timer = idleMs > 0 ? setTimeout(() => fail(new StreamIdleTimeoutError(idleMs)), idleMs) : undefined;
-    const cleanup = () => { if (timer !== undefined) clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
-    const fail = (err: unknown) => { cleanup(); reject(err); };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    reader.read().then((res) => { cleanup(); resolve(res); }, (err) => fail(new StreamInterruptedError("Provider stream read failed.", { cause: err })));
-  });
-}
-
-/** Pure SSE frame parser shared across OpenAI, Anthropic, and Chat Completions adapters. */
-export async function* parseSseStream(body: ReadableStream<Uint8Array>, signal?: AbortSignal, idleTimeoutMs = 120_000): AsyncGenerator<{ event: string; data: string }, void, unknown> {
-  const reader = body.getReader(), decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    for (;;) {
-      const { done, value } = await readSseChunk(reader, signal, idleTimeoutMs);
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        if (!frame.trim()) continue;
-        let event = "message";
-        const dataLines: string[] = [];
-        for (const line of frame.split(/\r?\n/)) {
-          if (line.startsWith("event:")) event = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-        }
-        if (dataLines.length) yield { event, data: dataLines.join("\n") };
-      }
-    }
-  } finally {
-    void reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
 }
 
 export class OpenAIResponsesProvider implements ModelProvider {

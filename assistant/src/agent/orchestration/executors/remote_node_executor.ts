@@ -5,7 +5,8 @@ import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import { getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
 import type { TraceStore } from "../../observability/trace_store.ts";
 import type { DeviceNodeHub } from "../device_node_hub.ts";
-import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId } from "./acp_registry.ts";
+import { VALID_ACP_AGENT_IDS } from "../../policy/acp_registry.ts";
+import type { AcpAgentPresetId } from "../../contracts/acp.ts";
 
 export interface RemoteTaskExecutionRequest extends TaskExecutionRequest {
   nodeId?: string;

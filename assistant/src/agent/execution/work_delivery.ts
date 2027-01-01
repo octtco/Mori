@@ -1,51 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import type { SessionRecord, StructuredFactCard, TraceRootKind } from "../../types.ts";
+import type { SessionRecord } from "../../types.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
 import { buildTraceCarrier } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import { buildWorkNotice, sanitizePauseSummary } from "./work_notice.ts";
-import type { WorkTaskSpec } from "./work_sessions.ts";
-
-type DeliveryTrace = { traceId: string; spanId: string; rootKind: TraceRootKind };
-export interface WorkDeliveryIntent {
-  eventId: string;
-  deliveryKey: string;
-  attentionLevel: "L0" | "L1" | "L2";
-  kind: "completed" | "paused" | "clarification" | "waiting_for_device" | "failed" | "cancelled";
-  state: "pending" | "claimed" | "delivered" | "suppressed";
-  batchId?: string | null;
-  leaseUntil?: string | null;
-  deliveredMessageId?: string | null;
-  approvalId?: string | null;
-  approvalAlreadyNotified?: boolean;
-  factCard?: StructuredFactCard;
-  summaryPayload?: { output: string; length: number; artifactId?: string; trace?: DeliveryTrace; midTaskDisconnect?: boolean };
-  createdAt: string;
-  updatedAt: string;
-}
-
-export function parseDeliveryIntent(raw: WorkDeliveryIntent | null | undefined): WorkDeliveryIntent | null {
-  if (!raw) return null;
-  const p = raw.summaryPayload, card = raw.factCard;
-  if (typeof raw.eventId !== "string" || !raw.eventId || typeof raw.deliveryKey !== "string"
-    || !["pending", "claimed", "delivered", "suppressed"].includes(raw.state)
-    || !["completed", "paused", "clarification", "waiting_for_device", "failed", "cancelled"].includes(raw.kind)
-    || !["L0", "L1", "L2"].includes(raw.attentionLevel)
-    || (raw.attentionLevel !== "L0" && (raw.kind === "completed") !== (raw.attentionLevel === "L1"))
-    || (raw.attentionLevel === "L0" && raw.state !== "suppressed")
-    || typeof raw.createdAt !== "string" || typeof raw.updatedAt !== "string"
-    || !Number.isFinite(Date.parse(raw.createdAt)) || !Number.isFinite(Date.parse(raw.updatedAt))
-    || (raw.state === "claimed" && (!raw.batchId || !Number.isFinite(Date.parse(raw.leaseUntil ?? ""))))
-    || [raw.batchId, raw.leaseUntil, raw.deliveredMessageId, raw.approvalId].some((v) => v != null && typeof v !== "string")
-    || (raw.state === "delivered" && !raw.deliveredMessageId)
-    || (p != null && (typeof p.output !== "string" || !Number.isSafeInteger(p.length) || p.length < p.output.length
-      || (p.artifactId !== undefined && typeof p.artifactId !== "string")
-      || (p.trace && (typeof p.trace.traceId !== "string" || typeof p.trace.spanId !== "string"))))
-    || (card != null && (card.kind !== "work_session" || !Array.isArray(card.items)
-      || card.items.some((item) => !item || typeof item.label !== "string" || typeof item.status !== "string")))) return null;
-  return { ...raw, approvalAlreadyNotified: raw.approvalAlreadyNotified === true };
-}
+import type { DeliveryItem, WorkDeliveryIntent, WorkTaskSpec } from "./work_contracts.ts";
+export type { DeliveryItem, WorkDeliveryIntent } from "./work_contracts.ts";
+export { parseDeliveryIntent } from "./work_spec_parser.ts";
 
 export function isPending(intent?: WorkDeliveryIntent | null): intent is WorkDeliveryIntent & { state: "pending" | "claimed" } {
   return intent?.state === "pending" || intent?.state === "claimed";
@@ -72,7 +34,6 @@ export function deliveryIntent(session: SessionRecord, kind: WorkDeliveryIntent[
   };
 }
 
-export type DeliveryItem = { work: SessionRecord; spec: WorkTaskSpec; intent: WorkDeliveryIntent; parentId: string };
 type Digest = { text: string; digestedByCompanion: boolean; handoffTraceId?: string | null; handoffSpanId?: string | null };
 type Queue = { parentId: string; keys: Map<string, string>; timer?: ReturnType<typeof setTimeout>; waiting?: boolean };
 
@@ -328,4 +289,3 @@ export class WorkDeliveryCoordinator {
     return { message, trace };
   }
 }
-

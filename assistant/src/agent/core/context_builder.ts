@@ -15,9 +15,13 @@ import type {
 import type { ContextContributor } from "../extensions/types.ts";
 import { INLINE_CARDS_PROMPT_SECTION, projectAssistantContentForHistory } from "../cards/inline_cards_service.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
-import { applyTurnContextEnvelope, estimateTokens, formatLocalTimestamp, formatUserMessageEnvelope, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
-import { readToolReplay, removeToolReplay } from "./tool_replay_store.ts";
-import type { ContextWorkingState } from "./segmented_context.ts";
+import { applyTurnContextEnvelope, formatUserMessageEnvelope } from "../model_wire/turn_envelope.ts";
+import { estimateTokens } from "../model_wire/token_estimation.ts";
+import { formatLocalTimestamp } from "../model_wire/time.ts";
+import { parseToolArguments, reserveToolCallId } from "../model_wire/tool_calls.ts";
+import { readToolReplay, removeToolReplay } from "../replay/tool_replay_store.ts";
+import { clearedToolOutput, EXCLUDE_CLEAR_TOOLS, type ContextWorkingState } from "./context_contracts.ts";
+export { clearedToolOutput, EXCLUDE_CLEAR_TOOLS } from "./context_contracts.ts";
 
 // --- Image Attachment Storage & Validation ---
 
@@ -126,7 +130,6 @@ const RECENT_TOOL_TRACE_MESSAGES = 4;
 const PROMPT_CACHE_WARM_WINDOW_MS = 15 * 60_000;
 const TOOL_CLEAR_COLD_THRESHOLD_CHARS = 4_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
-export const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_history", "context_read_range", "context_outline"]);
 export const PRIVATE_SCOPE_TOOLS = new Set([
   "local_fs_read",
   "local_fs",
@@ -1150,15 +1153,6 @@ function formatHistoryMessageContent(msg: ContextMessage, options: { annotateUse
   }
   const suffix = notes.length ? ` | ${notes.join(" | ")}` : "";
   return `[系统记录 · ${ts} · id=${msg.id} · 来源=${source}${suffix}]\n${content}`;
-}
-
-export function clearedToolOutput(entry: PersistedToolTraceEntry): string {
-  const error = entry.errorText ? `; error=${entry.errorText.slice(0, 200)}` : "";
-  if (entry.outputChars === undefined) return `[tool output cleared; status=${entry.status}${error}]`;
-  const note = entry.status === "completed" && entry.outputChars > 0
-    ? "original turn received tool output; this is not an empty or failed read"
-    : "only the historical output was removed";
-  return `[tool output cleared from history for context budget; tool=${entry.toolName}; status=${entry.status}; originalOutputChars=${entry.outputChars}; ${note}${error}]`;
 }
 
 export function sameProjection(value: unknown, current: ModelProjection): boolean {

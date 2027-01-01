@@ -1,5 +1,6 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ToolDescriptor } from "../../types.ts";
-import { currentTurnToolOutputs, stripTurnContext } from "../core/rolling_context.ts";
+import { currentTurnToolOutputs } from "../model_wire/conversation.ts";
+import { stripTurnContext } from "../model_wire/turn_envelope.ts";
 
 export interface MockModelOptions {
   model?: string; chunkDelayMs?: number;

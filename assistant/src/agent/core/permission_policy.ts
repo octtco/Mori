@@ -7,6 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
+import type { BrowserElement } from "../extensions/types.ts";
+export type { BrowserElement } from "../extensions/types.ts";
 
 export interface ActionIntent {
   capability: "fs" | "process" | "browser" | "pim" | "acp";
@@ -172,15 +174,6 @@ const BROWSER_CREDENTIAL_OR_SUBMIT_RE =
   /(?:\b(?:password|passwd|passcode|otp|2fa|totp|mfa|captcha|verify[-_\s]?code|auth[-_\s]?code|oauth|sso|passkey|submit|confirm|authorize)\b|密码|验证码|二次验证|双重验证|人机验证|授权|扫码|提交|确认登录|立即登录|手机登录|注册账号)/i;
 
 const BROWSER_LOW_RISK_ACTIONS = new Set(["scroll", "wait", "resume"]);
-
-export interface BrowserElement {
-  ref?: string;
-  selector?: string;
-  role?: string;
-  name?: string;
-  container?: string;
-  form?: string;
-}
 
 export function classifyBrowserActRisk(args: Record<string, unknown>, element?: BrowserElement): BrowserActRiskVerdict {
   const action = String(args.action ?? "").toLowerCase();

@@ -1,23 +1,15 @@
 import fs from "node:fs";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { SideEffectLedger } from "../../kernel/tool_gateway.ts";
-import type { ApprovalRequestRecord, DeviceContext, MessageRecord, SessionRecord } from "../../types.ts";
+import type { ApprovalRequestRecord, MessageRecord, SessionRecord } from "../../types.ts";
 import { isHardRedLineAllowPattern, type PermissionPolicyManager } from "../core/permission_policy.ts";
-import type { AssistantRuntime } from "../core/turn_loop.ts";
+import type {
+  AcpPermissionPort, ApprovalDecision, ApprovalRuntimePort, ResolutionOptions, WorkApprovalPort,
+} from "../contracts/approval.ts";
+import type { WorkNotice } from "../contracts/execution.ts";
 import { redactSecretString } from "../observability/redaction.ts";
-import type { AcpExecutor } from "../orchestration/executors/acp_executor.ts";
-import type { WorkNotice } from "./work_notice.ts";
-import type { WorkSessionManager, WorkTaskSpec } from "./work_sessions.ts";
+import type { WorkTaskSpec } from "./work_contracts.ts";
 
-type Decision = "approve" | "reject" | "expire" | "revoke";
-interface ResolutionOptions {
-  note?: string;
-  remember?: boolean;
-  allowSimilar?: boolean;
-  optionId?: string;
-  device?: DeviceContext;
-  viaChat?: boolean;
-}
 interface Permission {
   workSessionId: string;
   agentId: string;
@@ -48,8 +40,8 @@ export function inlineAcpApproval(a: ApprovalRequestRecord): ApprovalRequestReco
 }
 
 export class ApprovalCoordinator {
-  constructor(private db: KernelDatabase, private ledger: SideEffectLedger, private runtime: AssistantRuntime,
-    private work: WorkSessionManager, private executor: AcpExecutor, private policy: PermissionPolicyManager) {}
+  constructor(private db: KernelDatabase, private ledger: SideEffectLedger, private runtime: ApprovalRuntimePort,
+    private work: WorkApprovalPort, private executor: AcpPermissionPort, private policy: PermissionPolicyManager) {}
 
   chatSessionId(owner: SessionRecord) {
     if (owner.kind === "bot") return owner.id;
@@ -135,7 +127,7 @@ export class ApprovalCoordinator {
     return null;
   }
 
-  resolve(id: string, decision: Decision, options: ResolutionOptions = {}) {
+  resolve(id: string, decision: ApprovalDecision, options: ResolutionOptions = {}) {
     const { approval, message, error } = this.db.raw.transaction(() => {
       const a = this.ledger.getApproval(id);
       if (!a?.details.acpPermission || a.status !== "pending") throw new Error("审批已处理或不存在。");

@@ -13,19 +13,22 @@ import type {
   ModelToolCall,
   ToolDescriptor,
 } from "../../types.ts";
-import { formatLocalTimestamp, isTruncatedFinishReason } from "../core/rolling_context.ts";
+import { formatLocalTimestamp } from "../model_wire/time.ts";
+import { isTruncatedFinishReason } from "../model_wire/conversation.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { getCurrentTraceContext } from "../observability/trace_context.ts";
 import type { TraceQueryService } from "../observability/trace_queries.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
-import type { DecisionPointRubric } from "../eval/decision_point_store.ts";
 import type {
+  DreamAuditor, DreamingAuditDecisionPointCandidate, DreamingAuditResult, DreamingAuditRunInput,
   DreamEvolutionProposalDraft,
   DreamProposalCategory,
   DreamTracePainPoint,
   DreamUxFrictionEpisode,
   DreamUxReflectionFinding,
-} from "./dreaming_service.ts";
+} from "./dreaming_contracts.ts";
+
+export type { DreamingAuditDecisionPointCandidate, DreamingAuditResult, DreamingAuditRunInput };
 
 export interface DreamingAuditAgentDeps {
   dataDir: string;
@@ -46,42 +49,6 @@ export interface DreamingAuditAgentDeps {
   maxSteps?: number;
   timeoutMs?: number;
   maxOutputTokens?: number;
-}
-
-export interface DreamingAuditRunInput {
-  windowHours: number;
-  nowDate: Date;
-  headSha: string | null;
-  painPoints?: readonly DreamTracePainPoint[];
-  uxFrictionEpisodes?: readonly DreamUxFrictionEpisode[];
-}
-
-export interface DreamingAuditDecisionPointCandidate {
-  sessionId: string;
-  messageId: string;
-  traceId?: string | null;
-  title?: string;
-  rubric: Partial<DecisionPointRubric>;
-}
-
-export interface DreamingAuditResult {
-  ok: boolean;
-  markdownReport: string | null;
-  summary: string | null;
-  healthScore: number | null;
-  findings: DreamUxReflectionFinding[];
-  decisionPointCandidates: DreamingAuditDecisionPointCandidate[];
-  evolutionProposals: DreamEvolutionProposalDraft[];
-  stepsUsed: number;
-  toolCallsUsed: number;
-  truncated?: boolean;
-  reportTruncated?: boolean;
-  reportTruncationReason?: string;
-  structuredRecovered?: boolean;
-  structuredRecoveryFailed?: boolean;
-  structuredExtractionTruncated?: boolean;
-  structuredExtractionTruncationReason?: string;
-  error?: string;
 }
 
 const DEFAULT_MAX_STEPS = 18;
@@ -372,7 +339,7 @@ function detectSiblingClientRepo(repoRoot: string | undefined): string | null {
   return null;
 }
 
-export class DreamingAuditAgent {
+export class DreamingAuditAgent implements DreamAuditor {
   private readonly dataDir: string;
   private readonly db: KernelDatabase;
   private readonly gateway?: KernelGateway;

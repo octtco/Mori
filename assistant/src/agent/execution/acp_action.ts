@@ -1,7 +1,7 @@
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import type { AcpPermissionRequest } from "../orchestration/executors/acp_client.ts";
+import type { AcpPermissionRequest } from "../contracts/acp.ts";
 
 export const SHELL_TOOL_KINDS = new Set(["execute", "shell", "terminal", "command"]);
 export const SHELL_TOOL_NAMES = new Set([

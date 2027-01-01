@@ -1,15 +1,16 @@
 import { proposalPriority, rankCandidates } from "./evolution_candidates.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import type { ExecutionBlockReason, ExecutionOutcomeKind } from "../execution/outcome.ts";
+import type { ExecutionBlockReason, ExecutionOutcomeKind } from "../contracts/execution.ts";
 import { getCurrentTraceContext, isValidTraceId, newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpCapabilityRosterSnapshot, AcpCapabilityStore, AcpRosterEntry } from "./acp_capability_store.ts";
-import type { DreamEvolutionProposalDraft, DreamReport, DreamingService } from "./dreaming_service.ts";
+import type { DreamEvolutionProposalDraft } from "./dreaming_contracts.ts";
+import type { DreamReport, DreamingService } from "./dreaming_service.ts";
 import {
   formatStructuredFindingLine,
   validateStructuredReviewReport,
   type StructuredReviewFinding,
-} from "./evolution_review.ts";
+} from "../execution/structured_review.ts";
 import {
   DIFF_LIMITS,
   type DiffBudget,

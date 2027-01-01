@@ -5,7 +5,7 @@
 ## 项目速览
 
 - `assistant/src/kernel/`：不可自改内核（5 文件，单向依赖 `kernel ← agent`，由 `arch_guard.test.ts` 守卫）。
-- `assistant/src/agent/`：核心业务逻辑；前端兄弟仓在 `../personal-agent-apps`（契约见 `contracts/wire_contract_v1.json`）。
+- `assistant/src/agent/`：核心业务逻辑（严格无环分层 DAG，路由位于 `server/routes/`，分阶段装配位于 `src/bootstrap/`）；前端兄弟仓在 `../personal-agent-apps`（隔离 worktree 验证时用 `ALCOR_APPS_DIR=<path>` 指定前端目录，契约见 `contracts/wire_contract_v1.json`）。
 - `pipeline/`：Python 采集管线，默认冻结，除非明确要求否则不动。
 
 ## 动手前按需看

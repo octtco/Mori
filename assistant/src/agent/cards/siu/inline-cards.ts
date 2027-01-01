@@ -1,4 +1,4 @@
-import { compileCard, defaults, evaluateCard, staticCard, visible, unavailable, type Policy } from './formula.ts';
+import { compileCard, type Policy } from "./formula.ts";
 import { findClosingBrace } from './expression.ts';
 /**
  * 回复正文里的卡片：`<card …>…</card>`，里面是 Markdown 加组件标签（写法规格见票 408 的 syntax.md）。
@@ -8,48 +8,35 @@ import { findClosingBrace } from './expression.ts';
  * 宽松原则：写错了不吃亏——能用的部分照常显示，问题记进 issues；不认识的属性忽略，漏了结束标签到结尾补上，
  * 解析不了的部分当普通文字。只有 T 写法；另外代码块里只有一张 `<card>…</card>`、没有别的内容时也当卡片（模型常这么包）。
  */
-import type { Card, CardActionResult, CardBadge, CardBadgeTone, CardBarItem, CardBars, CardButton, CardCalloutTone, CardElement, CardInlineSource, CardItem, CardShare, CardShareItem, CardShareStyle, CardStat, CardStatTone, CardState, CardTable, CardText, CardTextWithBadges, CardTimeline, CardTimelineEvent, CardTrend, CardTrendPoint, CardTrendSeries, CardTrendStyle } from "./types.ts";
+import type {
+  Card, CardBadge, CardBadgeTone, CardBarItem, CardButton, CardCalloutTone, CardElement, CardInlineSource,
+  CardItem, CardShare, CardShareItem, CardShareStyle, CardStatTone, CardState, CardTable, CardText,
+  CardTextWithBadges, CardTimelineEvent, CardTrendPoint, CardTrendSeries, CardTrendStyle,
+} from "./types.ts";
+import { cardTitle } from "./card_metadata.ts";
+import { classifyCard, collectCardControls as collect, HTTP_URL, isActionButton } from "./card_actions.ts";
+/** 卡片里能用的图标（web/src/icons.tsx 的名字）；速查里列的常用几个在前。生造的名字忽略并记一条。 */
+import { CARD_ICONS, checkExtensions, safeHttps, validIconName, validName, validScore, MAX_CARD_BYTES, MAX_CARD_ELEMENTS } from "./semantic.ts";
+import { parseDecimal, checkNumericFieldValue, sliderScale } from "./numeric-fields.ts";
+import { cardElementChildren, isCardField, type CardField as Field } from "./card-tree.ts";
+import { textOf, parseShareNumber, formatShareValue, parseNumericToken, mergeTrendLabels } from "./card_charts.ts";
+import {
+  type CardIssue, type ReplySegment, type ReplyPlainTextRecords, replyPlainText as renderReplyPlainText,
+  replyHistoryText as renderReplyHistory,
+} from "./card_plaintext.ts";
 
-/** 内部选项值：选择题开启 allow-custom 且用户选择「自己写」时使用。 */
-export const CUSTOM_OPTION_VALUE = "__custom__";
-
-export interface CardIssue {
-  severity: "warning" | "error";
-  code: string;
-  /** 给模型看的说明：哪里写错了、该怎么写 */
-  message: string;
-}
-
-/** 回复切开的一段：文字照旧是气泡，卡片用 CardView。 */
-export type ReplySegment =
-  | { type: "text"; text: string }
-  | {
-      type: "card";
-      card: Card;
-      issues: CardIssue[];
-      /** 还在写：没闭合、最后一个标签可能没写完 */
-      streaming: boolean;
-      /** Runtime-only guard for a closed card in a still-streaming reply. */
-      readonly replyStreaming?: true;
-      /** 卡片是否真的闭合（写了 </card> 或自闭合 <card …/>） */
-      closed: boolean;
-      /** 解析或自动修复是否影响了字段、按钮等交互语义；为 true 时交互部分只读、不建记录 */
-      interactionBroken: boolean;
-      /** 这张卡在回复里的原文摘要，用来与记录里的 source 核对归属 */
-      digest: string;
-      /**
-       * Runtime-only (not serialized). Where this card sits in the reply, as `[start, end)` offsets into the source with
-       * line endings normalized to `\n`. Replacing this slice swaps in a rewritten card.
-       */
-      readonly range: readonly [number, number];
-      /**
-       * Runtime-only (not serialized). True when the fallback is visible to the user: a half-written tag was cut off,
-       * fields or buttons fell back to read-only, or component markup ended up as text.
-       * Missing `</card>` tags, unknown attributes and similar slips that render as
-       * intended stay false. Always false while the card is still streaming.
-       */
-      readonly degraded: boolean;
-    };
+export { cardButtonAction, cardIsQuickChoice, classifyCard, CUSTOM_OPTION_VALUE, type CardButtonAction, type CardKind } from "./card_actions.ts";
+export { CARD_ICONS };
+export {
+  SHARE_MAX_VISIBLE, computeSharePercentages, formatSharePercent, formatShareNumber, formatShareValue,
+  type ShareDisplayItem, parseNumericToken, type TrendPointDisplay, type TrendSeriesDisplay,
+  prepareTrendSeries, trendDomain, tidyTrendDomain, trendLabelIndices, trendXPositions, type BarDisplayItem,
+  prepareBarItems, prepareShareItems,
+} from "./card_charts.ts";
+export {
+  type CardIssue, type ReplySegment, formatCardIssues, type CardPlainTextOptions, cardPlainText,
+  cardRecordPlainText, cardHistorySummary,
+} from "./card_plaintext.ts";
 
 type CardSegment = Extract<ReplySegment, { type: "card" }>;
 
@@ -76,10 +63,6 @@ interface ScannedTag {
   raw: string;
 }
 
-/** 卡片里能用的图标（web/src/icons.tsx 的名字）；速查里列的常用几个在前。生造的名字忽略并记一条。 */
-import { CARD_ICONS, checkExtensions, safeHttps, validIconName, validName, validScore, MAX_CARD_BYTES, MAX_CARD_ELEMENTS } from "./semantic.ts";
-import { parseDecimal, checkNumericFieldValue, sliderScale } from "./numeric-fields.ts";
-export { CARD_ICONS };
 const CARD_ICON_SET = new Set<string>(CARD_ICONS);
 const ICON_ALIASES: Record<string, string> = {
   link: "out", calendar: "cal", warning: "alert", download: "dl", document: "doc", terminal: "term", settings: "gear",
@@ -89,7 +72,6 @@ const ICON_ALIASES: Record<string, string> = {
 };
 const ICON_PACK_PREFIX = /^(?:fa[srb]?|mdi|lucide)[-_:]|^icon[-_]/;
 
-const HTTP_URL = /^https?:\/\//i;
 const IMAGE_URL = /^(?:https:\/\/|data:image\/)/i;
 const TABLE_ROW = /^\s*\|.*\|\s*$/;
 const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
@@ -275,9 +257,6 @@ const trim = (s: string | undefined): string | undefined => {
   const t = s?.trim();
   return t ? t : undefined;
 };
-
-/** 卡片里的文本（字符串或 { content }）取成普通字符串。 */
-const textOf = (value: CardText | undefined): string => (typeof value === "string" ? value : value?.content ?? "");
 
 const splitPipe = (raw: string | undefined): string[] =>
   raw ? raw.split(/\s*\|\s*/).map((s) => s.trim()).filter(Boolean) : [];
@@ -887,39 +866,7 @@ function parseProse(md: string, ctx: Ctx): CardElement[] {
   flush();
   return out;
 }
-import { cardTitle } from "./validate.ts";
-
-import { cardElementChildren, isCardField, type CardField as Field } from "./card-tree.ts";
 type Button = CardButton;
-
-export type CardButtonAction =
-  | { kind: "link"; url: string }
-  | { kind: "invalid_link"; rawUrl: string }
-  | { kind: "action" };
-
-/** 按钮的统一行为判定：分类和点击共用。链接优先于 submit，无效链接保留链接意图，不当作回话动作。 */
-export function cardButtonAction(button: Pick<CardButton, "behaviors" | "invalid_url">): CardButtonAction {
-  if (typeof button.invalid_url === "string") {
-    return { kind: "invalid_link", rawUrl: button.invalid_url };
-  }
-  const url = button.behaviors?.find((b) => b.type === "open_url")?.default_url;
-  if (url !== undefined) {
-    return HTTP_URL.test(url) ? { kind: "link", url } : { kind: "invalid_link", rawUrl: url };
-  }
-  return { kind: "action" };
-}
-
-const isActionButton = (button: Button): boolean =>
-  cardButtonAction(button).kind === "action";
-
-/** 递归收集字段和按钮 */
-function collect(elements: readonly CardElement[], fields: Field[], buttons: Button[]): void {
-  for (const el of elements) {
-    if (isCardField(el)) fields.push(el);
-    if (el.tag === "button") buttons.push(el);
-    collect(cardElementChildren(el), fields, buttons);
-  }
-}
 
 function nextAutoName(ctx: Ctx): string {
   ctx.auto += 1;
@@ -984,290 +931,7 @@ function buildButton(ctx: Ctx, attrs: AttrMap, inner: string, secure = false): C
   };
 }
 
-const SHARE_VALUE_RE = /^([+-]?\d[\d,]*(?:\.\d+)?)\s*(%)?$/;
 const SHARE_CHILD_TAGS = new Set(["part", "item", "slice", "bar"]);
-/** 占比组件最多单独展示的项数：超过时前 7 项照常画，后面的合成「其他」。 */
-export const SHARE_MAX_VISIBLE = 8;
-
-/** 解析占比项的数值：支持整数、小数、千分位逗号和末尾 %；负数或非数字返回 null。 */
-function parseShareNumber(raw: string | undefined): { num: number; raw: string; percent: boolean } | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  const m = trimmed.match(SHARE_VALUE_RE);
-  if (!m) return null;
-  const num = Number(m[1]!.replace(/,/g, ""));
-  if (!Number.isFinite(num)) return null;
-  return { num, raw: trimmed, percent: Boolean(m[2]) };
-}
-
-/** 按最大余数法算整数百分比，保证合计 100%；原值 > 0 但四舍五入为 0 的项，显示层另标 `<1%`。 */
-export function computeSharePercentages(values: number[]): number[] {
-  const total = values.reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
-  if (total <= 0) return values.map(() => 0);
-  const exact = values.map((v) => (v > 0 ? (v / total) * 100 : 0));
-  const floors = exact.map((x) => Math.floor(x));
-  let remainder = 100 - floors.reduce((a, b) => a + b, 0);
-  const order = exact
-    .map((x, idx) => ({ idx, frac: Math.round((x - floors[idx]!) * 1e9), val: values[idx]! }))
-    .filter((entry) => entry.val > 0)
-    .sort((a, b) => b.frac - a.frac || b.val - a.val || a.idx - b.idx);
-  for (let k = 0; k < order.length && remainder > 0; k += 1) {
-    floors[order[k]!.idx]! += 1;
-    remainder -= 1;
-  }
-  return floors;
-}
-
-/** 格式化百分比文字：非零极小项显示 `<1%`，避免把真实占比画成 `0%`。 */
-export function formatSharePercent(pct: number, value: number): string {
-  if (value > 0 && pct === 0) return "<1%";
-  return `${pct}%`;
-}
-
-/** 格式化数字（去掉浮点尾噪，按千分位排版）。 */
-export function formatShareNumber(value: number): string {
-  const clean = Number(value.toFixed(6));
-  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(clean);
-}
-
-/** 格式化占比项的数值：照模型写的原样显示，不重复拼单位。 */
-export function formatShareValue(item: { value: number; raw_value?: string }, unit?: string): string {
-  const base = item.raw_value?.trim() || formatShareNumber(item.value);
-  const u = unit?.trim();
-  if (!u) return base;
-  if (base.endsWith(u)) return base;
-  if (u === "%" || u === "‰" || u.startsWith("°")) return `${base}${u}`;
-  return `${base} ${u}`;
-}
-
-export interface ShareDisplayItem {
-  label: string;
-  value: number;
-  raw_value?: string;
-  note?: string;
-  pct: number;
-  pctText: string;
-  valueText: string;
-  /** 是否为超过 8 项后合并出来的「其他」 */
-  merged?: boolean;
-  /** 合并了多少项 */
-  mergedCount?: number;
-}
-
-/** 解析一个数值写法：数字可带千分位、正负号，后面可跟 % 或单位；取数字部分，原文留着照原样显示。 */
-export function parseNumericToken(raw: string | undefined): { num: number; raw: string; suffix: string } | null {
-  const trimmed = raw?.trim();
-  if (!trimmed) return null;
-  const m = trimmed.match(/^([+-]?\d[\d,]*(?:\.\d+)?)\s*(.*)$/);
-  if (!m) return null;
-  const num = Number(m[1]!.replace(/,/g, ""));
-  if (!Number.isFinite(num)) return null;
-  return { num, raw: trimmed, suffix: (m[2] ?? "").trim() };
-}
-
-export interface TrendPointDisplay {
-  label: string;
-  value: number | null;
-  raw_value?: string;
-  valueText: string;
-}
-
-export interface TrendSeriesDisplay {
-  label?: string;
-  points: TrendPointDisplay[];
-}
-
-/** 把多条线的标签按原有先后合并成一条横轴，不打乱任何一条线里的顺序。 */
-function mergeTrendLabels(sequences: string[][]): string[] {
-  const axis: string[] = [];
-  for (const seq of sequences) {
-    for (let i = 0; i < seq.length; i += 1) {
-      const label = seq[i]!;
-      if (axis.includes(label)) continue;
-      let insertAt = -1;
-      for (let j = i + 1; j < seq.length; j += 1) {
-        const pos = axis.indexOf(seq[j]!);
-        if (pos !== -1) { insertAt = pos; break; }
-      }
-      if (insertAt === -1) axis.push(label);
-      else axis.splice(insertAt, 0, label);
-    }
-  }
-  return axis;
-}
-
-/** 供渲染使用：把趋势的点整理成显示文本，多条线按标签对齐（缺测保留 null），数值照模型写的原样拼上单位。 */
-export function prepareTrendSeries(series: CardTrendSeries[], unit?: string): TrendSeriesDisplay[] {
-  const raw: TrendSeriesDisplay[] = series.map((item) => ({
-    ...(item.label ? { label: textOf(item.label) } : {}),
-    points: item.points.map((point) => ({
-      label: textOf(point.label),
-      value: point.value === null ? null : point.value,
-      ...(point.raw_value ? { raw_value: point.raw_value } : {}),
-      valueText: point.value === null ? "—" : formatShareValue({ value: point.value, raw_value: point.raw_value }, unit),
-    })),
-  }));
-  if (raw.length <= 1) return raw;
-  const firstLabels = raw[0]!.points.map((p) => p.label);
-  const alreadyAligned = raw.every(
-    (item) => item.points.length === firstLabels.length && item.points.every((p, idx) => p.label === firstLabels[idx]),
-  );
-  if (alreadyAligned) return raw;
-  const axis = mergeTrendLabels(raw.map((item) => item.points.map((p) => p.label)));
-  return raw.map((item) => {
-    const byLabel = new Map<string, TrendPointDisplay>();
-    for (const pt of item.points) byLabel.set(pt.label, pt);
-    return {
-      ...(item.label ? { label: item.label } : {}),
-      points: axis.map((label) => byLabel.get(label) ?? { label, value: null, valueText: "—" }),
-    };
-  });
-}
-
-/** 趋势图的纵轴范围：折线按数据的最小最大值上下留一点空；柱状模式的上下界一定包含 0（全负、混合、全零都在图里）。 */
-export function trendDomain(
-  series: Array<{ points: Array<{ value: number | null }> }>,
-  style: CardTrendStyle = "line",
-): { min: number; max: number } {
-  const values = series
-    .flatMap((item) => item.points.map((point) => point.value))
-    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-  if (!values.length) return { min: 0, max: 1 };
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  if (min === 0 && max === 0) return { min: 0, max: 1 };
-  if (style === "bar") return { min: Math.min(0, min), max: Math.max(0, max) };
-  const pad = min === max ? Math.abs(min) * 0.1 || 1 : (max - min) * 0.12;
-  // 单侧数据（包括以零为端点的曲线）的留白不跨越零点。
-  return {
-    min: min >= 0 ? Math.max(0, min - pad) : min - pad,
-    max: max <= 0 ? Math.min(0, max + pad) : max + pad,
-  };
-}
-
-/** 把刻度取成 1、2、5 乘 10 的幂这样的整数步长，上下各扩到这个步长的整数倍。 */
-export function tidyTrendDomain(domain: { min: number; max: number }): { min: number; max: number } {
-  const span = domain.max - domain.min;
-  if (!(span > 0)) return domain;
-  const rough = span / 4;
-  const exp = Math.floor(Math.log10(rough));
-  const base = rough / 10 ** exp;
-  const step = (base <= 1 ? 1 : base <= 2 ? 2 : base <= 5 ? 5 : 10) * 10 ** exp;
-  return { min: Math.floor(domain.min / step) * step || 0, max: Math.ceil(domain.max / step) * step || 0 };
-}
-
-/** 横轴标签最多显示几个：点太多时隔几个显示一个，第一个和最后一个总是显示。 */
-export function trendLabelIndices(count: number, maxLabels = 6): number[] {
-  if (count <= 0) return [];
-  if (count <= maxLabels) return Array.from({ length: count }, (_, idx) => idx);
-  const out = [0];
-  const stride = Math.ceil((count - 1) / (maxLabels - 1));
-  for (let idx = stride; idx < count - 1; idx += stride) out.push(idx);
-  out.push(count - 1);
-  return out;
-}
-
-/** 横轴标签（也是柱子）在绘图区里的横向位置，px：折线对着点，柱子对着柱子中心。 */
-export function trendXPositions(count: number, plotWidth: number, style: CardTrendStyle, gap = 2): number[] {
-  if (count <= 0) return [];
-  if (style !== "bar") return Array.from({ length: count }, (_, index) => (count > 1 ? (index / (count - 1)) * plotWidth : plotWidth / 2));
-  // 柱子是等宽槽位排的（槽位之间留 gap），每个标签对着自己那个槽位的中心
-  const slot = Math.max(1, (plotWidth - (count - 1) * gap) / count);
-  return Array.from({ length: count }, (_, index) => index * (slot + gap) + slot / 2);
-}
-
-export interface BarDisplayItem {
-  label: string;
-  value: number;
-  raw_value?: string;
-  note?: string;
-  valueText: string;
-  /** 条形从零轴到数值端占整条轨道的比例（0..1） */
-  ratio: number;
-  /** 条形起点在轨道上的位置（0..1）；负数的条从零轴往左 */
-  start: number;
-}
-
-/**
- * 供渲染使用：横向条形的长度按绝对值最大的那一项算满格，零轴按正负两侧的比例放。
- * 负数从零轴往左画；全是 0 时 span 为 0，调用方退回条目列表。
- */
-export function prepareBarItems(items: CardBarItem[], unit?: string, sort?: "asc" | "desc"): { display: BarDisplayItem[]; span: number; zeroAt: number } {
-  const ordered = sort
-    ? [...items].sort((a, b) => (sort === "asc" ? a.value - b.value : b.value - a.value))
-    : items;
-  const posMax = Math.max(0, ...ordered.map((item) => item.value));
-  const negAbs = Math.max(0, ...ordered.map((item) => -item.value));
-  const span = posMax + negAbs;
-  // 零轴在轨道上的位置：负数占左边，正数占右边
-  const zeroAt = span > 0 ? negAbs / span : 0;
-  const display = ordered.map((item) => {
-    const ratio = span > 0 ? Math.abs(item.value) / span : 0;
-    return {
-      label: textOf(item.label),
-      value: item.value,
-      ...(item.raw_value ? { raw_value: item.raw_value } : {}),
-      ...(item.note ? { note: textOf(item.note) } : {}),
-      valueText: formatShareValue(item, unit),
-      ratio,
-      start: item.value >= 0 ? zeroAt : zeroAt - ratio,
-    };
-  });
-  return { display, span, zeroAt };
-}
-
-/** 供渲染使用：超过 SHARE_MAX_VISIBLE（8）项时前 7 项照常，剩余项合成「其他」，再算百分比。 */
-export function prepareShareItems(
-  items: CardShareItem[],
-  unit: string | undefined,
-  otherLabel: string,
-): { display: ShareDisplayItem[]; total: number; totalText: string } {
-  const u = unit?.trim();
-  const total = items.reduce((sum, item) => sum + (item.value > 0 ? item.value : 0), 0);
-  const allPercentRaw = items.length > 0 && items.every((item) => item.raw_value?.trim().endsWith("%"));
-  // 环形中间的总数也带上单位（写了 unit 的话），和图例里的数一致，不用看图例才知道是什么单位
-  const totalText = u === "%" || (!u && allPercentRaw)
-    ? `${formatShareNumber(total)}%`
-    : u ? `${formatShareNumber(total)} ${u}` : formatShareNumber(total);
-
-  let grouped: Array<{ label: string; value: number; raw_value?: string; note?: string; merged?: boolean; mergedCount?: number }>;
-  if (items.length > SHARE_MAX_VISIBLE) {
-    const head = items.slice(0, SHARE_MAX_VISIBLE - 1).map((item) => ({
-      label: textOf(item.label),
-      value: item.value,
-      raw_value: item.raw_value,
-      note: item.note ? textOf(item.note) : undefined,
-    }));
-    const tail = items.slice(SHARE_MAX_VISIBLE - 1);
-    const tailSum = tail.reduce((sum, item) => sum + (item.value > 0 ? item.value : 0), 0);
-    grouped = [
-      ...head,
-      {
-        label: otherLabel,
-        value: tailSum,
-        raw_value: allPercentRaw ? `${formatShareNumber(tailSum)}%` : formatShareNumber(tailSum),
-        merged: true,
-        mergedCount: tail.length,
-      },
-    ];
-  } else {
-    grouped = items.map((item) => ({
-      label: textOf(item.label),
-      value: item.value,
-      raw_value: item.raw_value,
-      note: item.note ? textOf(item.note) : undefined,
-    }));
-  }
-
-  const pcts = computeSharePercentages(grouped.map((g) => g.value));
-  const display: ShareDisplayItem[] = grouped.map((g, idx) => ({
-    ...g,
-    pct: pcts[idx]!,
-    pctText: formatSharePercent(pcts[idx]!, g.value),
-    valueText: formatShareValue(g, u),
-  }));
-  return { display, total, totalText };
-}
 
 interface ParsedSharePart {
   label?: string;
@@ -2443,22 +2107,6 @@ function finalizeForm(ctx: Ctx, elements: CardElement[], top = false): void {
   }
 }
 
-export type CardKind = "display" | "live" | "quick_choice" | "question";
-
-/** 一次遍历把卡片分成四类：问题卡（有动作按钮）、快捷提问（仅一道单选无动作按钮）、活卡片（其余有字段无动作按钮）、纯展示。 */
-export function classifyCard(card: Card): CardKind {
-  const fields: Field[] = [];
-  const buttons: Button[] = [];
-  collect(card.body.elements, fields, buttons);
-  if (buttons.some(isActionButton)) return "question";
-  if (fields.length === 1 && fields[0]!.tag === "select_static") return "quick_choice";
-  if (fields.length > 0) return "live";
-  return "display";
-}
-
-/** 快捷提问：只有一道单选、没有别的字段、也没有动作按钮，选项画成按钮，点一个就是回答。 */
-export const cardIsQuickChoice = (card: Card): boolean => classifyCard(card) === "quick_choice";
-
 /** 活卡片：有字段、没有动作按钮，且不是快捷提问；永远不定格，随时存值。 */
 export const cardIsLive = (card: Card): boolean => classifyCard(card) === "live";
 
@@ -2717,308 +2365,6 @@ export function replyCards(source: string): { card: Card; interactive: boolean }
   return parseReply(source).segments.flatMap((s) => (s.type === "card" ? [{ card: s.card, interactive: cardIsInteractive(s.card) }] : []));
 }
 
-const MAX_CARD_ISSUES_CHARS = 2000;
-const MAX_CARD_ISSUES_LINES = 10;
-const MAX_CARD_ISSUES_PER_CODE = 2;
-
-/** 把写法问题写成给模型看的一两句：下一轮随上下文送给它，不另开一轮。没有问题返回空串；条目太多时合并同类错误并限制总长。 */
-export function formatCardIssues(issues: CardIssue[]): string {
-  if (!issues.length) return "";
-  const header = "上一条回复里的卡片已经尽量显示给用户了，有几处写法可以改对：\n";
-  // 1. 先按完全相同的 (code, message) 去重计数
-  const deduped: { code: string; message: string; count: number }[] = [];
-  const exactIndex = new Map<string, number>();
-  for (const item of issues) {
-    const key = `${item.code}\0${item.message}`;
-    const idx = exactIndex.get(key);
-    if (idx !== undefined) {
-      deduped[idx]!.count += 1;
-    } else {
-      exactIndex.set(key, deduped.length);
-      deduped.push({ code: item.code, message: item.message, count: 1 });
-    }
-  }
-  const formatEntry = (entry: { message: string; count: number }) =>
-    entry.count > 1 ? `- ${entry.message}（共 ${entry.count} 处）` : `- ${entry.message}`;
-
-  let lines = deduped.map(formatEntry);
-  let output = `${header}${lines.join("\n")}`;
-
-  // 2. 仍然过长或条目过多时，按 code 合并同类错误（每类保留前 2 条示例，其余汇总条数）
-  if (lines.length > MAX_CARD_ISSUES_LINES || output.length > MAX_CARD_ISSUES_CHARS) {
-    const byCode = new Map<string, { code: string; message: string; count: number }[]>();
-    for (const entry of deduped) {
-      const group = byCode.get(entry.code);
-      if (group) group.push(entry);
-      else byCode.set(entry.code, [entry]);
-    }
-    const grouped: string[] = [];
-    for (const [code, entries] of byCode.entries()) {
-      const kept = entries.slice(0, MAX_CARD_ISSUES_PER_CODE);
-      for (const entry of kept) grouped.push(formatEntry(entry));
-      const omittedCount = entries.slice(MAX_CARD_ISSUES_PER_CODE).reduce((sum, entry) => sum + entry.count, 0);
-      if (omittedCount > 0) grouped.push(`- ……另有 ${omittedCount} 处同类问题（${code}）`);
-    }
-    lines = grouped;
-    output = `${header}${lines.join("\n")}`;
-  }
-
-  // 3. 兜底硬上限，防止单条超长或种类过多把反馈撑爆
-  if (output.length > MAX_CARD_ISSUES_CHARS) {
-    const kept: string[] = [];
-    let used = header.length;
-    let remaining = 0;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i]!;
-      const tailReserve = 40;
-      if (used + line.length + 1 + tailReserve > MAX_CARD_ISSUES_CHARS) {
-        remaining = lines.length - i;
-        break;
-      }
-      kept.push(line);
-      used += line.length + 1;
-    }
-    if (remaining > 0) kept.push(`- ……其余 ${remaining} 条同类问题已省略`);
-    output = `${header}${kept.join("\n")}`;
-    if (output.length > MAX_CARD_ISSUES_CHARS) output = `${output.slice(0, MAX_CARD_ISSUES_CHARS - 1)}…`;
-  }
-  return output;
-}
-
-/** 卡片的文字版：复制、收藏、搜索历史和给模型看的摘要都用它。 */
-const t = (v: unknown): string => (typeof v === "string" ? v : v && typeof v === "object" && "content" in v ? t((v as { content?: unknown }).content) : "");
-
-/** 表格单元格的文字版：徽标写成 `[词]`，混写的按先后排。 */
-function tableCellText(value: unknown): string {
-  if (typeof value !== "object" || value === null) return String(value ?? "");
-  if ((value as { tag?: unknown }).tag === "text_with_badges") {
-    return ((value as { parts?: unknown[] }).parts ?? []).map((part) => (typeof part === "string" ? part : `[${t((part as { text?: unknown }).text)}]`)).join(" ");
-  }
-  return `[${t((value as { text?: unknown }).text)}]`;
-}
-
-export interface CardPlainTextOptions extends Policy {
-  /**
-   * 明确指定使用哪一份内容：
-   * - `"original"`（默认）：只用原始卡片定义（用于历史搜索、收藏和原始历史，不混入后来的用户答案）
-   * - `"current"`：未定格卡片复制时使用当前字段值 `values`
-   * - `"snapshot"`：已定格卡片复制时使用提交时的定格快照 `result`
-   */
-  mode?: "original" | "current" | "snapshot";
-  values?: Record<string, unknown>;
-  result?: CardActionResult;
-  status?: CardState["status"];
-}
-
-export function cardPlainText(card: Card, options: CardPlainTextOptions = {}): string {
-  const mode = options.mode ?? "original";
-  const useState = mode === "current" || mode === "snapshot";
-  const plan=compileCard(card,options);
-  const hidden = new Set(options.hiddenExtraFieldKeys);
-  const values = mode==='snapshot' ? options.values ?? options.result?.values ?? options.result?.fields : useState ? options.values : undefined;
-  const fields=mode==='snapshot'?(options.result?.action?.kind==='ended'?{}:options.result?.values??values??{}):{...defaults(plan.card),...values};
-  card=(plan.enabled?evaluateCard(plan,fields):staticCard(plan)).card;
-  const hasVal = (name?: string): boolean => Boolean(useState && name && values && Object.prototype.hasOwnProperty.call(values, name));
-  const valOf = (name?: string): unknown => (name && values ? values[name] : undefined);
-
-  const title = card.header?.title ? t(card.header.title) : "";
-  const subtitle = card.header?.subtitle ? t(card.header.subtitle) : "";
-  const ended = mode === "snapshot" && (!options.result || options.result.action?.kind === "ended");
-  const badgeText = mode === "snapshot" && options.status === "done"
-    ? (ended ? "已结束" : "已提交")
-    : card.header?.badge ? t(card.header.badge.text) : "";
-  const headerLine = title && badgeText ? `${title} [${badgeText}]` : title || (badgeText ? `[${badgeText}]` : "");
-  const lines: string[] = [];
-  if (headerLine) lines.push(headerLine);
-  if (subtitle) lines.push(subtitle);
-
-  const visit = (elements: CardElement[]) => {
-    for (const el of elements) {
-      if(isCardField(el) && el.name && hidden.has(el.name)) continue;
-      if((el as any)[unavailable]) {lines.push('—');continue}
-      switch (el.tag) {
-        case 'calc':break;
-        case 'when':if((el as any)[visible])visit(el.elements);break;
-        case 'steps':for(const step of el.steps){lines.push(t(step.title));visit(step.elements)}break;
-        case "tabs": for (const tab of el.tabs) { lines.push(t(tab.label)); visit(tab.elements); } break;
-        case "stats": visit(el.elements); break;
-        case "collage": visit(el.images); break;
-        case "carousel":
-          if (el.title) lines.push(t(el.title));
-          for (const slide of el.slides) lines.push([slide.title, slide.alt, slide.source, slide.subtitle, ...(slide.points ?? []), slide.value, slide.rating !== undefined ? `★ ${slide.rating}/5` : "", slide.badge?.text, slide.button?.text].map(t).filter(Boolean).join(" · "));
-          break;
-        case "flashcards": if (el.title) lines.push(t(el.title)); lines.push(...el.cards.map(c => t(c.front))); break;
-        case "range_bars":
-          if (el.title) lines.push(t(el.title));
-          for (const row of el.items) lines.push(`${t(row.label)} ${row.min} – ${row.max} ${t(el.unit)} ${t(row.note)}`.trim());
-          break;
-        case "slider": case "rating": {
-          const value = hasVal(el.name) ? valOf(el.name) : mode === "snapshot" ? undefined : el.default_value ?? (el.tag === "slider" ? el.min ?? 0 : "");
-          const unit = el.tag === "rating" ? "/5" : el.unit ? ` ${t(el.unit)}` : "";
-          lines.push(`${t(el.label)}：${typeof value === "number" && !checkNumericFieldValue(el, value, { strict: false }) ? value + unit : "______"}`);
-          break;
-        }
-        case "checklist": {
-          const done = el.elements.filter(c => hasVal(c.name) ? valOf(c.name) === true : mode !== "snapshot" && c.checked).length;
-          lines.push([t(el.title), !ended && `${done}/${el.elements.length}`].filter(Boolean).join(" "));
-          visit(el.elements);
-          break;
-        }
-        case "markdown": lines.push(t(el.content)); break;
-        case "div": lines.push(t(el.text)); break;
-        case "stat": lines.push(`${t(el.label)}：${t(el.value)}${el.unit ? ` ${t(el.unit)}` : ""}${el.note ? `（${t(el.note)}）` : ""}${el.badge ? ` [${t(el.badge.text)}]` : ""}`); break;
-        case "badge": lines.push(`[${t(el.text)}]`); break;
-        case "item": lines.push(`- ${t(el.title)}${el.description ? `：${t(el.description)}` : ""}${el.badge ? ` [${t(el.badge.text)}]` : el.value ? ` ${t(el.value)}${el.value_sub ? ` ${t(el.value_sub)}` : ""}` : el.rating !== undefined ? ` ★ ${el.rating}/5` : el.button ? ` ${t(el.button.text)}` : ""}`); break;
-        case "progress": lines.push(`${el.label ? `${t(el.label)}：` : ""}${el.steps ? el.steps.map((s) => `${t(s.label)}${s.status === "done" ? "✓" : s.status === "current" ? "●" : "○"}`).join(" → ") : `${el.current ?? 0} / ${el.total ?? 0}`}`); break;
-        case "share": {
-          if (el.title) lines.push(t(el.title));
-          const u = el.unit ? t(el.unit) : undefined;
-          const pcts = computeSharePercentages(el.items.map((item) => item.value));
-          el.items.forEach((item, idx) => {
-            const valText = formatShareValue(item, u);
-            const pctText = formatSharePercent(pcts[idx]!, item.value);
-            lines.push(`${t(item.label)} ${valText}（${pctText}）`);
-          });
-          break;
-        }
-        case "callout": lines.push(`${el.title ? `${t(el.title)}：` : ""}${t(el.content)}${el.badge ? ` [${t(el.badge.text)}]` : ""}${el.button ? ` ${t(el.button.text)}` : ""}`); break;
-        case "trend": {
-          if (el.title) lines.push(t(el.title));
-          const u = el.unit ? t(el.unit) : undefined;
-          for (const item of el.series) {
-            const name = item.label ? `${t(item.label)}：` : "";
-            lines.push(`${name}${item.points.map((point) => `${t(point.label)} ${point.value === null ? "—" : formatShareValue({ value: point.value, raw_value: point.raw_value }, u)}`).join("、")}`);
-          }
-          break;
-        }
-        case "bars": {
-          if (el.title) lines.push(t(el.title));
-          const u = el.unit ? t(el.unit) : undefined;
-          const { display } = prepareBarItems(el.items, u, el.sort);
-          for (const item of display) lines.push(`${item.label} ${item.valueText}${item.note ? `（${item.note}）` : ""}`);
-          break;
-        }
-        case "timeline": {
-          if (el.title) lines.push(t(el.title));
-          for (const event of el.events) lines.push(`${t(event.time)} ${t(event.title)}${event.note ? `：${t(event.note)}` : ""}`);
-          break;
-        }
-        case "table": lines.push(el.columns.map((c) => t(c.display_name)).join(" | ")); for (const row of el.rows) lines.push(el.columns.map((c) => tableCellText(row[c.name])).join(" | ")); break;
-        case "img": lines.push(t(el.alt)); break;
-        case "hr": break;
-        case "form":
-          if (el.paged && mode === "snapshot") {
-            for (const q of el.elements) {
-              if (isCardField(q) && (ended || !hasVal(q.name) || valOf(q.name) === "")) lines.push(`${q.tag === "checker" ? t(q.text) : t(q.label)}：______`);
-              else visit([q]);
-            }
-          } else visit(el.elements);
-          break;
-        case "column_set": for (const c of el.columns) visit(c.elements); break;
-        case "collapsible_panel": lines.push(typeof el.header.title === "string" ? el.header.title : t(el.header.title.content)); visit(el.elements); break;
-        case "input": {
-          const v = hasVal(el.name) ? valOf(el.name) : mode==="snapshot"?undefined:el.default_value;
-          const empty = v === undefined || v === null || String(v) === "";
-          const shown = el.input_type === "password" ? (empty ? "______" : "••••••") : (empty ? "______" : String(v));
-          lines.push(`${t(el.label) || el.name || ""}：${shown}`);
-          break;
-        }
-        case "select_static":
-        case "overflow": {
-          const label = t(el.label) || el.name || "";
-          if (useState) {
-            const raw = hasVal(el.name) ? valOf(el.name) : (el.tag === "select_static" ? el.initial_option : undefined);
-            if (raw === "__custom__") {
-              const customText = el.name && values && !hidden.has(`${el.name}__custom`) ? String(values[`${el.name}__custom`] ?? "").trim() : "";
-              lines.push(`${label}：${customText || "（没填）"}`);
-              break;
-            }
-            if (raw !== undefined && raw !== null && String(raw) !== "") {
-              const matched = el.options.find((o) => o.value === String(raw));
-              lines.push(`${label}：${matched ? t(matched.text) : String(raw)}`);
-              break;
-            }
-          }
-          lines.push(`${label}：${el.options.map((o) => t(o.text)).join(" / ")}`);
-          break;
-        }
-        case "multi_select_static": {
-          const label = t(el.label) || el.name || "";
-          if (useState) {
-            const raw = hasVal(el.name) ? valOf(el.name) : el.initial_options;
-            if (Array.isArray(raw) && raw.length) {
-              const chosen = raw.map((v) => {
-                const matched = el.options.find((o) => o.value === String(v));
-                return matched ? t(matched.text) : String(v);
-              });
-              lines.push(`${label}：${chosen.join("、")}`);
-              break;
-            }
-            if (typeof raw === "string" && raw) {
-              lines.push(`${label}：${raw}`);
-              break;
-            }
-          }
-          lines.push(`${label}：${el.options.map((o) => t(o.text)).join(" / ")}`);
-          break;
-        }
-        case "date_picker":
-        case "picker_time":
-        case "picker_datetime": {
-          const init = el.tag === "date_picker" ? el.initial_date : el.tag === "picker_time" ? el.initial_time : el.initial_datetime;
-          const v = hasVal(el.name) ? valOf(el.name) : mode==="snapshot"?undefined:init;
-          const shown = v !== undefined && v !== null && String(v) !== "" ? String(v) : "______";
-          lines.push(`${t(el.label) || el.name || ""}：${shown}`);
-          break;
-        }
-        case "checker": {
-          const checked = hasVal(el.name) ? valOf(el.name) === true : mode !== "snapshot" && Boolean(el.checked);
-          lines.push(`${checked ? "☑" : "☐"} ${t(el.text) || t(el.label) || ""}`);
-          break;
-        }
-        case "button": if (el.form_action_type !== "submit") lines.push(`［${t(el.text)}］`); break;
-        case "interactive_container": visit(el.elements); break;
-      }
-    }
-  };
-  visit(card.body.elements);
-  if (mode === "snapshot" && options.result?.buttonText) {
-    const btnLine = `［${options.result.buttonText}］`;
-    if (!lines.includes(btnLine)) lines.push(btnLine);
-  }
-  return lines.filter((l) => l.trim()).join("\n");
-}
-
-/**
- * 复制当前卡片记录的文字版：
- * - 已定格（status === "done"）：显式使用 `mode: "snapshot"`（定格时的 `record.result` 快照）；
- * - 未定格（status === "open"）：显式使用 `mode: "current"`（当前用户已改的值 `record.values`）。
- */
-export function cardRecordPlainText(record: Pick<CardState, "card" | "status" | "values" | "result">,policy:Policy={}): string {
-  if (record.status === "done") {
-    const snapshotValues = { ...record.result?.fields,...record.result?.values };
-    const fields: Field[] = [];
-    const checked=compileCard(record.card,policy);
-    if(checked.invalid)return '…';
-    collect(checked.card.body.elements, fields, []);
-    for (const field of fields) {
-      const label = textOf(field.label) || (field.tag === "checker" ? textOf(field.text) : "");
-      if (field.name && label && !policy.hiddenExtraFieldKeys?.includes(label) && !Object.hasOwn(snapshotValues, field.name) && Object.hasOwn(snapshotValues, label)) snapshotValues[field.name] = snapshotValues[label];
-    }
-    return cardPlainText(record.card, {
-      ...policy,mode: "snapshot",
-      values: snapshotValues,
-      result: record.result,
-      status: "done",
-    });
-  }
-  return cardPlainText(record.card, {
-    ...policy,mode: "current",
-    values: record.values,
-    status: "open",
-  });
-}
-
 /**
  * 一条回复的文字版：气泡照旧，卡片换成文字。
  * 不传 `records` 时只用原始卡片定义（历史搜索、收藏等不混入后来的答案）；
@@ -3026,40 +2372,15 @@ export function cardRecordPlainText(record: Pick<CardState, "card" | "status" | 
  */
 export function replyPlainText(
   source: string,
-  records?:
-    | ReadonlyArray<Pick<CardState, "card" | "status" | "values" | "result"> | undefined>
-    | Readonly<Record<string, Pick<CardState, "card" | "status" | "values" | "result"> | undefined>>,
+  records?: ReplyPlainTextRecords,
   policy: Policy = {},
 ): string {
-  type PlainRecord = Pick<CardState, "card" | "status" | "values" | "result"> | undefined;
-  const recordArray = Array.isArray(records) ? (records as ReadonlyArray<PlainRecord>) : undefined;
-  const recordMap = records && !recordArray ? (records as Readonly<Record<string, PlainRecord>>) : undefined;
-  let cardIdx = 0;
-  return parseReply(source).segments.map((s) => {
-    if (s.type === "text") return s.text;
-    const idx = cardIdx++;
-    const record = recordArray
-      ? recordArray[idx]
-      : recordMap && Object.prototype.hasOwnProperty.call(recordMap, s.digest)
-        ? recordMap[s.digest]
-        : undefined;
-    return record ? cardRecordPlainText(record, policy) : cardPlainText(s.card, policy);
-  }).join("\n\n");
-}
-
-/** 给模型看的摘要：一行标题，再加卡片里最要紧的一两句（和旧卡片的历史行一样）。 */
-export function cardHistorySummary(card: Card,policy:Policy={}): string {
-  const plain = cardPlainText(card,policy).split("\n").map((l) => l.trim()).filter(Boolean);
-  const header = card.header?.title ? t(card.header.title) : "";
-  if (!plain.length) return header ? `（卡片「${header}」）` : "（一张卡片）";
-  const body = header ? plain.slice(1) : plain;
-  const summary = body.slice(0, 2).join("；");
-  return `（卡片「${header || "未命名卡片"}」${summary ? `：${summary}` : ""}）`;
+  return renderReplyPlainText(parseReply(source).segments, records, policy);
 }
 
 /** 回复给模型看的历史：卡片只留一行摘要。 */
-export function replyHistoryText(source: string,policy:Policy={}): string {
-  return parseReply(source).segments.map((s) => (s.type === "text" ? s.text : cardHistorySummary(s.card,policy))).join("\n\n");
+export function replyHistoryText(source: string, policy: Policy = {}): string {
+  return renderReplyHistory(parseReply(source).segments, policy);
 }
 
 // Scan complete tokens once, skipping literal Markdown and quoted attributes.

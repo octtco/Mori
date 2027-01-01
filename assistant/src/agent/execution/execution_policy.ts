@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
 import type { PermissionPolicyManager, TrustProfile } from "../core/permission_policy.ts";
 import type { TaskExecutionRequest } from "../extensions/types.ts";
-import type { ResolvedAcpAgentConfig } from "../orchestration/executors/acp_executor.ts";
-import { getAcpAgentPreset } from "../orchestration/executors/acp_registry.ts";
-import type { ExecutionModeIntent } from "./execution_boundary.ts";
-
-export type ExecutionSource = "user_turn" | "routine" | "api" | "evolution" | "evolution_review";
+import type { ResolvedAcpAgentConfig } from "../contracts/acp.ts";
+import type { ExecutionModeIntent, ExecutionSource } from "../contracts/execution.ts";
+import { getAcpAgentPreset } from "../policy/acp_registry.ts";
+export type { ExecutionSource } from "../contracts/execution.ts";
 
 export interface ResolvedExecutionPolicy {
   source: ExecutionSource;

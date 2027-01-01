@@ -5,25 +5,11 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import type { MessageRecord, StoredDataClass } from "../../types.ts";
 import type { TaskExecutionResult } from "../extensions/types.ts";
-import { evaluateStructuredReview, formatStructuredReviewPromptContract } from "../orchestration/evolution_review.ts";
+import { evaluateStructuredReview, formatStructuredReviewPromptContract } from "./structured_review.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { formatTaskSource } from "./work_sources.ts";
-import type { WorkTaskSpec } from "./work_sessions.ts";
-
-export interface WorkReview {
-  attemptId: string;
-  verdict: "passed" | "failed" | "inconclusive";
-  blockers: string[];
-  advisories: string[];
-  evidenceUnverified?: boolean;
-}
-
-export interface WorkAcceptance {
-  attemptId: string;
-  status: "passed" | "advisory" | "needs_human" | "reworking";
-  defects: string[];
-  review?: WorkReview;
-}
+import type { WorkAcceptance, WorkReview, WorkTaskSpec } from "./work_contracts.ts";
+export type { WorkAcceptance, WorkReview } from "./work_contracts.ts";
 
 const READ_TOOLS = new Set([
   "workspace_read", "local_fs_read", "context_read_range", "spill_read", "web_search", "web_fetch",

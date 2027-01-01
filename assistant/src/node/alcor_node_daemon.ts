@@ -18,7 +18,7 @@ import {
   type NodeToHubFrame,
 } from "../agent/orchestration/device_node_protocol.ts";
 import { AcpExecutor } from "../agent/orchestration/executors/acp_executor.ts";
-import { ALL_ACP_AGENT_IDS, probeAcpAgentStatus } from "../agent/orchestration/executors/acp_registry.ts";
+import { ALL_ACP_AGENT_IDS, probeAcpAgentStatus } from "../agent/policy/acp_registry.ts";
 import { MacOSPimBackend, type PimBackend } from "../agent/tools/macos_pim.ts";
 
 export interface NodeWebSocketLike {

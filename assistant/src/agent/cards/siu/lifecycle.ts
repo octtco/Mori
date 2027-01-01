@@ -1,9 +1,7 @@
 import { flattenCard, isCardField } from "./card-tree.ts";
 import {
-  cardIsQuickChoice,
   cardPlainText,
   cardRepairPrompt,
-  CUSTOM_OPTION_VALUE,
   isAbnormalStopReason,
   parseReply,
   repairedCardSource,
@@ -20,7 +18,9 @@ import type {
   CardState,
   CardValuesRequest,
 } from "./types.ts";
-import { cardTitle, describeCardActions } from "./validate.ts";
+import { cardIsQuickChoice, CUSTOM_OPTION_VALUE } from "./card_actions.ts";
+import { cardTitle } from "./card_metadata.ts";
+import { describeCardActions } from "./validate.ts";
 
 /** Lifecycle phase of a parsed/rendered card. */
 export type CardPhase = "streaming" | "editable" | "submitted" | "frozen" | "degraded";

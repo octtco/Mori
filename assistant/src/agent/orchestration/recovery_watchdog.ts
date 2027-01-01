@@ -4,7 +4,8 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { SessionRecord } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
-import type { ArtifactRecord, WorkSessionManager } from "../execution/work_sessions.ts";
+import type { WorkSessionManager } from "../execution/work_sessions.ts";
+import type { ArtifactRecord } from "../execution/work_contracts.ts";
 import { newSpanId, newTraceId } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { DevicePlatform, NodeExecutionPolicy } from "../../types.ts";
 import type { ExternalExecutorUsage } from "../extensions/types.ts";
-import type { AcpAgentPresetId } from "./executors/acp_registry.ts";
+import type { AcpAgentPresetId } from "../contracts/acp.ts";
 import {
   ALCOR_NODE_PROTOCOL_VERSION,
   DEFAULT_NODE_HEARTBEAT_INTERVAL_MS,

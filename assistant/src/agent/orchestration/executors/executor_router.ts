@@ -2,13 +2,14 @@ import type { KernelDatabase } from "../../../kernel/db.ts";
 import type { BudgetCapMode, ExecutorCapabilities, NodeExecutionPolicy } from "../../../types.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
 import type { DeviceNodeHub } from "../device_node_hub.ts";
-import { AcpExecutor, type AcpEffortLevel, type AcpExecutionMode } from "./acp_executor.ts";
+import { AcpExecutor } from "./acp_executor.ts";
+import type { AcpAgentPresetId, AcpAgentPresetMeta, AcpAgentProfile, AcpEffortLevel, AcpExecutionMode } from "../../contracts/acp.ts";
 import {
   ALL_ACP_AGENT_IDS, clearAcpProbeCache, createDefaultAcpAgentProfile, createDefaultAcpProfiles,
   DEFAULT_ACP_NODE_ID, DEFAULT_ACP_PROBE_CACHE_TTL_MS, detectSensitiveAcpArgs, getAcpAgentPreset, listAcpAgentPresets,
   parseArgsString, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
-  type AcpAgentPresetId, type AcpAgentPresetMeta, type AcpAgentProfile, type AcpAgentStatus, type AcpAuthStatus,
-} from "./acp_registry.ts";
+  type AcpAgentStatus, type AcpAuthStatus,
+} from "../../policy/acp_registry.ts";
 import { RemoteNodeExecutor } from "./remote_node_executor.ts";
 
 export type CodingExecutorId = "internal" | "acp";
