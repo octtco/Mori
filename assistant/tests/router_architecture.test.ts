@@ -183,8 +183,9 @@ test("all domain tables register deterministically with static routes before dyn
   const { registrations } = createRouter(tables);
   expect(createRouter(tables).registrations).toEqual(registrations);
   expect(new Set(registrations).size).toBe(registrations.length);
-  expect(registrations).toHaveLength(190);
+  expect(registrations).toHaveLength(191);
   for (const [specific, generic] of [
+    ["GET /api/evolution/proposals/:/diff", "GET /api/evolution/proposals/:"],
     ["GET /api/sessions/:/messages/search", "GET /api/sessions/:/messages/:"],
     ["POST /api/settings/cloud-models/batch", "* /api/settings/cloud-models/:"],
     ["POST /api/settings/local-models/discover", "* /api/settings/local-models/:"],

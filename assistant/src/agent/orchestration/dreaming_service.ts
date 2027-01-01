@@ -61,6 +61,7 @@ export interface DreamingServiceDeps {
 
 export interface DreamStatusSnapshot {
   enabled: boolean;
+  inFlight: boolean;
   cooldownHours: number;
   lastRunAt: string | null;
   lastFingerprint: string | null;
@@ -432,6 +433,7 @@ export class DreamingService {
     const state = this.loadState();
     return {
       enabled: this.enabled,
+      inFlight: this.inFlightRun !== null,
       cooldownHours: this.cooldownHours,
       lastRunAt: state.lastRunAt,
       lastFingerprint: state.lastFingerprint,
@@ -2533,10 +2535,24 @@ export class DreamingService {
 
   public async runDream(options: DreamRunOptions = {}): Promise<DreamRunResult> {
     const force = options.force === true;
-    if (this.inFlightRun) {
+    while (this.inFlightRun) {
       if (!force) return this.inFlightRun;
       await this.inFlightRun.catch(() => undefined);
     }
+    return this.startRun(options);
+  }
+
+  public startDreamAsync(options: DreamRunOptions = {}): {
+    started: boolean; alreadyRunning: boolean; status: DreamStatusSnapshot;
+  } {
+    if (this.inFlightRun !== null) {
+      return { started: false, alreadyRunning: true, status: this.getStatus() };
+    }
+    void this.startRun(options).catch(() => undefined);
+    return { started: true, alreadyRunning: false, status: this.getStatus() };
+  }
+
+  private startRun(options: DreamRunOptions): Promise<DreamRunResult> {
     const task = this.executeDreamRun(options).finally(() => {
       if (this.inFlightRun === task) this.inFlightRun = null;
     });
