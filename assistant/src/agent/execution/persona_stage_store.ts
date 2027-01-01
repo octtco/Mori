@@ -107,6 +107,24 @@ export class PersonaStageStore extends PrivateJsonStore<StoredStage> {
       if (spec?.privacyMode === doc.privacyMode && eligiblePersonaIdsForSpec(spec).includes(doc.personaId)) this.fence(doc, s.id);
     }
   }
+  override finishRestore(clearDerived: boolean) {
+    super.finishRestore(clearDerived);
+    if (!clearDerived || this.isRestoring()) return;
+    const restored = new Map<string, StoredStage>();
+    for (const s of this.db.listSessions("bot", { includeSideChats: true })) {
+      const { spec } = resolveSideChatCapabilities(s);
+      if (!spec) continue;
+      const last = this.db.listMessagesFromAnchor(s.id, null, 1).messages[0];
+      if (!last) continue;
+      for (const personaId of eligiblePersonaIdsForSpec(spec)) {
+        const key = spec.privacyMode + ":" + personaId;
+        const doc = restored.get(key) ?? fresh(spec.privacyMode, personaId);
+        (doc.historyFloors ??= {})[s.id] = last.id;
+        restored.set(key, doc);
+      }
+    }
+    for (const doc of restored.values()) this.write(doc);
+  }
   patch(domain: Domain, personaId: string, patch: StagePatch, expectedVersionToken?: string) {
     const doc = this.check(domain, personaId, expectedVersionToken);
     fields(patch, ["stage", "autoAdvance", "locked", "minTurnsToAdvance", "reason"]);
@@ -166,6 +184,7 @@ export class PersonaStageStore extends PrivateJsonStore<StoredStage> {
       doc.history.push({ from: doc.stage, to, reason: reason.trim(), source: "auto", sessionId, refs: [...new Set(refs)], at: new Date().toISOString() });
       doc.stage = to;
       doc.turnsInCurrentStage = 0;
+      this.fenceAll(doc);
     }
     this.write(doc);
     return { committed: true };

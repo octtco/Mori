@@ -36,6 +36,10 @@ export const backupsRoutes = [
       backupPath = deps.backupService.resolveManagedBackup(b.filename);
       if (!fs.lstatSync(backupPath, { throwIfNoEntry: false })?.isFile()) return err("Backup file not found.");
     } catch (e) { return err(e instanceof Error ? e.message : String(e), 400); }
+    const preflight = () => {
+      const verification = deps.backupService.verifyBackup(backupPath);
+      if (!verification.ok) return err("Cannot restore invalid backup: " + (verification.error ?? verification.integrity), 400);
+    };
     return withRestorePause(deps, () => {
       deps.lorebook?.markRestoreSwapped();
       deps.sideChatState?.markRestoreSwapped();
@@ -53,7 +57,7 @@ export const backupsRoutes = [
           })();
       deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
       return json({ result, reconciled, backups: deps.backupService.listBackups() });
-    });
+    }, preflight);
   }),
 
   route("GET", "/api/backups/manifest", (_ctx, deps) => {

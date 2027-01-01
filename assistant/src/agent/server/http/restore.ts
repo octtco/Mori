@@ -3,7 +3,7 @@ import { err } from "./response.ts";
 
 type RestoreDeps = Pick<ApiRouterDeps, "db" | "runtime" | "workSessions" | "personaMemory" | "sideChatState" | "lorebook">;
 
-export async function withRestorePause(deps: RestoreDeps, restore: () => Response): Promise<Response> {
+export async function withRestorePause(deps: RestoreDeps, restore: () => Response, preflight?: () => Response | undefined): Promise<Response> {
   const wasRestorePaused = deps.db.getState("restore_paused") === "true";
   deps.db.setState("restore_paused", "true");
   let started = false;
@@ -17,6 +17,8 @@ export async function withRestorePause(deps: RestoreDeps, restore: () => Respons
       deps.lorebook?.quiesce(5000) ?? true,
     ]);
     if (!rtIdle || !wkIdle || !pmIdle || !stateIdle || !lorebookIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
+    const rejection = preflight?.();
+    if (rejection) return rejection;
     deps.personaMemory?.beginRestore();
     try { deps.sideChatState?.beginRestore(); }
     catch (error) { deps.personaMemory?.finishRestore(false); throw error; }

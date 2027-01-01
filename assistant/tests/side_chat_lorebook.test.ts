@@ -10,6 +10,7 @@ import { PersonaStageStore, PersonaStageCorruptError } from "../src/agent/execut
 import { collectPendingStageTurns, evaluatePersonaStageAdvance } from "../src/agent/execution/persona_stage_model.ts";
 import { estimateConservativeMemoryTokens } from "../src/agent/execution/persona_memory_prompt.ts";
 import { retryOptions } from "../src/agent/providers/http_retry.ts";
+import { handleApiRequest, type ApiRouterDeps } from "../src/agent/server/routes.ts";
 import { createLocalPaths } from "../src/agent/tools/local_paths.ts";
 import { accepted, book, cleanups, entries, entry, fixture, secret } from "./support/lorebook_fixture.ts";
 
@@ -90,6 +91,20 @@ test("automatic gates before inference, debounced evaluation, real refs, +1 tran
   turn(id);
   await service.flushSession(id);
   expect(requests).toHaveLength(count);
+});
+
+test("automatic promotion fences pending turns in other sessions of the same persona", async () => {
+  const { a, chat, service, stages, turn } = fixture();
+  const first = chat(), second = chat();
+  for (let i = 0; i < 4; i++) turn(first);
+  for (let i = 0; i < 3; i++) turn(second);
+  expect(await service.flushSession(first)).toBe(true);
+  expect(stages.read("standard", a).stage).toBe(2);
+  expect(await service.flushSession(second)).toBe(false);
+  expect(stages.read("standard", a)).toMatchObject({ stage: 2, turnsInCurrentStage: 0 });
+  turn(second);
+  expect(await service.flushSession(second)).toBe(true);
+  expect(stages.read("standard", a)).toMatchObject({ stage: 2, turnsInCurrentStage: 1 });
 });
 
 test("malformed or secret decisions, unknown aliases, jumps and assistant-only evidence cannot advance", async () => {
@@ -377,7 +392,7 @@ test("foreground preemption and quiesce prevent late commits, failed swap stays 
   expect(prompt(id)).not.toContain("月港");
   service.finishRestore(true);
   expect(prompt(id)).toContain("月港");
-  expect(stages.read("local_only", a).revision).toBe(0);
+  expect(stages.read("local_only", a)).toMatchObject({ stage: 1, locked: false, turnsInCurrentStage: 0, history: [] });
   service.dispose();
   expect(await service.flushSession(id)).toBe(false);
 });
@@ -407,13 +422,62 @@ test("reclassification between inference and commit invalidates the entire batch
   expect(stages.read("standard", a)).toMatchObject({ stage: 1, turnsInCurrentStage: 0, history: [] });
 });
 
-test("real manifest restore excludes both private trees, keeps authored lorebooks and clears derived stages", () => {
-  const { app, a, stages, books } = fixture();
+test("finishRestore persists private floors for every restored session and counts only new turns", async () => {
+  const { a, b, api, chat, db, stages, service, turn } = fixture();
+  const first = chat(), group = chat([a, b]), local = chat([a], true);
+  stages.patch("standard", a, { stage: 2 });
+  for (let i = 0; i < 4; i++) turn(first);
+  const [, groupLast] = turn(group);
+  const [, localLast] = turn(local);
+  service.beginRestore();
+  service.markRestoreSwapped();
+  service.finishRestore(true);
+  expect(stages.read("standard", a)).toMatchObject({ stage: 1, turnsInCurrentStage: 0, history: [] });
+  expect(await service.flushSession(first)).toBe(false);
+  expect(await service.flushSession(group)).toBe(false);
+  const reloaded = new PersonaStageStore(db);
+  expect(reloaded.read("standard", b).historyFloors).toEqual({ [group]: groupLast });
+  expect(reloaded.read("local_only", a).historyFloors).toEqual({ [local]: localLast });
+  const res = await api("/api/personas/" + a + "/stage?privacyMode=standard");
+  expect(res.status).toBe(200);
+  expect(await res.json()).not.toHaveProperty("stage.historyFloors");
+  turn(first);
+  expect(await service.flushSession(first)).toBe(true);
+  expect(stages.read("standard", a)).toMatchObject({ stage: 1, turnsInCurrentStage: 1 });
+});
+
+test("real manifest restore excludes both private trees, keeps authored lorebooks and fences old turns", async () => {
+  const { app, a, stages, books, chat, service, turn } = fixture();
+  const id = chat([a], true);
   books.create(book("local_only"));
   stages.patch("local_only", a, { stage: 2 });
+  for (let i = 0; i < 4; i++) turn(id);
   const backup = app.forgetAndBackup.createManifestBackup("lorebook");
+  turn(id);
   for (const root of ["lorebooks", "persona_stages"]) expect(fs.existsSync(path.join(backup.snapshotDir, root))).toBe(false);
   expect(app.forgetAndBackup.restoreFromManifestBackup(backup.snapshotDir).ok).toBe(true);
+  app.db.clearRestorePause();
   expect(books.list("local_only")).toHaveLength(1);
-  expect(stages.read("local_only", a).stage).toBe(1);
+  expect(stages.read("local_only", a)).toMatchObject({ stage: 1, turnsInCurrentStage: 0, history: [] });
+  expect(await service.flushSession(id)).toBe(false);
+  turn(id);
+  expect(await service.flushSession(id)).toBe(true);
+  expect(stages.read("local_only", a)).toMatchObject({ stage: 1, turnsInCurrentStage: 1 });
+});
+
+test("corrupt SQLite restore returns 400 and leaves lorebooks and stages available", async () => {
+  const { app, a, api, db } = fixture();
+  const filename = "corrupt.sqlite";
+  fs.writeFileSync(path.join(db.backupsDir, filename), "not a SQLite database");
+  const url = new URL("http://localhost/api/backups/restore");
+  const restore = () => handleApiRequest(new Request(url, { method: "POST", body: JSON.stringify({ filename }) }),
+    url, app as unknown as ApiRouterDeps);
+  const res = await restore();
+  expect(res.status).toBe(400);
+  expect(await res.text()).toContain("Cannot restore invalid backup:");
+  expect((await api("/api/lorebooks?privacyMode=standard")).status).toBe(200);
+  expect((await api("/api/personas/" + a + "/stage?privacyMode=standard")).status).toBe(200);
+  db.setState("restore_paused", "true");
+  expect((await restore()).status).toBe(400);
+  expect(db.getState("restore_paused")).toBe("true");
 });
