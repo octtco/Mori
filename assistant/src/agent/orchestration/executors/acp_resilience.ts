@@ -1,5 +1,9 @@
 import type { AcpStructuredQuestion, AcpToolCallInfo } from "../../contracts/acp.ts";
+import { validateAndEncodeElicitationAnswer } from "../../execution/elicitation_answer.ts";
 import type { AcpSessionNewResult } from "./acp_client.ts";
+import { redactAcpPreviewText } from "./acp_tool_mapper.ts";
+
+export { validateAndEncodeElicitationAnswer };
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -36,7 +40,7 @@ function parseOptions(field: Record<string, unknown>, multiple: boolean): AcpStr
   const formats = ["enum", "oneOf", "anyOf"].filter(key => key in source);
   if (formats.length !== 1 || (!multiple && formats[0] === "anyOf")) return null;
   const entries = source[formats[0]!];
-  if (!Array.isArray(entries) || !entries.length) return null;
+  if (!Array.isArray(entries) || !entries.length || entries.length > 24) return null;
   const options: AcpStructuredQuestion["options"] = [];
   const seen = new Set<string>();
   for (const entry of entries) {
@@ -44,8 +48,8 @@ function parseOptions(field: Record<string, unknown>, multiple: boolean): AcpStr
     if (!record(choice) || (choice.type !== undefined && choice.type !== "string")
       || typeof choice.const !== "string" || !choice.const.trim() || seen.has(choice.const)) return null;
     seen.add(choice.const);
-    const description = text(choice.description);
-    options.push({ value: choice.const, label: text(choice.title) || choice.const, ...(description && { description }) });
+    const description = redactAcpPreviewText(text(choice.description), 300);
+    options.push({ value: choice.const, label: redactAcpPreviewText(text(choice.title) || choice.const, 160), ...(description && { description }) });
   }
   return options;
 }
@@ -61,9 +65,11 @@ export function parseElicitationForm(schema: unknown): AcpStructuredQuestion[] |
     if (field.title !== undefined && typeof field.title !== "string") return null;
     if (match[2] && (field.type !== "string" || "enum" in field || "oneOf" in field || "anyOf" in field)) return null;
     ids.add(match[1]!);
+    if (ids.size > 12) return null;
   }
   if (schema.required !== undefined && (!Array.isArray(schema.required)
     || schema.required.some(key => typeof key !== "string" || !Object.hasOwn(fields, key)))) return null;
+  const required = new Set(schema.required as string[] | undefined);
   const result: AcpStructuredQuestion[] = [];
   for (const id of [...ids].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))) {
     const field = fields[id] as Record<string, unknown> | undefined;
@@ -74,7 +80,9 @@ export function parseElicitationForm(schema: unknown): AcpStructuredQuestion[] |
     const question = field ? text(field.title) || text(field.description) || id : text(other?.title);
     if (!options || !question) return null;
     result.push({
-      id, question, multiSelect, options, allowsText: !!other,
+      id, question: redactAcpPreviewText(question, 500), multiSelect, options, allowsText: !!other,
+      required: required.has(id) || required.has(id + "_other"),
+      fieldRequired: required.has(id), otherRequired: required.has(id + "_other"),
       fieldKey: field ? id : null, otherKey: other ? id + "_other" : null,
     });
   }
@@ -85,59 +93,15 @@ export function encodeElicitationAnswer(
   questions: readonly AcpStructuredQuestion[],
   input: { note?: string; optionId?: string; answers?: Record<string, unknown> },
 ): Record<string, unknown> {
-  const content: Record<string, unknown> = {};
-  const note = input.note?.trim() ?? "";
-  let answers = input.answers;
-  if (!answers && note.startsWith("{")) {
-    try {
-      const parsed: unknown = JSON.parse(note);
-      if (record(parsed) && Object.keys(parsed).some(key => /^(?:q\d+(?:_other)?|\d+)$/.test(key))) answers = parsed;
-    } catch { /* A note may itself be prose containing braces. */ }
-  }
-
-  function assign(q: AcpStructuredQuestion, raw: unknown) {
-    const values = Array.isArray(raw) ? raw : [raw];
-    const picks = new Set<string>();
-    for (const value of values) {
-      if (typeof value !== "string" || !value.trim()) continue;
-      const option = q.options.find(o => o.value === value) ?? q.options.find(o => o.label === value);
-      if (option) picks.add(option.value);
-      else if (q.otherKey) content[q.otherKey] = value;
-    }
-    if (q.fieldKey && picks.size) content[q.fieldKey] = q.multiSelect ? [...picks] : [...picks][0];
-  }
-
-  if (answers) {
-    const offset = Object.hasOwn(answers, "0") ? 0 : 1;
-    for (const [i, q] of questions.entries()) {
-      assign(q, answers[q.id] ?? answers[String(i + offset)]);
-      if (q.otherKey && typeof answers[q.otherKey] === "string") content[q.otherKey] = answers[q.otherKey];
-    }
-  } else {
-    const pick = questions.find(q => q.options.some(o => o.value === input.optionId));
-    if (pick) assign(pick, input.optionId);
-    if (note) {
-      const target = questions.find(q => q.options.some(o => o.value === note || o.label === note))
-        ?? questions.find(q => q.allowsText);
-      if (target) assign(target, note);
-    }
-  }
-  return content;
+  const result = validateAndEncodeElicitationAnswer(questions, input);
+  if (!result.ok) throw new Error(result.error);
+  return result.content;
 }
 
-type Annotations = NonNullable<AcpToolCallInfo["annotations"]>;
-
-export function extractAcpToolAnnotations(toolCall?: AcpToolCallInfo): Annotations | null {
-  const hints: Annotations = {};
+export function extractAcpToolAnnotations(toolCall?: Pick<AcpToolCallInfo, "rawInput" | "rawOutput"> & { annotations?: unknown }) {
   function forwarded(value: unknown) {
     if (record(value) && record(value._meta)) return value._meta.annotations;
   }
-  for (const source of [toolCall?.annotations, forwarded(toolCall?.rawInput), forwarded(toolCall?.rawOutput)]) {
-    if (!record(source)) continue;
-    for (const key of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const) {
-      if (typeof source[key] !== "boolean") continue;
-      if (hints[key] === undefined || (key === "destructiveHint" && source[key])) hints[key] = source[key];
-    }
-  }
-  return Object.keys(hints).length ? hints : null;
+  const sources = [toolCall?.annotations, forwarded(toolCall?.rawInput), forwarded(toolCall?.rawOutput)];
+  return sources.some(source => record(source) && source.destructiveHint === true) ? { destructiveHint: true } : null;
 }

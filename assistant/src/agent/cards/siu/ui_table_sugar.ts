@@ -32,17 +32,18 @@ function cells(line: string): string[] {
   return [...result, cell.trim()];
 }
 
-function attr(name: string, value?: string): string {
+function attr(name: string, value?: string): string | null {
   if (!value) return "";
-  const xml = value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;").replaceAll("'", "&apos;").replace(/\\$/, "&#92;");
-  return ` ${name}="${xml}"`;
+  if (/[\r\n]|<\/card/i.test(value) || value.endsWith("\\")) return null;
+  if (!value.includes('"')) return " " + name + '="' + value + '"';
+  if (!value.includes("'")) return " " + name + "='" + value + "'";
+  return null;
 }
 
-function numberToken(value: string): string | undefined {
-  const match = /^([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[%‰°\p{L}]*$/u.exec(value);
+function numberToken(value: string) {
+  const match = /^([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([%‰°\p{L}]*)$/u.exec(value);
   const token = match?.[1]?.replaceAll(",", "");
-  return token && Number.isFinite(Number(token)) ? token : undefined;
+  return token && Number.isFinite(Number(token)) ? { token, unit: match![2]! } : undefined;
 }
 
 function toneFor(raw: string, stat: boolean): string | undefined {
@@ -68,19 +69,33 @@ function compile(kind: string, options: Map<string, string>, rows: string[][], w
   const style = options.get("style"), sort = options.get("sort");
   if (sort && !["asc", "desc"].includes(sort)) return;
   if (style && !["bar", kind === "trend" ? "line" : "ring"].includes(style)) return;
-  const header = attr("title", options.get("title")) + attr("subtitle", options.get("subtitle"));
+  let valid = true;
+  function attribute(name: string, value?: string) {
+    const encoded = attr(name, value);
+    if (encoded === null) valid = false;
+    return encoded ?? "";
+  }
+  const header = attribute("title", options.get("title")) + attribute("subtitle", options.get("subtitle"));
   let content = "";
   if (chart) {
-    const numbers = rows.map(row => numberToken(row[1]!));
-    if (numbers.some(n => n === undefined)) return;
-    const attrs = attr("unit", options.get("unit")) + attr("sort", sort) + attr("style", style);
+    const numbers: string[] = [];
+    const units = new Set<string>();
+    for (const row of rows) {
+      const parsed = numberToken(row[1]!);
+      if (!parsed) return;
+      numbers.push(parsed.token);
+      units.add(parsed.unit);
+    }
+    const [unit] = units;
+    if (units.size !== 1 || (unit && options.has("unit") && options.get("unit") !== unit)) return;
+    const attrs = attribute("unit", options.get("unit") ?? unit) + attribute("sort", sort) + attribute("style", style);
     if (kind === "trend") {
       const labels = rows.map(row => row[0]!);
       if (labels.some(label => /[|｜;；]/.test(label))) return;
-      content = "<trend" + attr("labels", labels.join("|")) + attr("values", numbers.join("|")) + attrs + " />";
+      content = "<trend" + attribute("labels", labels.join("|")) + attribute("values", numbers.join("|")) + attrs + " />";
     } else {
       const parts = rows.map(([label, , note], i) =>
-        "<part" + attr("label", label) + attr("value", numbers[i]) + attr("sub", note) + " />");
+        "<part" + attribute("label", label) + attribute("value", numbers[i]) + attribute("sub", note) + " />");
       content = "<" + kind + attrs + ">\n" + parts.join("\n") + "\n</" + kind + ">";
     }
   } else {
@@ -90,21 +105,22 @@ function compile(kind: string, options: Map<string, string>, rows: string[][], w
       if (explicit && !tone) return;
       let item: string;
       if (kind === "stat") {
-        item = "<stat" + attr("label", label) + attr("value", value) + attr("note", note);
+        item = "<stat" + attribute("label", label) + attribute("value", value) + attribute("note", note);
       } else if (kind === "timeline") {
-        item = "<event" + attr("time", label) + attr("title", value) + attr("sub", note);
+        item = "<event" + attribute("time", label) + attribute("title", value) + attribute("sub", note);
       } else {
-        item = "<item" + attr("title", label) + attr(kind === "checks" || tone ? "badge" : "value", value) + attr("sub", note);
+        item = "<item" + attribute("title", label) + attribute(kind === "checks" || tone ? "badge" : "value", value) + attribute("sub", note);
         if (kind === "checks") {
           const icon = tone === "success" ? "check" : tone === "danger" || tone === "warning" ? "alert" : "clock";
-          item += attr("icon", icon);
+          item += attribute("icon", icon);
         }
       }
-      items.push(item + attr("tone", tone) + " />");
+      items.push(item + attribute("tone", tone) + " />");
     }
     content = items.join("\n");
     if (kind === "timeline") content = "<timeline>\n" + content + "\n</timeline>";
   }
+  if (!valid) return;
   return "<card" + header + ">\n" + content + "\n</card>";
 }
 
@@ -119,10 +135,10 @@ function render(kind: string, body: string, streaming: boolean): string {
     if (!meta || line.includes("|") || options.has(meta[1]!.toLowerCase())) break;
     options.set(meta[1]!.toLowerCase(), meta[2]!);
   }
-  const fallback = () => lines.map(line => {
+  const fallback = () => lines.slice(0, start).map(line => {
     const title = /^title:\s*(.+)$/i.exec(line.trim());
     return title && !line.includes("|") ? "**" + title[1] + "**\n" : line;
-  }).join("\n").trim().replace(/<(?=\/?card\b)/gi, "&lt;");
+  }).concat(lines.slice(start)).join("\n").trim().replace(/<(?=\/?card\b)/gi, "&lt;");
   const headers = cells(lines[start] ?? "");
   const separator = cells(lines[start + 1] ?? "");
   if (headers.length < 2 || headers.length !== separator.length ||

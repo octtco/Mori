@@ -4,7 +4,7 @@ import { inlineCardDigest, mayHaveInlineCards, parseReply, repairedCardSource, r
 import { initInlineCardRecords } from "../src/agent/cards/inline_cards_service.ts";
 import { mockScenario } from "../src/agent/providers/mock_scenarios.ts";
 
-const table = "Label | Value\n--- | ---:\nA | 1,200\nB | 42%";
+const table = "Label | Value\n--- | ---:\nA | 1,200\nB | 42";
 const block = (kind: string, body = table) => "```ui " + kind + "\ntitle: Weekly\n" + body + "\n```";
 
 test("all shorthand kinds reach the SIU parser and history", () => {
@@ -24,8 +24,8 @@ test("all shorthand kinds reach the SIU parser and history", () => {
 });
 
 test("safe attributes, escaped pipes, options, tones and units", () => {
-  const xml = expandUiTableBlocks(block("bars", "unit: kg\nsort: desc\n" + table.replace("A", "A\\|B &<>\"'")));
-  expect(xml).toContain('label="A|B &amp;&lt;&gt;&quot;&apos;" value="1200"');
+  const xml = expandUiTableBlocks(block("bars", "unit: kg\nsort: desc\n" + table.replace("A", "A\\|B &<>'")));
+  expect(xml).toContain('label="A|B &<>\'" value="1200"');
   expect(xml).toContain('<bars unit="kg" sort="desc">');
   expect(xml).toContain('value="42"');
   const checks = expandUiTableBlocks(block("checks", "A|B\n---|---\nx|ok\ny|fail\nz|warn"));
@@ -73,4 +73,28 @@ test("demo renders five static cards and a lossless custom fallback", () => {
   const raw = mockScenario("/demo ui-tables", [], 0)!.text;
   expect(parseReply(raw).segments.filter(s => s.type === "card")).toHaveLength(5);
   expect(replyPlainText(raw)).toContain("北门 | 地铁口");
+});
+
+test("SIU quoted attributes preserve literals or fall back losslessly", () => {
+  const raw = block("facts", 'x|y\n---|---\nQ&A|"100%"\nTime|It\'s < 5ms').replace("Weekly", "R&D Budget");
+  expect(parseReply(raw).segments[0]?.type).toBe("card");
+  const text = replyPlainText(raw);
+  for (const literal of ["R&D Budget", "Q&A", '"100%"', "It's < 5ms"]) expect(text).toContain(literal);
+  expect(text).not.toMatch(/&(?:amp|lt|quot|apos);/);
+  for (const val of ["C:\\", 'She said "it\'s"', "</CARD>"]) {
+    const body = "x|y\n---|---\na|" + val;
+    expect(expandUiTableBlocks(block("facts", body))).not.toContain("<card");
+  }
+  expect(expandUiTableBlocks(block("facts", "no table\ntitle: intact"))).toBe("**Weekly**\n\nno table\ntitle: intact");
+});
+
+test("charts require identical suffixes and infer units", () => {
+  for (const kind of ["bars", "trend", "share"]) {
+    const chart = (a: string, b: string, lead = "") => expandUiTableBlocks(block(kind, lead + "x|y\n---|---\na|" + a + "\nb|" + b));
+    for (const [a, b] of [["250ms", "1s"], ["50%", "100"], ["1MB", "2%"], ["250ms", "1"]] as const) {
+      expect(chart(a, b)).not.toContain("<card");
+    }
+    expect(chart("1ms", "2 ms")).toContain('unit="ms"');
+    expect(chart("1ms", "2ms", "unit: s\n")).not.toContain("<card");
+  }
 });

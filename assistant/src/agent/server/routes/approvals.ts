@@ -3,6 +3,7 @@ import {
   reminderReceipt,
 } from "../../core/chat_controls.ts";
 import type { ApprovalRequestRecord, SessionRecord, ToolExecutionRecord } from "../../../types.ts";
+import { ElicitationValidationError } from "../../execution/elicitation_answer.ts";
 import { sameProjection } from "../../core/context_builder.ts";
 import { SELF_EVOLUTION_APPROVAL_KIND, type SelfEvolutionService } from "../../orchestration/self_evolution_service.ts";
 import { redactSecretString } from "../../observability/redaction.ts";
@@ -64,10 +65,22 @@ function rejectGuidance(
   try {
     const target = deps.db.getSession(approval.sessionId);
     if (target?.kind === "work") {
-      const result = deps.workSessions.controlWorkSession(target.id, "update", note, {
-        expectedTaskRevision: approval.taskRevision ?? undefined,
-      });
-      return acp ? { steeredWork: true } : { resumedWork: result.session.status === "active" };
+      const options = { expectedTaskRevision: target.taskRevision ?? approval.taskRevision ?? undefined, privateGuidance: true };
+      if (target.status === "paused" && !JSON.parse(target.taskSpecJson || "{}").pendingClarification) {
+        // Resume checks pending approvals and unknown effects in the same SQLite transaction.
+        try {
+          const result = deps.workSessions.controlWorkSession(target.id, "resume", note, options);
+          if (result.session.status === "active") {
+            return { steeredWork: true, resumedWork: true, guidanceDelivery: "resumed" };
+          }
+        } catch {
+          // A blocked resume rolls back; save the guidance against the current revision below.
+          options.expectedTaskRevision = deps.db.getSession(target.id)?.taskRevision ?? undefined;
+        }
+      }
+      const result = deps.workSessions.controlWorkSession(target.id, "update", note, options);
+      const active = result.session.status === "active";
+      return { steeredWork: active, resumedWork: false, guidanceDelivery: active ? "queued" : "saved_while_paused" };
     }
     if (acp || target?.kind !== "bot" || !approval.toolExecutionId) throw new Error("找不到可续接的会话。");
     const execution = deps.toolGateway.ledger.getExecution(approval.toolExecutionId);
@@ -144,6 +157,7 @@ async function resolveApproval(
   } else {
     action = params.action as "approve" | "reject" | "resolve-unknown";
   }
+  if (action === "approve") preParsedBody ??= await readOptionalJsonObject(req);
   if (action === "reject") {
     preParsedBody ??= await readOptionalJsonObject(req);
     for (const key of ["replyInChat", "steerAfterReject"]) {
@@ -153,6 +167,7 @@ async function resolveApproval(
   if (preParsedBody?.note !== undefined && typeof preParsedBody.note !== "string") {
     return err("`note` must be a string.", 400);
   }
+  const privateGuidance = action === "reject" && (preParsedBody?.replyInChat === true || preParsedBody?.steerAfterReject === true);
   const pending = deps.toolGateway.ledger.getApproval(id);
   if (!pending) return err("Approval not found.", 404);
   const apprSpanId = newSpanId();
@@ -211,22 +226,26 @@ async function resolveApproval(
     const body = preParsedBody ?? await readOptionalJsonObject(req);
     try {
       const note = typeof body.note === "string" ? body.note.trim() : undefined;
+      if (pending.details.acpElicitation && action === "approve" && (
+        (body.answers !== undefined && (!body.answers || typeof body.answers !== "object" || Array.isArray(body.answers)))
+        || (body.optionId !== undefined && typeof body.optionId !== "string")
+      )) throw new ElicitationValidationError("表单回答格式无效。");
       const result = coordinator.resolve(id, action, {
-        note,
+        note: privateGuidance ? undefined : note,
         answers: body.answers && typeof body.answers === "object" && !Array.isArray(body.answers)
           ? body.answers as Record<string, unknown> : undefined,
         optionId: typeof body.optionId === "string" ? body.optionId : undefined,
         allowSimilar: body.allowSimilar === true, remember: body.remember === true, device: requestDevice,
       });
-      finalizeApprovalTrace(result.error ? "error" : "ok", { resolvedStatus: result.approval.status, acpDelivered: result.acpDelivered });
-      if (action === "reject" && !result.error && result.approval.status === "rejected"
-        && !pending.details.acpElicitation && body.steerAfterReject === true && note) {
-        return json({ ...result, ...rejectGuidance(deps, pending, note, requestTraceId, apprSpanId) });
-      }
-      return json(result, result.error ? 409 : 200);
+      const guidance = privateGuidance && !result.error && result.approval.status === "rejected"
+        && !pending.details.acpElicitation && note ? rejectGuidance(deps, pending, note, requestTraceId, apprSpanId) : {};
+      finalizeApprovalTrace(result.error || "continuationError" in guidance ? "error" : "ok",
+        { resolvedStatus: result.approval.status, acpDelivered: result.acpDelivered, ...guidance });
+      return json({ ...result, ...guidance }, result.error ? 409 : 200);
     } catch (error) {
-      finalizeApprovalTrace("error", { reason: "approval_conflict" });
-      return err(redactSecretString(error instanceof Error ? error.message : String(error)).value, 409);
+      const invalid = error instanceof ElicitationValidationError;
+      finalizeApprovalTrace("error", { reason: invalid ? "invalid_answer" : "approval_conflict" });
+      return err(redactSecretString(error instanceof Error ? error.message : String(error)).value, invalid ? 400 : 409);
     }
   }
   if (requestDevice) {
@@ -244,25 +263,26 @@ async function resolveApproval(
     || pending.details?.selfEvolutionMerge === true;
   if (action === "reject") {
     const note = typeof preParsedBody?.note === "string" ? preParsedBody.note.trim() : undefined;
-    const approval = deps.toolGateway.rejectApproval(id, note);
+    const auditNote = privateGuidance ? undefined : note;
+    const approval = deps.toolGateway.rejectApproval(id, auditNote);
     let rejectedProposal = null;
     if (evoProposalId && deps.selfEvolution) {
       try {
         rejectedProposal = deps.selfEvolution.rejectProposal(
           evoProposalId,
-          note || "Rejected via Inbox approval",
+          auditNote || "Rejected via Inbox approval",
         );
       } catch {
         /* Proposal may already be in terminal state; keep approval rejection committed. */
       }
     }
     deps.runtime.emit({ type: "inbox.updated", approvalId: id });
-    finalizeApprovalTrace("ok", { resolvedStatus: approval.status, ...(evoProposalId ? { evolutionProposalId: evoProposalId } : {}) });
-    if (preParsedBody?.replyInChat === true && note && pending.toolExecutionId && !isSelfEvoApproval
-      && !pending.details.docKey && !pending.details.proposalId && !pending.details.reminderDraft && pending.kind !== "unknown_side_effect") {
-      return json({ approval, ...rejectGuidance(deps, pending, note, requestTraceId, apprSpanId) });
-    }
-    return json(rejectedProposal ? { approval, proposal: rejectedProposal } : { approval });
+    const guidance = privateGuidance && note && pending.toolExecutionId && !isSelfEvoApproval
+      && !pending.details.docKey && !pending.details.proposalId && !pending.details.reminderDraft && pending.kind !== "unknown_side_effect"
+      ? rejectGuidance(deps, pending, note, requestTraceId, apprSpanId) : {};
+    finalizeApprovalTrace("continuationError" in guidance ? "error" : "ok",
+      { resolvedStatus: approval.status, ...(evoProposalId ? { evolutionProposalId: evoProposalId } : {}), ...guidance });
+    return json({ approval, ...guidance, ...(rejectedProposal ? { proposal: rejectedProposal } : {}) });
   }
   if (action === "resolve-unknown") {
     const b = await readJson<{ outcome?: "completed" | "failed"; note?: string }>(req);

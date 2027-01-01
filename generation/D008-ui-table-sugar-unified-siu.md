@@ -5,7 +5,8 @@
 ## 决定
 - 不另起第二套卡片渲染引擎：` ```ui <kind> `（`bars` / `share` / `trend` / `stat` / `timeline` / `checks` / `steps` / `facts`）由纯函数 `ui_table_sugar.ts` 与前端 `UiTableCardSugar.swift` 双端同构编译为既有 SIU `<card>` 语法，与原 `<card>` 共用 `parseReply`、`replyHistoryText` 与渲染链路。
 - `inline-cards.ts` 对每个 ` ```ui ` 围栏按原位独立展开，确保展开后的 XML 长度变化**绝不偏移后续交互 `<card>` 的原文 `range` 坐标**。
-- 未知类型、非数值图表行、显式 `ui table` 或流式未完整行一律无损回退为标准 Markdown 表格（同时转义 `<card` 防止标签注入），绝不丢字；说明仅放入按需工具 `card_authoring_guide`，不膨胀主静态系统提示词前缀（守住 [D001](./D001-markdown-sot-and-hysteresis.md) Prompt Cache）。
+- SIU `parseAttrs` 与前端 `host.js` 不解码 XML 实体，因此 `ui_table_sugar.ts` 与 `UiTableCardSugar.swift` 使用原文双/单引号属性，遇到换行、`</card`、尾反斜杠或同时含单双引号时无损回退 Markdown 原表（零改 `host.js`）；图表数值解析要求全部行单位后缀一致（自动推导 `unit`），混合单位直接回退原表避免量纲失真。
+- 未知类型、非数值图表行、显式 `ui table` 或流式未完整行一律无损回退为标准 Markdown 表格（仅重写元信息区 `title:`，并转义 `<card` 防止标签注入），绝不丢字；说明仅放入按需工具 `card_authoring_guide`，不膨胀主静态系统提示词前缀（守住 [D001](./D001-markdown-sot-and-hysteresis.md) Prompt Cache）。
 
 ## 为什么不换回旧方案
 - **不并行维护两套卡片协议**：会分裂解析器、历史投影、安全转义与前端主题适配。

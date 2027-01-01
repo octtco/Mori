@@ -29,6 +29,9 @@ export interface AcpStructuredQuestion {
   multiSelect: boolean;
   options: Array<{ value: string; label: string; description?: string }>;
   allowsText: boolean;
+  required?: boolean;
+  fieldRequired?: boolean;
+  otherRequired?: boolean;
   fieldKey: string | null;
   otherKey: string | null;
 }
