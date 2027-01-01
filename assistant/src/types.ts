@@ -673,7 +673,21 @@ export interface LocalImageSettings {
   comfyUrl: string;
   promptLlmUrl: string;
   promptModel: string;
-  defaultStyle: "auto" | "wai" | "wai_day" | "wai_night" | "wai_glossy" | "wai_dramatic" | "wai_raw";
+  defaultStyle:
+    | "auto"
+    | "anima_uncle_ai"
+    | "anima_rda"
+    | "anima_masterpiece"
+    | "anima_nai"
+    | "anima_gpt2"
+    | "anima_blue_archive"
+    | "anima_base"
+    | "wai"
+    | "wai_day"
+    | "wai_night"
+    | "wai_glossy"
+    | "wai_dramatic"
+    | "wai_raw";
   maxPerTurn: number;
 }
 

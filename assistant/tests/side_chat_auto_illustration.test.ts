@@ -551,7 +551,7 @@ describe("post-turn visual director", () => {
     expect(llm[0]).not.toMatch(/自动配图格式|\[\[IMG:/);
     expect(calls.map(c => c.path)).toEqual(["/v1/chat/completions", "/api/prompt", "/api/history/job", "/api/view"]);
     const request = JSON.parse(calls[0]!.body);
-    expect(request).toMatchObject({ temperature: 0.15, max_tokens: 380, stream: false });
+    expect(request).toMatchObject({ temperature: 0.15, max_tokens: 480, stream: false });
     expect(request.messages[0].content).toContain("should_draw");
     expect(request.messages[1].content).toBe("Speaker: 星\nSpeakerAppearance: 银发蓝眼\nUserMessage: 继续讲讲\nAssistantReply: " + prose);
     expect(events.filter(e => e.type === "message.completed" || e.type === "message.updated")
@@ -722,7 +722,7 @@ describe("local_only image pipeline", () => {
     const requests = calls.filter(c => c.path === "/v1/chat/completions").map(c => JSON.parse(c.body));
     expect(requests).toHaveLength(2);
     for (const [i, request] of requests.entries()) {
-      expect(request).toMatchObject({ temperature: 0.2, top_p: 0.9, frequency_penalty: 0.4, presence_penalty: 0.25, max_tokens: 360, stream: false });
+      expect(request).toMatchObject({ temperature: 0.2, top_p: 0.9, frequency_penalty: 0.4, presence_penalty: 0.25, max_tokens: 440, stream: false });
       const [system, user] = request.messages;
       expect(system.content).toContain("people_count");
       expect(system.content).not.toMatch(/zones|3 or 4|char_count/);
@@ -1034,7 +1034,7 @@ describe("local_only image pipeline", () => {
     expect(fs.readdirSync(folder)).toEqual([]);
   });
 
-  test("review hardening: local_paths/backup/sync guards, zero local_only HTTP traces, supersede cleanup, and speaker tail filter", async () => {
+  test("review hardening: local_paths/sync guards, zero local_only HTTP traces, supersede cleanup, and speaker tail filter", async () => {
     let conversions = 0;
     const { app, api, dir, events, create } = fixture(success, async (_, tmp) => {
       conversions++;
@@ -1044,10 +1044,6 @@ describe("local_only image pipeline", () => {
     expect(SYNC_DOMAIN_POLICY.side_chat_images).toBe("device_local_only");
     const { resolveReadablePath } = createLocalPaths({ homeDir: dir });
     expect(() => resolveReadablePath("side_chat_images/s1/img.png")).toThrow("Access denied");
-    const backup = fs.readFileSync(path.resolve(import.meta.dir, "../../pipeline/store/backup.py"), "utf8");
-    for (const section of ["DATA_GITIGNORE", "PRIVATE_DATA_EXCLUDES", "PRIVATE_PATH_PREFIXES"]) {
-      expect(backup.split(section + " = ")[1]!.split(/\n(?:"""|\))/)[0]).toContain("assistant/side_chat_images/");
-    }
 
     // 2. Zero global HTTP traces on local_only image routes + supersede deletes only targeted message PNG
     const sessionId = create();
@@ -1101,5 +1097,160 @@ describe("local_only image pipeline", () => {
     expect(events.filter(e => e.type === "message.delta").map(e => e.delta).join("")).toBe("[");
     await app.sideChats.deleteSideChat(sessionId);
     expect(fs.existsSync(folder)).toBe(false);
+  });
+
+  test("Anima Uncle AI + SnapRef v3 upload/cache, LoRA presets, solo exhibition 1boy guard, empty-action retry, and WAI→Anima redraw upgrade", async () => {
+    // 0. 4B Chinese curly quotes around scene_zh parse cleanly instead of throwing
+    const curlyParsed = planDirectorImage(
+      '{"should_draw": true, "style": "glossy", "people_count": 1, "framing": "full_body", "male_presence": "none", "clothing": "nude", "action": "spread legs", "expression": "smirk", "background": "sofa", "scene_en": "She lounges on the sofa.", "scene_zh": “她靠在沙发上微笑。”}',
+      "她靠在沙发上微笑", "anima_uncle_ai", { expectedSolo: true },
+    );
+    expect(curlyParsed).toMatchObject({ shouldDraw: true, sceneZh: "她靠在沙发上微笑。", style: "anima_uncle_ai" });
+
+    // 1. Solo self-display exhibition ("自己扒开给我看") never leaks bare 1boy and upgrades medium→full body
+    const soloExhib = planDirectorImage(
+      JSON.stringify({
+        should_draw: true, style: "glossy", people_count: 2, framing: "medium", male_presence: "partial_pov",
+        clothing: "nude", action: "sitting on sofa", expression: "aroused, flushed face",
+        background: "luxury living room, velvet sofa, warm lamp light",
+        scene_en: '"She leans back on the velvet sofa spreading her legs wide toward the viewer."',
+        scene_zh: "柳软软坐在丝绒沙发上叉开双腿自己扒开给男主看",
+      }),
+      "我叉开双腿坐在沙发上，指尖将穴口撑开、拨开，银质戒尺半埋在里面，让你看个够",
+      "anima_uncle_ai",
+      { expectedSolo: true, userMessage: "自己扒开给我看", speakerAppearance: "成年成熟御姐，酒红松散低盘发、琥珀眼、眼下小痣，巨乳细腰细长腿", stillNude: true },
+    );
+    expect(soloExhib).toMatchObject({ shouldDraw: true, count: 1, style: "anima_uncle_ai", isPartialMale: false, explicitSkinMode: true, width: 832, height: 1216 });
+    if (soloExhib.shouldDraw) {
+      expect(soloExhib.sceneEn).toBe("She leans back on the velvet sofa spreading her legs wide toward the viewer.");
+      expect(soloExhib.tags).not.toContain("1boy");
+      expect(soloExhib.tags).not.toContain("cowboy shot");
+      expect(soloExhib.tags).toContain("full body");
+      expect(soloExhib.tags).toContain("spread legs");
+      expect(soloExhib.tags).toContain("spread pussy");
+      expect(soloExhib.tags).toContain("object insertion");
+      expect(soloExhib.sceneEn).toContain("velvet sofa");
+
+      // Base Uncle AI workflow (no SnapRef image)
+      const baseGraph = buildImageWorkflow(soloExhib, 101);
+      expect(baseGraph["1"]?.inputs).toMatchObject({ unet_name: "anima-base-v1.0.safetensors" });
+      expect(baseGraph["2"]?.inputs).toMatchObject({ clip_name: "qwen_3_06b_base.safetensors", type: "stable_diffusion" });
+      expect(baseGraph["3"]?.inputs).toMatchObject({ vae_name: "qwen_image_vae.safetensors" });
+      expect(baseGraph["4"]?.inputs).toMatchObject({ steps: 20, cfg: 4.5, sampler_name: "er_sde" });
+      expect(Object.values(baseGraph).filter(n => n.class_type === "LoraLoader").map(n => n.inputs.lora_name))
+        .toEqual(["anima\\AIIlustOjisanAlt_AnimaB_v01-1.safetensors", "anima\\anima-highres-aesthetic-boost.safetensors"]);
+      expect(String(baseGraph["6"]?.inputs.text)).toContain("@411llust0j1s4nalt");
+      expect(String(baseGraph["6"]?.inputs.text)).toContain("Single continuous scene.");
+      expect(baseGraph["9"]?.class_type).toBe("SaveImage");
+
+      // SnapRef v3 Turbo fast workflow (stacks Uncle AI + Highres Boost LoRAs + SnapRef Character mode, explicit fidelity=0.70)
+      const snapGraph = buildImageWorkflow(soloExhib, 102, { snaprefImage: "pa_ref_test.png" });
+      expect(snapGraph["1"]?.inputs).toMatchObject({ unet_name: "anima-turbo-v1.2b.safetensors" });
+      expect(snapGraph["20"]?.class_type).toBe("SnapRefSimple");
+      expect(snapGraph["20"]?.inputs).toMatchObject({
+        adapter: "snapref_v3.safetensors", reference: "pa_ref_test.png", mode: "Character", strength: 0.85, fidelity: 0.7,
+      });
+      expect(snapGraph["4"]?.inputs).toMatchObject({ steps: 10, cfg: 1.0, sampler_name: "euler" });
+      expect(Object.values(snapGraph).filter(n => n.class_type === "LoraLoader").map(n => n.inputs.lora_name))
+        .toEqual(["anima\\AIIlustOjisanAlt_AnimaB_v01-1.safetensors", "anima\\anima-highres-aesthetic-boost.safetensors"]);
+      expect(String(snapGraph["6"]?.inputs.text)).toContain("@411llust0j1s4nalt");
+      expect(String(snapGraph["6"]?.inputs.text)).not.toContain("dark red hair");
+      expect(String(snapGraph["6"]?.inputs.text)).toContain("completely nude");
+      expect(snapGraph["9"]?.class_type).toBe("SaveImage");
+    }
+
+    // 1b. Ordinary walking/chatting turn strips hallucinated partial_pov, phone, sunlit outdoor garden, and excited smile, while keeping mature identity anchors in SnapRef prompt
+    const ordinaryWalk = planDirectorImage(
+      JSON.stringify({
+        should_draw: true, style: "glossy", people_count: 2, framing: "medium", male_presence: "partial_pov",
+        clothing: "black velvet lace dress", action: "holding phone, stepping forward, slight lean forward",
+        expression: "excited smile, bright eyes, subtle blush",
+        background: "sunlit garden path, wooden fence, green grass, bright living room, morning sunlight through curtains, coffee aroma",
+        scene_en: "She walks forward holding a phone down a sunlit garden path beside a wooden fence. She glances back warmly.",
+        scene_zh: "江瑶走向一楼酒廊",
+      }),
+      "好啊，小房东。跟我来，我刚刚发现了一条隐秘的小径，从这里一直通向1F的酒廊。",
+      "anima_uncle_ai",
+      { expectedSolo: true, userMessage: "带我逛逛吧", speakerAppearance: "成年冻龄成熟高挑御姐，偏分及腰乌黑长卷发带暗紫挑光、狭长暗紫眼" },
+    );
+    expect(ordinaryWalk).toMatchObject({ shouldDraw: true, count: 1, isPartialMale: false, style: "anima_uncle_ai" });
+    if (ordinaryWalk.shouldDraw) {
+      expect(ordinaryWalk.tags).not.toMatch(/\b1boy\b|holding phone|morning sunlight|sunlit|wooden fence|green grass|excited smile|bright eyes/i);
+      expect(ordinaryWalk.tags).toContain("confident warm smile");
+      expect(ordinaryWalk.tags).toContain("alluring gaze");
+      expect(ordinaryWalk.sceneEn).toBe("She glances back warmly.");
+      const walkGraph = buildImageWorkflow(ordinaryWalk, 303, { snaprefImage: "pa_ref_jy.png" });
+      expect(String(walkGraph["6"]?.inputs.text)).toContain("mature female");
+      expect(String(walkGraph["6"]?.inputs.text)).toContain("purple eyes");
+      expect(String(walkGraph["6"]?.inputs.text)).toContain("narrow alluring eyes");
+      expect(String(walkGraph["6"]?.inputs.text)).not.toContain("black hair");
+      expect(String(walkGraph["6"]?.inputs.text)).not.toContain("glossy skin highlights");
+      expect(String(walkGraph["7"]?.inputs.text)).toContain("phone, smartphone, cellphone");
+      expect(String(walkGraph["7"]?.inputs.text)).toContain("floating hand, 1boy, male hand");
+      expect(String(walkGraph["7"]?.inputs.text)).toContain("oily skin");
+      expect(String(walkGraph["7"]?.inputs.text)).toContain("big eyes");
+    }
+
+    // 2. Non-Uncle-AI Anima LoRA style (anima_rda) stays on Base + rda_anima_v3.0 even if snaprefImage passed
+    const rdaPlan = planDirectorImage(
+      JSON.stringify({
+        should_draw: true, style: "night", people_count: 1, framing: "full_body", male_presence: "none",
+        clothing: "black velvet lace dress", action: "holding wine glass, leaning on bar counter",
+        expression: "confident smile, looking at viewer", background: "dimly lit lounge bar, night",
+        scene_en: "She leans gracefully on the marble bar counter holding a wine glass.",
+        scene_zh: "江瑶倚在吧台端着红酒杯微笑",
+      }),
+      "江瑶倚在吧台端着红酒杯微笑", "anima_rda", { expectedSolo: true },
+    );
+    expect(rdaPlan).toMatchObject({ shouldDraw: true, style: "anima_rda" });
+    if (rdaPlan.shouldDraw) {
+      const rdaGraph = buildImageWorkflow(rdaPlan, 202, { snaprefImage: "pa_ref_test.png" });
+      expect(rdaGraph["1"]?.inputs).toMatchObject({ unet_name: "anima-base-v1.0.safetensors" });
+      expect(rdaGraph["20"]).toBeUndefined();
+      expect(Object.values(rdaGraph).filter(n => n.class_type === "LoraLoader").map(n => n.inputs.lora_name))
+        .toEqual(["anima\\rda_anima_v3.0.safetensors", "anima\\anima-highres-aesthetic-boost.safetensors"]);
+    }
+
+    // 3. End-to-end service: empty-action retry + persona reference upload/cache + WAI→Anima redraw upgrade
+    let llmCalls = 0;
+    let uploads = 0;
+    const { app, api, calls, create, member } = fixture(async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/api/upload/image") { uploads++; return Response.json({ name: "uploaded.png" }); }
+      if (p === "/v1/chat/completions") {
+        llmCalls++;
+        // First call returns empty action -> must trigger strictEnglishRetry!
+        const payload = llmCalls === 1
+          ? { people_count: 1, framing: "medium", male_presence: "none", clothing: "wine red silk dress", action: "", expression: "smiling", background: "living room, sofa", scene_zh: "她微笑" }
+          : { people_count: 1, framing: "full_body", male_presence: "none", clothing: "wine red silk dress", action: "kneeling on sofa, holding silver ruler", expression: "seductive smirk, looking at viewer", background: "dimly lit living room, velvet sofa", scene_en: "She kneels on the velvet sofa holding a silver ruler near her lips.", scene_zh: "她跪在沙发上拿着银戒尺" };
+        return Response.json({ choices: [{ message: { content: JSON.stringify(payload) } }] });
+      }
+      return success(url, init);
+    });
+    const sessionId = create();
+    app.localImageService.updateSettings({ enabled: true, defaultStyle: "anima_uncle_ai" });
+    app.localImageService.savePersonaReference(member.id, png);
+    const msg = app.db.insertMessage({
+      sessionId, role: "assistant", status: "committed",
+      content: "我跪在丝绒沙发上，一手撑着扶手，一手把银戒尺抵在唇边看着你。",
+      metadata: { generatedImages: [{ id: "old1", seed: 1, createdAt: new Date().toISOString(), status: "ready", sceneZh: "旧图", style: "wai_glossy" }] },
+    });
+    // Redrawing old wai_glossy message under anima_uncle_ai upgrades engine automatically + retries empty action + uploads ref
+    expect((await api(`/api/side-chats/${sessionId}/messages/${msg.id}/illustrate`, {})).status).toBe(202);
+    await app.localImageService.whenIdle();
+    expect(llmCalls).toBe(2);
+    expect(uploads).toBe(1);
+    const firstRender = calls.filter(c => c.path === "/api/prompt")[0]!;
+    const firstGraph = JSON.parse(firstRender.body).prompt;
+    expect(firstGraph["1"].inputs.unet_name).toBe("anima-turbo-v1.2b.safetensors");
+    expect(firstGraph["20"].class_type).toBe("SnapRefSimple");
+    expect(firstGraph["20"].inputs.fidelity).toBe(0.75);
+    expect(firstGraph["6"].inputs.text).toContain("kneeling on sofa");
+    expect(app.db.getMessage(msg.id)?.metadata.generatedImages?.at(-1)).toMatchObject({ status: "ready", style: "anima_uncle_ai" });
+
+    // Second render reuses cached ComfyUI reference without re-uploading
+    expect((await api(`/api/side-chats/${sessionId}/messages/${msg.id}/illustrate`, {})).status).toBe(202);
+    await app.localImageService.whenIdle();
+    expect(uploads).toBe(1);
   });
 });

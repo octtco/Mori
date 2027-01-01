@@ -1,10 +1,12 @@
 import type { LocalImageSettings } from "../../types.ts";
 
 type Style = Exclude<LocalImageSettings["defaultStyle"], "auto">;
+type WaiStyle = Extract<Style, `wai${string}`>;
+type AnimaStyle = Extract<Style, `anima_${string}`>;
 const gothic = "moriimee_gothic_niji_il.safetensors";
 const light = "s1_dramatic_lighting_il.safetensors";
 const detail = "illustrious_detailer.safetensors";
-const presets: Record<Style, { loras: [string, number][]; suffix: string }> = {
+const presets: Record<WaiStyle, { loras: [string, number][]; suffix: string }> = {
   wai: { loras: [[gothic, 0.38], [light, 0.30], [detail, 0.55]], suffix: ", s1_dram" },
   wai_day: { loras: [[gothic, 0.42], [detail, 0.60]], suffix: ", rich shading, luminous highlights" },
   wai_night: { loras: [[gothic, 0.40], [light, 0.35], [detail, 0.60]], suffix: ", s1_dram" },
@@ -12,6 +14,48 @@ const presets: Record<Style, { loras: [string, number][]; suffix: string }> = {
   wai_dramatic: { loras: [[light, 0.50], [detail, 0.55]], suffix: ", s1_dram" },
   wai_raw: { loras: [], suffix: "" },
 };
+const animaHighres = "anima\\anima-highres-aesthetic-boost.safetensors";
+const animaPresets: Record<AnimaStyle, {
+  unet: string; steps: number; cfg: number; sampler: string;
+  loras: [string, number][]; prefix: string; supportsSnapRefStyle: boolean;
+}> = {
+  anima_uncle_ai: {
+    unet: "anima-base-v1.0.safetensors", steps: 20, cfg: 4.5, sampler: "er_sde",
+    loras: [["anima\\AIIlustOjisanAlt_AnimaB_v01-1.safetensors", 0.80], [animaHighres, 0.50]],
+    prefix: "@411llust0j1s4nalt, ", supportsSnapRefStyle: true,
+  },
+  anima_rda: {
+    unet: "anima-base-v1.0.safetensors", steps: 20, cfg: 4.5, sampler: "er_sde",
+    loras: [["anima\\rda_anima_v3.0.safetensors", 0.80], [animaHighres, 0.50]],
+    prefix: "", supportsSnapRefStyle: false,
+  },
+  anima_masterpiece: {
+    unet: "anima-base-v1.0.safetensors", steps: 24, cfg: 4.5, sampler: "er_sde",
+    loras: [[animaHighres, 0.80], ["anima\\anima-base-1-masterpiece-v51.safetensors", 0.75]],
+    prefix: "very aesthetic, ", supportsSnapRefStyle: false,
+  },
+  anima_nai: {
+    unet: "anima-base-v1.0.safetensors", steps: 24, cfg: 4.5, sampler: "er_sde",
+    loras: [["anima\\Nai4Ref-Style_anima.safetensors", 0.80], [animaHighres, 0.50]],
+    prefix: "@Nai4Ref, ", supportsSnapRefStyle: false,
+  },
+  anima_gpt2: {
+    unet: "anima-base-v1.0.safetensors", steps: 24, cfg: 4.5, sampler: "er_sde",
+    loras: [["anima\\gpt-image-2_anima-base1_v1-1.safetensors", 0.75]],
+    prefix: "@gpt-image-2, ", supportsSnapRefStyle: false,
+  },
+  anima_blue_archive: {
+    unet: "anima-base-v1.0.safetensors", steps: 24, cfg: 4.5, sampler: "er_sde",
+    loras: [["anima\\blue_archive_cg_anima.safetensors", 0.75]],
+    prefix: "Blue Archive, ", supportsSnapRefStyle: false,
+  },
+  anima_base: {
+    unet: "anima-base-v1.0.safetensors", steps: 24, cfg: 4.5, sampler: "er_sde",
+    loras: [[animaHighres, 0.60]],
+    prefix: "", supportsSnapRefStyle: false,
+  },
+};
+const animaNegative = "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration, bad anatomy, bad hands, extra fingers, missing fingers, split screen, panel, multiple views, extra person, duplicate, watermark, text, speech bubble, signature";
 const negative = "bad quality, worst quality, worst detail, sketch, censored, mosaic censoring, bar censor, split screen, panel, multiple views, extra person, duplicate, bad anatomy, bad hands, mutated hands, extra digits, fewer digits, signature, watermark, text, english text, chinese text, japanese text, speech bubble, subtitle, dialogue, comic, logo, username, cropped, head out of frame, out of frame, blurry, 3d, realistic, photorealistic, western art style, semi-realistic face, heavy makeup, thick lipstick, dark eyeshadow, prominent nose bridge, harsh nose shadow, flat lighting, dull colors, washed out, foggy, hazy";
 const adultNegativeExtra = ", childlike, loli, young girl, baby face, chibi, oversized moe eyes";
 const matureNegativeExtra = ", childlike, loli, young girl, petite, baby face, chibi, oversized moe eyes, round face, chubby cheeks, wide eyes, big eyes, cute, kawaii, teenage, bare forehead, receding hairline, stiff pose";
@@ -19,8 +63,16 @@ const vnStyleTail = ", refined Japanese anime art style, high-budget Japanese vi
 const vnMatureFaceBoost = ", slender sculpted oval face, delicate mature anime face, subtle small anime nose, slender arched eyebrows, long dark eyelashes, soft natural lips, defined collarbones";
 const vnDefaultFaceBoost = ", delicate anime face, subtle small anime nose, slender eyebrows, long eyelashes, soft natural lips";
 
+export function isAnimaStyle(value: unknown): value is AnimaStyle {
+  return typeof value === "string" && Object.hasOwn(animaPresets, value);
+}
+
+export function supportsSnapRefStyle(value: unknown): boolean {
+  return isAnimaStyle(value) && animaPresets[value].supportsSnapRefStyle;
+}
+
 export function isImageStyle(value: unknown): value is LocalImageSettings["defaultStyle"] {
-  return typeof value === "string" && (value === "auto" || Object.hasOwn(presets, value));
+  return typeof value === "string" && (value === "auto" || Object.hasOwn(presets, value) || Object.hasOwn(animaPresets, value));
 }
 
 export interface TranslationInput {
@@ -42,14 +94,15 @@ export interface DirectorTranslationInput extends TranslationInput {
 
 const slotTranslationRules = `Fill ONLY the fixed JSON slots for THIS TURN'S single frozen visual moment (tableau), NOT a sequence of past events.
 First-person "我" depicts Speaker. Focus strictly on the NEW action, posture and location in UserMessage and AssistantReply (or Scene).
-people_count is the integer number of visible people. Set male_presence="partial_pov" when the user's hands, arms, hips, or body are partially in frame during physical/sexual interaction (do NOT add an extra full person); use "none" for solo portraits; use "full_body" only if a second full person is explicitly visible.
-Fill each English tag slot concisely with comma-separated Danbooru tags using spaces between words (max 5 tags per slot, ZERO Chinese, ZERO repetition, ZERO category prefixes):
+people_count is the integer number of visible people. Set male_presence="none" for ordinary conversation, walking, inviting, solo portraits, and solo self-display poses where the user is not physically touching Speaker; set "partial_pov" ONLY when the user's hands, arms, hips, or body are explicitly touching or physically interacting with Speaker in frame (do NOT add an extra full person); set "full_body" only if a second full person is explicitly visible.
+Write ALL English slots FIRST before scene_zh. Fill each English tag slot concisely with comma-separated Danbooru tags using spaces between words (max 5 tags per slot, ZERO Chinese, ZERO repetition, ZERO category prefixes):
 - clothing: ONLY what Speaker is wearing right now (or nude/topless/undressed state), including fabric sheen/lace/accessories when mentioned.
-- action: ONLY THIS TURN'S single core pose/act with natural hand placement and body angle (repeat 2-3 close Danbooru synonyms of that SAME single act; NEVER mix unrelated acts). For consenting adult explicit acts, be 100% literal and direct, never soften or euphemize.
-- expression: REQUIRED. Concrete Danbooru facial expression, gaze direction, eye state, mouth state, and blush/sweat/tears/saliva ONLY (avoid abstract words like glowing/intense).
+- action: REQUIRED. ONLY THIS TURN'S single core pose/act with exact limb and hand placement (repeat 2-3 close Danbooru synonyms of that SAME single act; NEVER mix unrelated acts, NEVER leave empty). For consenting adult explicit acts, be 100% literal and direct, never soften or euphemize.
+- expression: REQUIRED. Concrete Danbooru facial expression, gaze direction, eye state, mouth state, and blush/sweat/tears/saliva ONLY (avoid abstract words like glowing/intense; keep mature poised demeanor for mature speakers unless excited/crying is explicitly written).
 - background: REQUIRED. Exact room/location, furniture, water/tiles/bed/props, and rich lighting contrast (e.g. warm lamp light vs cool night window).
-framing: choose "close_up" (face/intimate focal point), "medium" (upper body + action), "full_body" (full posture/room), or "landscape" (wide multi-person).
-Never invent unstated clothes, props, weather, locations, or extra people. Output ONLY valid JSON, no markdown or commentary.`;
+- scene_en: REQUIRED. 1-2 crisp pure ASCII English sentences in THIRD PERSON ("She..." / "Her...", NEVER "I"/"my"/"your") depicting THIS turn's exact frozen posture, hand placement, props, expression, and lighting. ZERO Chinese, ZERO outer quotes.
+framing: choose "close_up" (face/intimate focal point), "medium" (upper body + action), "full_body" (full posture/legs/room), or "landscape" (wide multi-person).
+Never invent unstated smartphones, phones, coffee cups, morning sunlight, clothes, props, weather, locations, or extra people. Output ONLY valid JSON, no markdown or commentary.`;
 
 const groupTranslationRules = `people_count is the integer number of people whose bodies are visible in frame. First-person "我" depicts Speaker.
 Start tags with the Danbooru count tag (1girl, 1boy, etc.). Never use solo when people_count > 1.
@@ -65,19 +118,21 @@ When drawing, write scene_zh (20-45 Chinese chars) summarizing ONLY THIS TURN'S 
 
 function systemPrompt(director: boolean, regional: boolean) {
   const decision = director
-    ? '"should_draw": <bool>, "scene_zh": "<20-45 char Chinese summary of THIS turn only>", "style": "auto"|"day"|"night"|"glossy"|"dramatic", '
+    ? '"should_draw": <bool>, "style": "auto"|"day"|"night"|"glossy"|"dramatic", '
     : "";
   if (regional) {
+    const regionalDecision = director
+      ? '"should_draw": <bool>, "scene_zh": "<20-45 char Chinese summary of THIS turn only>", "style": "auto"|"day"|"night"|"glossy"|"dramatic", '
+      : "";
     return [
       director ? directorRules : "Convert Scene into a single JSON object:",
-      `{${decision}"people_count": <int>, "framing": "portrait"|"landscape", "tags": "<comma-separated English Danbooru tags>", "zones": []}`,
+      `{${regionalDecision}"people_count": <int>, "framing": "portrait"|"landscape", "tags": "<comma-separated English Danbooru tags>", "zones": []}`,
       groupTranslationRules,
     ].join("\n");
   }
-  const optionalSceneZh = director ? "" : '"scene_zh": "<20-45 char Chinese summary>", ';
   return [
     director ? directorRules : "Convert Scene into a single JSON object with fixed slots:",
-    `{${decision}${optionalSceneZh}"people_count": <int>, "framing": "close_up"|"medium"|"full_body"|"landscape", "male_presence": "none"|"partial_pov"|"full_body", "clothing": "<max 5 English tags>", "action": "<3-5 English tags>", "expression": "<3-5 English tags>", "background": "<3-5 English tags>"}`,
+    `{${decision}"people_count": <int>, "framing": "close_up"|"medium"|"full_body"|"landscape", "male_presence": "none"|"partial_pov"|"full_body", "clothing": "<max 5 English tags>", "action": "<3-5 English tags>", "expression": "<3-5 English tags>", "background": "<3-5 English tags>", "scene_en": "<1-2 concise pure English sentences>", "scene_zh": "<20-45 char Chinese summary of THIS turn only>"}`,
     slotTranslationRules,
   ].join("\n");
 }
@@ -100,7 +155,7 @@ function translationMessages(input: DirectorTranslationInput, director: boolean)
     system += "\nUse PreviousLocation/StillNude ONLY if the current text does not specify a new location or putting clothes back on. Action, pose, expression and scene_zh MUST come 100% from THIS turn.";
   }
   if (input.strictEnglishRetry) {
-    system += "\nYour previous output contained Chinese or empty slots. Fill every slot (clothing, action, expression, background) with concise pure ASCII English tags.";
+    system += "\nYour previous output contained Chinese or empty slots. Fill EVERY English slot (clothing, action, expression, background, scene_en) with concise pure ASCII English only. Do NOT leave action empty.";
   }
   const others = otherPersonas.map(p => p.appearance ? `${p.name}(${p.appearance})` : p.name).join("; ");
   const content = [
@@ -169,7 +224,7 @@ export function sanitizeTags(raw: string, count: number, sceneZh = "") {
   }).join(", ");
 }
 
-function autoStyle(text: string, count: number): Style {
+function autoStyle(text: string, count: number): WaiStyle {
   if (/雨夜|下雨|夜晚|夜袭|月光|暗巷|酒馆|战斗|火把|篝火|rain|wet|night|moonlight|alley|lantern|battle/.test(text)) return "wai_night";
   if (/丝绒|蕾丝|晚礼服|板甲|盔甲|丝绸|缎面|珠宝|velvet|lace|plate armor|evening gown|silk|satin/.test(text)) return "wai_glossy";
   if (/白天|阳光|上午|清晨|午后|蓝天|樱花|日光|操场|庭院|晴朗|sunlight|daylight|blue sky|sunny|afternoon/.test(text)) return "wai_day";
@@ -409,6 +464,39 @@ const primaryExplicitActs: readonly ExplicitActRule[] = [
   },
 ];
 
+const soloExplicitPoses: ReadonlyArray<{ pattern: RegExp; tags: readonly string[]; fullBody?: boolean }> = [
+  {
+    pattern: /(?:扒开|掰开|撑开|拨开).{0,10}(?:穴|逼|私处|花瓣|两瓣|小穴)|(?:穴口?|逼|私处|花瓣|两瓣|小穴).{0,6}(?:扒开|掰开|撑开|拨开)/,
+    tags: ["spread legs", "spread pussy", "spreading own pussy", "pussy", "looking at viewer", "pov"],
+    fullBody: true,
+  },
+  {
+    pattern: /(?:叉开|张开|分开|敞开).{0,8}(?:双腿|大腿|腿)|腿.{0,4}叉开/,
+    tags: ["spread legs"],
+    fullBody: true,
+  },
+  {
+    pattern: /(?:戒尺|道具|按摩棒|跳蛋|震动棒).{0,12}(?:插|埋|探入|抵住|深入|抽出)/,
+    tags: ["object insertion", "sex toy"],
+    fullBody: true,
+  },
+  {
+    pattern: /(?:自己|指尖|手指).{0,10}(?:探入|插进|伸进|抠弄|揉弄|抵住).{0,10}(?:穴|逼|私处|花瓣|小穴)/,
+    tags: ["fingering", "masturbation", "pussy"],
+    fullBody: true,
+  },
+];
+
+const soloSelfDisplayRe = /(?:自己.{0,8}(?:扒开|掰开|撑开|叉开|展示|脱|摸)|给我看|让你看|瞧个够|看个够|腿叉开|叉开双腿)/;
+const malePhysicalContactRe = /(?:按住|摁住|按在|压在|扣住|掐着|握着|攥住|抓着|揉着|抚摸|抱住|搂住|顶住|插进|顶进|抽插|操进|干进|填满|亲吻|吻住|跨坐|骑在|跪坐在|拍打|扇|抽打|握手|牵手|挽着.{0,4}手臂|握住.{0,6}(?:手|腰|胯|颈|下巴))/;
+const phoneMentionRe = /(?:手机|电话|拍照|自拍|发消息|短信|微信|屏幕)/;
+const daylightMentionRe = /(?:清晨|早晨|上午|白天|阳光|日光|晴朗|晨光|午后)/;
+const outdoorGardenMentionRe = /(?:草坪|草地|花园|庭院|院子|栅栏|篱笆|公园|森林|树林|田野|户外|室外)/;
+const moodyVenueMentionRe = /(?:酒廊|吧台|暗灯|夜|晚|画廊|镜面|工作室|泡池|隐秘|小径|走廊)/;
+const hallucinatedPhoneTagRe = /\b(?:holding |using )?(?:smart)?phone\b|\bcellphone\b|\bmobile phone\b/i;
+const hallucinatedDaylightTagRe = /\b(?:morning |warm |bright )?sunlight\b|\bsunlight through curtains\b|\bsunlit\b|\bsunbeams?\b|\bsunny\b|\bblue sky\b|\bbright living room\b|\bcoffee aroma\b|\bsoft wind\b/i;
+const hallucinatedOutdoorTagRe = /\bgarden path\b|\bgreen grass\b|\bwooden fence\b|\bbackyard\b|\blawn\b/i;
+
 const secondaryExplicitModifiers: ReadonlyArray<[RegExp, readonly string[]]> = [
   [/(?:全裸|赤裸|脱光|一丝不挂|光着身子|扯下.{0,12}(?:睡袍|睡衣|家居服|裙子|衣服))/, ["nude", "nipples"]],
   [/(?:精液|射出来|颜射|口爆|内射)/, ["cum"]],
@@ -510,7 +598,27 @@ function cleanSlotTags(raw: string, count: number, sceneZh: string, maxItems: nu
 function parseTranslation(raw: string): Record<string, unknown> {
   const json = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").match(/\{[\s\S]*\}/)?.[0];
   if (!json) throw new Error("Missing translation.");
-  return JSON.parse(json);
+  try {
+    return JSON.parse(json);
+  } catch {
+    const repaired = json
+      .replace(/:\s*[“”]/g, ': "')
+      .replace(/[“”]\s*([,}\]])/g, '"$1')
+      .replace(/([\[,]\s*)[“”]/g, '$1"');
+    return JSON.parse(repaired);
+  }
+}
+
+function sanitizeEnglishSentence(raw: string): string {
+  if (!raw.trim()) return "";
+  return raw
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[^\x20-\x7e]/g, " ")
+    .replace(/[`*#{}[\]]/g, "")
+    .replace(/^["'\s]+|["'\s]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 450);
 }
 
 export function planDirectorImage(raw: string, fallbackSceneZh: string, defaultStyle: LocalImageSettings["defaultStyle"],
@@ -518,16 +626,22 @@ export function planDirectorImage(raw: string, fallbackSceneZh: string, defaultS
   const parsed = parseTranslation(raw);
   if (parsed.should_draw === false && !options?.explicitDrawRequest) return { shouldDraw: false as const };
   const sceneZh = (typeof parsed.scene_zh === "string" && parsed.scene_zh.trim()) || fallbackSceneZh.slice(0, 120);
-  const style = typeof parsed.style === "string" && /^(day|night|glossy|dramatic|raw)$/.test(parsed.style)
-    ? "wai_" + parsed.style : parsed.style;
-  const nightEvidence = /(?:深夜|夜晚|雨夜|月光|月夜|夜景|昏暗|暗灯|烛光|moonlight|night|dimly lit|candlelight)/i.test(
-    [sceneZh, fallbackSceneZh, readSlotString(parsed.background), typeof parsed.tags === "string" ? parsed.tags : ""].join(" "),
-  );
-  const correctedStyle = style === "wai_day" && nightEvidence ? "wai_night" : style;
-  const hint = isImageStyle(correctedStyle) && correctedStyle !== "auto" ? correctedStyle : defaultStyle;
+  const rawStyle = typeof parsed.style === "string" ? parsed.style : "";
+  let hint: LocalImageSettings["defaultStyle"];
+  if (isAnimaStyle(defaultStyle)) {
+    // Keep Anima engine when defaultStyle is Anima; generic director lighting tokens ("day"/"night"/"glossy") must not revert to WAI.
+    hint = isImageStyle(rawStyle) && rawStyle !== "auto" ? rawStyle : defaultStyle;
+  } else {
+    const style = /^(day|night|glossy|dramatic|raw)$/.test(rawStyle) ? "wai_" + rawStyle : rawStyle;
+    const nightEvidence = /(?:深夜|夜晚|雨夜|月光|月夜|夜景|昏暗|暗灯|烛光|moonlight|night|dimly lit|candlelight)/i.test(
+      [sceneZh, fallbackSceneZh, readSlotString(parsed.background), typeof parsed.tags === "string" ? parsed.tags : ""].join(" "),
+    );
+    const correctedStyle = style === "wai_day" && nightEvidence ? "wai_night" : style;
+    hint = isImageStyle(correctedStyle) && correctedStyle !== "auto" ? correctedStyle : defaultStyle;
+  }
   return {
     shouldDraw: true as const, sceneZh,
-    ...planTranslation(parsed, sceneZh, hint, { ...options, sourceText: fallbackSceneZh, allowExplicitSkinMode: defaultStyle === "auto" }),
+    ...planTranslation(parsed, sceneZh, hint, { ...options, sourceText: fallbackSceneZh, allowExplicitSkinMode: defaultStyle === "auto" || isAnimaStyle(defaultStyle) }),
   };
 }
 
@@ -561,14 +675,16 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   const slotAction = readSlotString(parsed.action);
   const slotExpression = readSlotString(parsed.expression);
   const slotBackground = readSlotString(parsed.background);
-  const isSlotFormat = rawTags === undefined && Boolean(slotClothing || slotAction || slotExpression || slotBackground);
+  const rawSceneEn = readSlotString(parsed.scene_en);
+  const sceneEn = sanitizeEnglishSentence(rawSceneEn);
+  const isSlotFormat = rawTags === undefined && Boolean(slotClothing || slotAction || slotExpression || slotBackground || rawSceneEn);
   const flatSource = Array.isArray(rawTags) && rawTags.every(t => typeof t === "string") ? rawTags.join(", ") : rawTags;
   if (typeof rawCount !== "number" || !Number.isSafeInteger(rawCount) || rawCount < 0
     || (!isSlotFormat && typeof flatSource !== "string")) {
     throw new Error("Invalid translation.");
   }
   const combinedRawSource = isSlotFormat
-    ? [slotClothing, slotAction, slotExpression, slotBackground].filter(Boolean).join(", ")
+    ? [slotClothing, slotAction, slotExpression, slotBackground, rawSceneEn].filter(Boolean).join(", ")
     : (flatSource as string);
   let count = rawCount > 6 ? inferCount(combinedRawSource, options?.expectedSolo ? 1 : Math.min(rawCount, 4)) : rawCount;
   const hadCjkLeakage = containsCjk(combinedRawSource) || (Array.isArray(regions) && regions.some(z => typeof z === "string" && containsCjk(z)));
@@ -583,24 +699,64 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   // Match AT MOST ONE primary explicit act strictly from THIS turn (UserMessage takes priority over AssistantReply).
   const matchedPrimaryAct = primaryExplicitActs.find(rule => options?.userMessage && rule.pattern.test(options.userMessage))
     ?? primaryExplicitActs.find(rule => rule.pattern.test(turnText));
-  const isPartialMale = malePresence === "partial_pov" || Boolean(matchedPrimaryAct && options?.expectedSolo);
+  const matchedSoloPoses = matchedPrimaryAct ? [] : soloExplicitPoses.filter(rule => rule.pattern.test(turnText));
+  const isSoloExhibition = !matchedPrimaryAct && (matchedSoloPoses.length > 0 || soloSelfDisplayRe.test(turnText))
+    && !malePhysicalContactRe.test(turnText);
+  const hasRealMaleContact = Boolean(matchedPrimaryAct) || malePhysicalContactRe.test(turnText);
+  const falsePartialPov = options?.expectedSolo === true && malePresence === "partial_pov" && !hasRealMaleContact;
+  if ((isSoloExhibition || falsePartialPov) && options?.expectedSolo && count > 1) {
+    count = 1;
+  }
+  const isPartialMale = Boolean(matchedPrimaryAct && options?.expectedSolo)
+    || (malePresence === "partial_pov" && !isSoloExhibition && (!options?.expectedSolo || hasRealMaleContact));
+  const allowPhoneProp = phoneMentionRe.test(turnText);
+  const blockHallucinatedDaylight = !daylightMentionRe.test(turnText) && moodyVenueMentionRe.test(turnText);
+  const blockHallucinatedOutdoor = blockHallucinatedDaylight && !outdoorGardenMentionRe.test(turnText);
+  let cleanSceneEn = !allowPhoneProp
+    ? sceneEn.replace(/\b(?:while\s+)?(?:holding|gripping|clutching)\s+(?:a|her|the)\s+(?:smart)?phone(?:\s+in\s+(?:her\s+)?(?:left|right)\s+hand)?\b,?\s*/gi, "").replace(/\s+/g, " ").trim()
+    : sceneEn;
+  if (blockHallucinatedDaylight && cleanSceneEn) {
+    cleanSceneEn = cleanSceneEn
+      .split(/(?<=[.!?])\s+/)
+      .filter(s => !hallucinatedDaylightTagRe.test(s) && !(blockHallucinatedOutdoor && hallucinatedOutdoorTagRe.test(s)))
+      .join(" ")
+      .trim();
+  }
   const carryNude = (options?.stillNude || Boolean(options?.previousScene && undressedCueRe.test(options.previousScene)) || undressedCueRe.test(turnText))
     && !dressedCueRe.test(turnText);
 
   let tags = "";
   let rawTagCount = 0;
+  let actionTagCount = 0;
   let faceExpressionTags: string[] = [];
   let lockedFaceTraits: string[] = [];
   let slotClothingParts: string[] = [];
+  let slotActionParts: string[] = [];
+  let slotBackgroundParts: string[] = [];
+  let resolvedFramingTag: string[] = [];
 
   if (isSlotFormat) {
     let clothingParts = cleanSlotTags(slotClothing, count, sceneZh, 5);
     if (carryNude) clothingParts = clothingParts.filter(t => !phantomClothingWhenNude.test(t));
+    if (!allowPhoneProp) clothingParts = clothingParts.filter(t => !hallucinatedPhoneTagRe.test(t));
     slotClothingParts = clothingParts;
-    const actionParts = cleanSlotTags(slotAction, count, sceneZh, 6);
-    const rawExprParts = cleanSlotTags(slotExpression, count, sceneZh, 6);
-    const backgroundParts = cleanSlotTags(slotBackground, count, sceneZh, 6);
+    let actionParts = cleanSlotTags(slotAction, count, sceneZh, 6);
+    if (!allowPhoneProp) actionParts = actionParts.filter(t => !hallucinatedPhoneTagRe.test(t));
+    slotActionParts = actionParts;
+    let rawExprParts = cleanSlotTags(slotExpression, count, sceneZh, 6);
+    if (maturePortrait && !/(?:兴奋|激动|雀跃|欢呼)/.test(turnText)) {
+      rawExprParts = rawExprParts.map(t => /^excited smile$/i.test(t) ? "confident warm smile" : (/^bright eyes$/i.test(t) ? "alluring gaze" : t));
+    }
+    let backgroundParts = cleanSlotTags(slotBackground, count, sceneZh, 6);
+    if (blockHallucinatedDaylight) {
+      backgroundParts = backgroundParts.filter(t => !hallucinatedDaylightTagRe.test(t) && !(blockHallucinatedOutdoor && hallucinatedOutdoorTagRe.test(t)));
+      if (!backgroundParts.some(t => /\b(?:dim|warm|lamp|night|shadow|ambient|candle)\b/i.test(t))) {
+        backgroundParts.push("dimly lit luxury interior", "warm golden wall sconces", "rich shadows");
+      }
+    }
+    slotBackgroundParts = backgroundParts;
     rawTagCount = clothingParts.length + actionParts.length + rawExprParts.length + backgroundParts.length;
+    actionTagCount = actionParts.length + (matchedPrimaryAct ? matchedPrimaryAct.tags.length : 0) + matchedSoloPoses.length;
     const cleanedExprParts = rawExprParts.filter(t => !abstractExpressionNoise.test(t));
     const anchoredExprParts = extractExpressionTags(turnText, cleanedExprParts);
     faceExpressionTags = [...cleanedExprParts, ...anchoredExprParts].slice(0, 8);
@@ -609,17 +765,21 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
       : (maturePortrait ? ["mature female", "tall adult woman", "refined mature face"] : []);
     lockedFaceTraits = lockedAppearance.filter(t => !/\b(?:breasts|chest|waist|legs)\b/i.test(t));
     const subjectTags = isPartialMale ? ["1girl", "1boy"] : (count <= 1 ? ["1girl"] : [`${count}people`]);
+    const needsFullBodyPose = matchedSoloPoses.some(r => r.fullBody)
+      || /\b(?:spread legs|spread pussy|kneeling|lying|on back|all fours|doggystyle|cowgirl position)\b/i.test(actionParts.join(", "));
     const framingTag = framingNorm === "close_up" ? ["close-up"]
-      : framingNorm === "medium" ? ["cowboy shot"]
+      : framingNorm === "medium" ? [needsFullBodyPose ? "full body" : "cowboy shot"]
       : framingNorm === "full_body" ? ["full body"]
       : framingNorm === "landscape" ? ["wide shot"]
-      : [];
+      : (needsFullBodyPose ? ["full body"] : []);
+    resolvedFramingTag = framingTag;
     // Keep facial expression next to character identity for CLIP and FaceDetailer.
     tags = joinUniqueTags(subjectTags, lockedAppearance, faceExpressionTags, clothingParts, actionParts, backgroundParts, framingTag);
   } else {
     tags = sanitizeTags(flatSource as string, count, sceneZh);
     if (tags) tags = dropRepetitivePrefixSpam(tags.split(", ")).join(", ");
     rawTagCount = tags ? tags.split(",").filter(Boolean).length : 0;
+    actionTagCount = rawTagCount;
   }
 
   if (tags) {
@@ -640,8 +800,22 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
       for (const add of ["penis", "pov", "partial male presence", "faceless male"]) {
         if (!lower.has(add)) { parts.push(add); lower.add(add); }
       }
+    } else if (matchedSoloPoses.length) {
+      matchedExplicit = true;
+      parts = parts.filter(tag => !/^1boy$/i.test(tag));
+      const lower = new Set(parts.map(p => p.toLowerCase()));
+      for (const rule of matchedSoloPoses) {
+        for (const add of rule.tags) {
+          if (!lower.has(add)) { parts.push(add); lower.add(add); }
+        }
+      }
     }
     const lower = new Set(parts.map(p => p.toLowerCase()));
+    if (isPartialMale) {
+      for (const add of ["pov", "partial male presence", "faceless male"]) {
+        if (!lower.has(add)) { parts.push(add); lower.add(add); }
+      }
+    }
     for (const [pattern, additions] of secondaryExplicitModifiers) {
       if (!pattern.test(turnText)) continue;
       matchedExplicit = true;
@@ -667,9 +841,9 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
         }
       }
     }
-    if (matchedExplicit || /\b(?:nude|completely nude|naked|topless|bottomless|nipples|pussy|penis|fellatio|paizuri|handjob|footjob|sex|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob)\b/i.test(parts.join(", "))) {
-      if ((options?.expectedSolo || isPartialMale)
-        && /\b(?:penis|fellatio|paizuri|handjob|footjob|sex|vaginal|anal|cowgirl|doggystyle|missionary|blowjob)\b/i.test(parts.join(", "))
+    if (matchedExplicit || /\b(?:nude|completely nude|naked|topless|bottomless|nipples|pussy|penis|fellatio|paizuri|handjob|footjob|sex(?!\s+toy)|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob)\b/i.test(parts.join(", "))) {
+      if ((options?.expectedSolo || isPartialMale) && !isSoloExhibition
+        && /\b(?:penis|fellatio|paizuri|handjob|footjob|sex(?!\s+toy)|vaginal|anal|cowgirl|doggystyle|missionary|blowjob)\b/i.test(parts.join(", "))
         && !/\b(?:male face|boy face|handsome man|short hair boy|beard|mustache)\b/i.test(parts.join(", "))) {
         for (const add of ["partial male presence", "faceless male"]) {
           if (!lower.has(add)) { parts.push(add); lower.add(add); }
@@ -850,21 +1024,59 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   }
 
   const text = (sceneZh + " " + tags).toLowerCase().replaceAll("_", " ");
-  const style = hint === "auto" ? autoStyle(text, count) : hint;
+  const style: Style = hint === "auto" ? autoStyle(text, count) : hint;
   const wide = framingNorm === "landscape" || text.includes("wide shot");
   const full = framingNorm === "full_body" || (framingNorm !== "close_up" && (style === "wai_day" || /全身|full body|head to toe|standing/.test(text)));
   const layoutCount = povPortrait || isPartialMale ? 1 : count;
-  const allowSkinMode = options?.allowExplicitSkinMode ?? (hint === "auto");
-  const explicitSkinMode = allowSkinMode && /\b(?:explicit|nude|completely nude|naked|topless|bottomless|nipples|pussy|penis|fellatio|paizuri|handjob|footjob|sex|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob)\b/i.test(tags);
+  const allowSkinMode = options?.allowExplicitSkinMode ?? (hint === "auto" || isAnimaStyle(style));
+  const explicitSkinMode = allowSkinMode && /\b(?:explicit|nude|completely nude|naked|topless|bottomless|nipples|pussy|penis|fellatio|paizuri|handjob|footjob|sex|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob|spread pussy|object insertion)\b/i.test(tags);
   const facePrompt = (count <= 1 || isPartialMale) && (lockedFaceTraits.length || faceExpressionTags.length)
     ? joinUniqueTags(["1girl"], lockedFaceTraits, faceExpressionTags, explicitSkinMode ? ["nsfw"] : [])
     : undefined;
-  const baseCanvas = regionSpecs.length === 2
-    ? { width: 1280, height: 832, scale: 1.35 }
-    : canvas(layoutCount, !offscreenViewer && !povPortrait && !isPartialMale && wide, !offscreenViewer && !povPortrait && !isPartialMale && full);
+  // Clean scene-only prompt for SnapRef v3 Character & Style (omits appearance traits so SnapRef locks identity from reference image).
+  const snaprefExplicitTags = [
+    ...(matchedPrimaryAct ? [...matchedPrimaryAct.tags, "penis", "pov", "partial male presence", "faceless male"] : []),
+    ...matchedSoloPoses.flatMap(r => [...r.tags]),
+    ...(carryNude ? ["completely nude", "nude", "nipples"] : []),
+    ...(explicitSkinMode ? ["nsfw", "explicit", "uncensored"] : []),
+  ];
+  const snaprefClothing = carryNude
+    ? ["completely nude", "nude"]
+    : (customOutfitOverrideRe.test(turnText) ? slotClothingParts : []);
+  const snaprefLocTags: string[] = [];
+  const locFallbackSource = extractLocationHint(turnText) ? turnText : (options?.previousLocation ?? "");
+  if (locFallbackSource) {
+    for (const loc of locationRules) {
+      if (loc.cn.test(locFallbackSource)) snaprefLocTags.push(...loc.tags);
+    }
+  }
+  const snaprefIdentityAnchors = lockedFaceTraits.filter(t =>
+    /\b(?:mature|adult woman|eyes|eyelashes|mole|glasses)\b/i.test(t),
+  );
+  const snaprefPrompt = isSlotFormat
+    ? joinUniqueTags(
+        isPartialMale ? ["exactly two people", "1girl", "1boy", "pov", "partial male presence", "faceless male"] : ["1girl", "solo"],
+        snaprefIdentityAnchors,
+        resolvedFramingTag,
+        snaprefClothing,
+        slotActionParts,
+        faceExpressionTags,
+        slotBackgroundParts,
+        snaprefLocTags,
+        snaprefExplicitTags,
+      )
+    : undefined;
+  const baseCanvas = isAnimaStyle(style)
+    ? (layoutCount >= 2 || (!offscreenViewer && !povPortrait && !isPartialMale && wide)
+      ? { width: 1152, height: 832, scale: 0 }
+      : { width: 832, height: 1216, scale: 0 })
+    : (regionSpecs.length === 2
+      ? { width: 1280, height: 832, scale: 1.35 }
+      : canvas(layoutCount, !offscreenViewer && !povPortrait && !isPartialMale && wide, !offscreenViewer && !povPortrait && !isPartialMale && full));
   const finalZones = regionSpecs.length ? regionSpecs.map(r => r.prompt) : (zones.every(Boolean) ? zones : []);
   return {
-    style, tags, rawTagCount, zones: finalZones, regionSpecs, avoidViewerGaze, count, hadCjkLeakage,
+    style, tags, rawTagCount, actionTagCount, isSlotFormat, isPartialMale, sceneEn: cleanSceneEn, snaprefPrompt,
+    allowPhoneProp, zones: finalZones, regionSpecs, avoidViewerGaze, count, hadCjkLeakage,
     explicitSkinMode, maturePortrait: resolvedMaturePortrait, adultPortrait: resolvedAdultPortrait, facePrompt, ...baseCanvas,
   };
 }
@@ -872,8 +1084,79 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
 const align = (n: number) => Math.floor(n / 8) * 8;
 type Node = { class_type: string; inputs: Record<string, unknown> };
 
-export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, seed: number) {
-  const { width, height, scale, style, zones, regionSpecs, avoidViewerGaze, tags, count, explicitSkinMode, maturePortrait, adultPortrait, facePrompt } = plan;
+export interface WorkflowRuntimeOptions {
+  snaprefImage?: string;
+}
+
+export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, seed: number, runtime?: WorkflowRuntimeOptions) {
+  const { width, height, scale, style, zones, regionSpecs, avoidViewerGaze, tags, count, explicitSkinMode, maturePortrait, adultPortrait, facePrompt, isPartialMale, sceneEn, snaprefPrompt, allowPhoneProp } = plan;
+  if (isAnimaStyle(style)) {
+    const preset = animaPresets[style];
+    const useSnapRef = Boolean(runtime?.snaprefImage && preset.supportsSnapRefStyle && (count <= 1 || isPartialMale));
+    const workflow: Record<string, Node> = {};
+    const add = (id: number, class_type: string, inputs: Node["inputs"]) => {
+      workflow[id] = { class_type, inputs };
+      return [String(id), 0] as const;
+    };
+    let model = add(1, "UNETLoader", {
+      unet_name: useSnapRef ? "anima-turbo-v1.2b.safetensors" : preset.unet,
+      weight_dtype: "default",
+    });
+    let clip = add(2, "CLIPLoader", {
+      clip_name: "qwen_3_06b_base.safetensors",
+      type: "stable_diffusion",
+      device: "default",
+    });
+    const vae = add(3, "VAELoader", { vae_name: "qwen_image_vae.safetensors" });
+    // Always keep the style LoRAs (e.g. Uncle AI + Highres Boost) loaded even with SnapRef so Turbo retains full portrait-grade lighting & texture.
+    for (const [i, [lora_name, strength]] of preset.loras.entries()) {
+      model = add(50 + i, "LoraLoader", { model, clip, lora_name, strength_model: strength, strength_clip: strength });
+      clip = [model[0], 1] as unknown as readonly [string, 0];
+    }
+    if (useSnapRef) {
+      // Character-only mode lets Uncle AI + Highres Boost own rendering quality while SnapRef locks exact facial identity without neon blush/eye drift.
+      model = add(20, "SnapRefSimple", {
+        model, clip, vae,
+        adapter: "snapref_v3.safetensors",
+        reference: runtime!.snaprefImage,
+        mode: "Character",
+        strength: 0.85,
+        fidelity: explicitSkinMode ? 0.70 : 0.75,
+      });
+    }
+    const corePrompt = useSnapRef ? (snaprefPrompt || tags) : tags;
+    const prefix = `${preset.prefix}masterpiece, best quality, score_7, `;
+    const lightingPolish = /\b(?:sunlight|sunlit|sunny|daylight|blue sky|outdoor)\b/i.test(corePrompt)
+      ? ""
+      : ", warm ambient cinematic lighting, soft natural skin shading, rich deep shadows, intricate fabric detail";
+    const sceneTail = sceneEn ? `. ${sceneEn}` : "";
+    const positiveText = `${prefix}${corePrompt}${lightingPolish}${sceneTail} Single continuous scene.`;
+    let negativeText = animaNegative;
+    if (maturePortrait) negativeText += matureNegativeExtra;
+    else if (adultPortrait) negativeText += adultNegativeExtra;
+    if (!explicitSkinMode && !/\b(?:sweat|wet|oil|bath|water|rain)\b/i.test(corePrompt)) {
+      negativeText += ", oily skin, overly glossy skin, plastic skin";
+    }
+    if (!allowPhoneProp) negativeText += ", phone, smartphone, cellphone";
+    if (!isPartialMale && count <= 1) negativeText += ", floating hand, 1boy, male hand";
+    if (explicitSkinMode) negativeText += ", censored, mosaic censoring, bar censor";
+    if (isPartialMale) negativeText += ", male face";
+    if (avoidViewerGaze) negativeText += ", looking at viewer";
+    const positive = add(6, "CLIPTextEncode", { clip, text: positiveText });
+    const negativeNode = add(7, "CLIPTextEncode", { clip, text: negativeText });
+    const latent = add(5, "EmptyLatentImage", { width, height, batch_size: 1 });
+    const samples = add(4, "KSampler", {
+      model, positive, negative: negativeNode, latent_image: latent, seed,
+      steps: useSnapRef ? 10 : preset.steps,
+      cfg: useSnapRef ? 1.0 : preset.cfg,
+      sampler_name: useSnapRef ? "euler" : preset.sampler,
+      scheduler: "simple",
+      denoise: 1,
+    });
+    const image = add(8, "VAEDecode", { samples, vae });
+    add(9, "SaveImage", { filename_prefix: "tavern_" + style, images: image });
+    return workflow;
+  }
   const preset = presets[style];
   let loras: [string, number][];
   let suffix: string;

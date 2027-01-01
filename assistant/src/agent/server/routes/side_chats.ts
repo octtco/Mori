@@ -89,13 +89,17 @@ export const sideChatsRoutes = [
       const idx = history.findIndex(m => m.id === message.id);
       userMessage = idx > 0 ? history.slice(0, idx).findLast(m => m.role === "user" && m.status === "committed" && !m.metadata.superseded)?.content : undefined;
     }
+    const defaultStyle = images.getSettings().defaultStyle;
+    const inheritedStyle = previous?.style && !(defaultStyle.startsWith("anima_") && previous.style.startsWith("wai"))
+      ? previous.style
+      : undefined;
     const updated = images.scheduleIllustration({
       sessionId, messageId: message.id,
       sceneZh: body.sceneZh ?? (useFreshMessage ? message.content : (previous?.sceneZh ?? message.content)),
       ...(userMessage && { userMessage }),
       ...(useFreshMessage && { refreshSceneZh: true }),
       speakerPersonaId: message.metadata.speakerPersonaId ?? message.metadata.groupRelay?.speakerPersonaId ?? spec.personaId ?? undefined,
-      styleHint: body.style ?? previous?.style, seed: body.seed, personas: referencedPersonas(deps.db, spec),
+      styleHint: body.style ?? inheritedStyle, seed: body.seed, personas: referencedPersonas(deps.db, spec),
     });
     return json({ message: updated }, 202, { "Cache-Control": "no-store" });
   }),

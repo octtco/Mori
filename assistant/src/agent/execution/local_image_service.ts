@@ -3,7 +3,7 @@ import path from "node:path";
 import http from "node:http";
 import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
@@ -12,7 +12,8 @@ import type { LocalImageSettings, MessageGeneratedImage, MessageRecord, PersonaC
 import { resolveSideChatCapabilities, validSideId } from "../cognition/side_chat_policy.ts";
 import {
   buildDirectorTranslationMessages, buildImageWorkflow, buildTranslationMessages, dressedCueRe,
-  extractLocationHint, isImageStyle, planDirectorImage, planImage, undressedCueRe, type DirectorTranslationInput,
+  extractLocationHint, isAnimaStyle, isImageStyle, planDirectorImage, planImage, supportsSnapRefStyle, undressedCueRe,
+  type DirectorTranslationInput,
 } from "./local_image_workflow.ts";
 
 const settingsKey = "local_image_settings_v1";
@@ -98,9 +99,13 @@ async function directFetch(raw: string, init: RequestInit): Promise<Response> {
   const signal = init.signal!;
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
+    const customHeaders = init.headers && typeof init.headers === "object" && !Array.isArray(init.headers)
+      ? init.headers as Record<string, string>
+      : {};
+    const contentType = customHeaders["Content-Type"] ?? customHeaders["content-type"] ?? "application/json";
     const req = http.request({
       host, port: Number(url.port || 80), path: url.pathname + url.search, method: init.method, agent: false, signal,
-      headers: { Host: url.host, "Content-Type": "application/json", "Accept-Encoding": "identity" },
+      headers: { Host: url.host, "Content-Type": contentType, "Accept-Encoding": "identity" },
     }, res => {
       if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
         res.destroy();
@@ -146,6 +151,7 @@ export class LocalImageService {
   private queue = Promise.resolve();
   private readonly previewJobs = new Map<string, Promise<Preview | null>>();
   private readonly jobs = new Map<string, { sessionId: string; messageId: string; controller: AbortController; promptText: string }>();
+  private readonly uploadedRefs = new Set<string>();
   private readSessionState?: (sessionId: string) => string | undefined;
 
   setSessionStateReader(reader: (sessionId: string) => string | undefined) {
@@ -229,6 +235,78 @@ export class LocalImageService {
       probe(comfyUrl.replace(/\/+$/, "") + "/api/system_stats"), probe(new URL("/health", promptLlmUrl).href),
     ]);
     return { enabled, comfy, promptLlm };
+  }
+
+  private personaRefDir(create: boolean) {
+    let dir = fs.realpathSync(this.db.dataDir);
+    for (const component of ["side_chat_images", "_persona_refs"]) {
+      dir = path.join(dir, component);
+      if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(dir) && !create) return null;
+      if (fs.realpathSync(dir) !== dir || !fs.lstatSync(dir).isDirectory()) throw new Error("Unsafe reference directory.");
+      if (create) fs.chmodSync(dir, 0o700);
+    }
+    return dir;
+  }
+
+  readPersonaReference(personaId: string): { bytes: Buffer; remoteName: string } | null {
+    if (!validSideId(personaId)) return null;
+    const dir = this.personaRefDir(false);
+    if (!dir) return null;
+    const file = path.join(dir, personaId + ".png");
+    if (!fs.existsSync(file)) return null;
+    try {
+      const { bytes } = readImageFile(file, pngSignature);
+      const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 8);
+      return { bytes, remoteName: `pa_ref_${personaId}_${hash}.png` };
+    } catch { return null; }
+  }
+
+  savePersonaReference(personaId: string, bytes: Buffer): { remoteName: string; sizeBytes: number } {
+    if (!validSideId(personaId)) throw new Error("Invalid persona id.");
+    if (bytes.length < 33 || bytes.length > maxBytes || !bytes.subarray(0, 8).equals(pngSignature)
+      || bytes.toString("ascii", 12, 16) !== "IHDR" || !bytes.readUInt32BE(16) || !bytes.readUInt32BE(20)) {
+      throw new Error("Invalid PNG reference.");
+    }
+    const dir = this.personaRefDir(true)!;
+    const target = path.join(dir, personaId + ".png");
+    const tmp = path.join(dir, `.ref-${personaId}-${crypto.randomUUID()}.png`);
+    const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    try { fs.writeFileSync(fd, bytes); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, target);
+    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 8);
+    return { remoteName: `pa_ref_${personaId}_${hash}.png`, sizeBytes: bytes.length };
+  }
+
+  private async ensureComfyReferenceUploaded(comfyBase: string, ref: { bytes: Buffer; remoteName: string }, signal: AbortSignal) {
+    const cacheKey = `${comfyBase.replace(/\/+$/, "")}|${ref.remoteName}`;
+    if (this.uploadedRefs.has(cacheKey)) return ref.remoteName;
+    const url = comfyBase.replace(/\/+$/, "") + "/api/upload/image";
+    checkSecrets(url);
+    const boundary = "----AlcorSnapRefBoundary" + crypto.randomUUID().replaceAll("-", "");
+    const header = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="${ref.remoteName}"\r\nContent-Type: image/png\r\n\r\n`,
+      "utf8",
+    );
+    const footer = Buffer.from(
+      `\r\n--${boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n--${boundary}--\r\n`,
+      "utf8",
+    );
+    const body = Buffer.concat([header, ref.bytes, footer]);
+    signal.throwIfAborted();
+    const res = await this.fetchImpl(url, {
+      signal, redirect: "manual", credentials: "omit", method: "POST",
+      headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+      body,
+    });
+    signal.throwIfAborted();
+    if (!res.ok || res.redirected) {
+      await res.body?.cancel();
+      throw new Error("Reference upload rejected.");
+    }
+    await res.body?.cancel();
+    this.uploadedRefs.add(cacheKey);
+    return ref.remoteName;
   }
 
   private directory(sessionId: string, create: boolean) {
@@ -487,7 +565,7 @@ export class LocalImageService {
         const translate = async (strictEnglishRetry: boolean) => {
           const response = await this.request(settings.promptLlmUrl, AbortSignal.any([signal, AbortSignal.timeout(45_000)]), {
             model: settings.promptModel, temperature: strictEnglishRetry ? 0.1 : (director ? 0.15 : 0.2),
-            top_p: 0.9, frequency_penalty: 0.4, presence_penalty: 0.25, max_tokens: director ? 380 : 360, stream: false,
+            top_p: 0.9, frequency_penalty: 0.4, presence_penalty: 0.25, max_tokens: director ? 480 : 440, stream: false,
             messages: strictEnglishRetry ? buildMessages({ ...translationInput, strictEnglishRetry }) : messages,
           });
           const translation = await response.json() as { choices: { message: { content: string } }[] };
@@ -518,11 +596,12 @@ export class LocalImageService {
           published = true;
         }
         const tagCount = plan.rawTagCount;
-        if (plan.hadCjkLeakage || (speaker?.appearance && tagCount < 6)) {
+        const missingAction = plan.isSlotFormat && plan.actionTagCount === 0;
+        if (plan.hadCjkLeakage || missingAction || (speaker?.appearance && tagCount < 6)) {
           try {
             const retry = await translate(true);
             if (retry.shouldDraw && retry.tags && !retry.hadCjkLeakage
-              && (plan.hadCjkLeakage || retry.rawTagCount > tagCount)) plan = retry;
+              && (plan.hadCjkLeakage || retry.actionTagCount > plan.actionTagCount || retry.rawTagCount > tagCount)) plan = retry;
           } catch {
             // A failed refinement can still use the original translation unless the job was cancelled.
             signal.throwIfAborted();
@@ -530,7 +609,19 @@ export class LocalImageService {
         }
         if (!plan.tags) throw new Error("Empty translation.");
         stage = "ComfyUI 渲染";
-        const bytes = await this.render(settings.comfyUrl, buildImageWorkflow(plan, seed), signal);
+        let snaprefImage: string | undefined;
+        if (isAnimaStyle(plan.style) && supportsSnapRefStyle(plan.style) && (plan.count <= 1 || plan.isPartialMale) && speaker?.id) {
+          const ref = this.readPersonaReference(speaker.id);
+          if (ref) {
+            try {
+              snaprefImage = await this.ensureComfyReferenceUploaded(settings.comfyUrl, ref, signal);
+            } catch {
+              signal.throwIfAborted();
+              snaprefImage = undefined;
+            }
+          }
+        }
+        const bytes = await this.render(settings.comfyUrl, buildImageWorkflow(plan, seed, snaprefImage ? { snaprefImage } : undefined), signal);
         signal.throwIfAborted();
         stage = "图片保存";
         const file = path.join(this.directory(sessionId, true)!, id + ".png");
