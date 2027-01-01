@@ -394,16 +394,12 @@ test("restore marker survives post-swap failure, startup clears stale documents 
   expect(fs.existsSync(tmp)).toBe(false);
 });
 
-test("main-tool block, sync policy, Python exclusions, T6 manifest exclusion and post-swap purge", () => {
+test("main-tool block, sync policy, T6 manifest exclusion and post-swap purge", () => {
   const { app, chat, a, seed, file, store } = fixture();
   const id = chat([a], true);
   seed(id, "PRIVATE_STATE");
   expect(isSensitiveLocalPath(file(id))).toBe(true);
   expect(SYNC_DOMAIN_POLICY.side_chat_states).toBe("device_local_only");
-  const backup = fs.readFileSync(path.resolve(import.meta.dir, "../../pipeline/store/backup.py"), "utf8");
-  for (const section of ["DATA_GITIGNORE", "PRIVATE_DATA_EXCLUDES", "PRIVATE_PATH_PREFIXES"]) {
-    expect(backup.split(section + " = ")[1]!.split(/\n(?:"""|\))/)[0]).toContain("assistant/side_chat_states/");
-  }
   const snap = app.forgetAndBackup.createManifestBackup("rp_state");
   expect(fs.existsSync(path.join(snap.snapshotDir, "side_chat_states"))).toBe(false);
   expect(fs.readFileSync(snap.manifestPath, "utf8")).not.toContain("side_chat_states");

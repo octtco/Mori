@@ -1,6 +1,6 @@
 # Alcor（Personal Agent）— 最小黄金核功能地图
 
-> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理后端（Bun + SQLite + 不可自改 Kernel）。原生 Apple SwiftUI 客户端（macOS / iOS / watchOS）已拆分为独立仓库 `../personal-agent-apps`。
+> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理后端（Bun + SQLite + 不可自改 Kernel）。原生 Apple SwiftUI 客户端（macOS / iOS）已拆分为独立仓库 `../personal-agent-apps`。
 
 ## 文档导航
 
@@ -10,8 +10,8 @@
 | [docs/ALCOR_DESIGN_SYSTEM.md](docs/ALCOR_DESIGN_SYSTEM.md) | **Alcor 双端设计规范**（Mac 59 + 61 拨盘 / iPhone 05 视觉、交互与动效标准） |
 | [docs/DISCUSSION_BACKLOG.md](docs/DISCUSSION_BACKLOG.md) | **架构待办与讨论清单**（最小黄金核暂退模块与未拍板演进方向） |
 | [docs/ENGINEERING_RETROSPECTIVE.md](docs/ENGINEERING_RETROSPECTIVE.md) | **全仓工程复盘与 10 条铁律**（防再犯底线） |
+| [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md) | **后端工程与架构代码规范**（目录落位表、零环 DAG、体积红线与反死代码卫生） |
 | [docs/WORKER_ORCHESTRATION_PROPOSAL.md](docs/WORKER_ORCHESTRATION_PROPOSAL.md) | **外部 Coding Agent 编排方案**（Backlog #14 专项草案） |
-| [DESIGN.md](DESIGN.md) | **物理冻结采集管线说明**（`pipeline/`、Watch 与 HealthKit 脱敏链路） |
 | [docs/archive/README.md](docs/archive/README.md) | **历史文档归档**（早期 v0.2 / v5.4 架构、圆桌纪要与旧版 UI 规范） |
 
 ---
@@ -31,12 +31,9 @@ cd assistant && bun run verify
 
 # 如需同时跨仓编译兄弟前端目录 personal-agent-apps：
 cd assistant && ALCOR_APPS_DIR=../personal-agent-apps bun run scripts/verify.ts --only=swift
-
-# 冻结区 Python 音频/脱敏管线回归测试
-.venv/bin/pytest -q
 ```
 
-- **独立前端仓库**：Apple 客户端位于同级目录 `../personal-agent-apps`（根目录直接包含 `PersonalAgentCapture.xcodeproj`、`project.yml`、`CompanionKit/`、`MacApp/`、`CompanionApp/`、`WatchApp/`，通过 `./scripts/verify.sh` 一键验证 macOS & iOS 编译）。
+- **独立前端仓库**：Apple 客户端位于同级目录 `../personal-agent-apps`（根目录直接包含 `PersonalAgentCapture.xcodeproj`、`project.yml`、`CompanionKit/`、`MacApp/`、`CompanionApp/`，通过 `./scripts/verify.sh` 一键验证 macOS & iOS 编译）。
 - **前后端契约守卫**：后端 [contracts/wire_contract_v1.json](contracts/wire_contract_v1.json) 固化核心 DTO 与 WebSocket 事件契约；当本机存在 `../personal-agent-apps`（或设置 `ALCOR_APPS_DIR`）时，`arch_guard.test.ts` 会自动额外做 TS ↔ Swift 双向实时校验。
 - **常用环境变量**：`ASSISTANT_DATA_DIR`（默认 `data/assistant`）、`ASSISTANT_HOST`（默认 `127.0.0.1`）、`ASSISTANT_PORT`（默认 `3789`）、`ASSISTANT_PROVIDER`（`auto` / `openai` / `mock`）、`ASSISTANT_API_TOKEN`（可选 Bearer 鉴权）、`ASSISTANT_DAILY_BUDGET_USD`（默认 `5.0`）、`ASSISTANT_RESEARCH_BUDGET_USD`（默认 `0.20`）。模型 API Key 存放在 macOS Keychain（`CredentialBroker`），不在日志或状态接口中回传明文。
 
@@ -92,15 +89,7 @@ contracts/
 
 ---
 
-## 4. 物理冻结区（原地保留，不随主线重构改动）
-
-- `pipeline/` & `tests/`：Python 音频/转写/生理对齐与脱敏管线（详见 [DESIGN.md](DESIGN.md)，回归命令 `.venv/bin/pytest -q`）。
-- `apps/WatchApp/`：Apple Watch 分段录音与打点采集端。
-- `apps/CompanionApp/`：iOS 采集与 HealthKit 同步端（与 `CompanionKit` 保持编译兼容，不改源码）。
-
----
-
-## 5. 架构守卫与演进待办
+## 4. 架构守卫与演进待办
 
 - **永久工程门禁**：依赖方向（`kernel ← agent`）、0 第三方 npm 运行时依赖、6 表上限、TS↔Swift DTO 与 WebSocket 事件契约全部固化在 [assistant/tests/arch_guard.test.ts](assistant/tests/arch_guard.test.ts) 与 `bun run verify`。
 - **暂退待办与后续演进**：本轮从主干撤出的进阶模块（`MCP`、`Skills`、`Spaces`、`Moments`、唤醒、`Fast Path`、`Telegram`、`Multi-Bot`、`Telemetry`、`life_log_query`、外部 Coding Agent 编排）均登记在 [docs/DISCUSSION_BACKLOG.md](docs/DISCUSSION_BACKLOG.md)，完整历史代码可通过 Git 标签 `pre-refactor-baseline` 随时查阅。

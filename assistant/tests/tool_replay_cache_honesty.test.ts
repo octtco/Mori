@@ -339,7 +339,7 @@ test("manifest excludes local output, both restore flows invalidate old files", 
   expect(files()).toEqual([]);
 });
 
-test("local_fs_read denies bare and symlinked files, private backup rules cover both directories", async () => {
+test("local_fs_read denies bare and symlinked files, sync policy keeps both directories device-local", async () => {
   const { run, file, dataDir } = fixture();
   const { trace } = await run("web_fetch", body);
   const { resolveReadablePath } = createLocalPaths({ homeDir: dataDir });
@@ -347,12 +347,8 @@ test("local_fs_read denies bare and symlinked files, private backup rules cover 
   fs.symlinkSync(file(trace), path.join(dataDir, "indirect"));
   expect(() => resolveReadablePath("indirect")).toThrow("Access denied");
   expect(() => resolveReadablePath("tool_spills/example.txt")).toThrow("Access denied");
-  const backup = fs.readFileSync(path.resolve(import.meta.dir, "../../pipeline/store/backup.py"), "utf8");
   for (const name of ["tool_replay", "tool_spills"]) {
     expect(SYNC_DOMAIN_POLICY[name]).toBe("device_local_only");
-    for (const section of ["DATA_GITIGNORE", "PRIVATE_DATA_EXCLUDES", "PRIVATE_PATH_PREFIXES"]) {
-      expect(backup.split(section + " = ")[1]!.split(/\n(?:"""|\))/)[0]).toContain("assistant/" + name + "/");
-    }
   }
 });
 

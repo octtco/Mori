@@ -29,7 +29,7 @@ function createApp() {
 }
 
 describe("Batch 2 — PersonaMemoryStore Safety, Isolation & Caps", () => {
-  test("stores files strictly outside personas/ & memory/, enforces 0700/0600, .gitignore, local_paths & backup.py rules", () => {
+  test("stores files strictly outside personas/ & memory/, enforces 0700/0600, .gitignore & local_paths rules", () => {
     const { app, dir } = createApp();
     const card = app.sideChats.personas.save({ name: "林晚", content: "知性" });
     const store = new PersonaMemoryStore(app.db);
@@ -63,10 +63,6 @@ describe("Batch 2 — PersonaMemoryStore Safety, Isolation & Caps", () => {
     // Main assistant file tools block persona_memory segment.
     expect(isSensitiveLocalPath(file)).toBe(true);
     expect(isSensitiveLocalPath("/Users/test/data/assistant/persona_memory/local_only/a.md")).toBe(true);
-
-    // Data git backup script excludes assistant/persona_memory/.
-    const backupPy = fs.readFileSync(path.resolve(import.meta.dir, "../../pipeline/store/backup.py"), "utf8");
-    expect(backupPy).toContain("assistant/persona_memory/");
   });
 
   test("rejects symlinks, hardlinks, identity/domain mismatches, corrupt JSON, and embedded secrets fail-closed", () => {
