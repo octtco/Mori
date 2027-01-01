@@ -1,4 +1,4 @@
-# D010：旁聊酒馆式世界书与角色阶段物理门禁
+# D011：旁聊酒馆式世界书与角色阶段物理门禁
 
 - **状态**：生效
 - **涉及**：`assistant/src/agent/execution/{private_json_store,lorebook_store,lorebook_prompt,persona_stage_store,persona_stage_model,group_chat_orchestrator}.ts`、`assistant/src/agent/orchestration/lorebook_service.ts`、`assistant/src/agent/server/routes/{lorebooks,personas,side_chats}.ts`
