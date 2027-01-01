@@ -12,6 +12,7 @@
 
 - **历史取舍（防修旧坑复发）**：改核心机制或看到反直觉代码前，先扫一眼 [generation/README.md](./generation/README.md)。
 - **专项注意（仅改动对应模块时看）**：
+  - 新增/重构代码与模块边界规范：[.agents/rules/coding-standards.md](./.agents/rules/coding-standards.md)（完整手册见 [docs/CODING_STANDARDS.md](./docs/CODING_STANDARDS.md)）
   - 上下文 / 历史回放 / 缓存车道：[.agents/rules/prompt-cache.md](./.agents/rules/prompt-cache.md)
   - ACP 执行器 / 自进化 / 数据查询安全：[.agents/rules/acp-and-safety.md](./.agents/rules/acp-and-safety.md)
 
