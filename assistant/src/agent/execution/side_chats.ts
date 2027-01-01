@@ -198,7 +198,7 @@ export class SideChatManager {
   }
 
   public capabilities(parentSessionId?: string, caps: {
-    personaMemory?: boolean; groupMemoryToggle?: boolean; trustedPresetSwitch?: boolean; sideChatState?: boolean;
+    personaMemory?: boolean; groupMemoryToggle?: boolean; trustedPresetSwitch?: boolean; sideChatState?: boolean; lorebook?: boolean;
   } = {}) {
     const parentId = this.resolveParent(parentSessionId).id;
     const models = this.gateway ? LiveSlotDescriptorRegistry.availableModels(this.gateway, parentId) : [];
@@ -207,6 +207,7 @@ export class SideChatManager {
     const features = {
       ...(caps.personaMemory && { pullGroup: true, personaMemory: true, personaRecents: true }),
       ...(caps.groupMemoryToggle && { groupMemoryToggle: true }),
+      ...(caps.lorebook && { lorebook: true }),
       ...(caps.sideChatState && { sideChatState: true }),
       ...(caps.trustedPresetSwitch && { trustedPresetSwitch: true }),
     };

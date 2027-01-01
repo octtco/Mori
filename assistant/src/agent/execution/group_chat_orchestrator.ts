@@ -124,6 +124,7 @@ export type BatonContext =
       speakerId: string;
       profile: string;
       baton?: GroupRelayMetadata;
+      readLorebook?: (budget: PersonaMemoryBudgetRequest) => string;
       readState?: (budget: PersonaMemoryBudgetRequest) => string;
       readMemory?: (budget: PersonaMemoryBudgetRequest) => string;
     };
@@ -195,13 +196,14 @@ export function buildBatonRequest(
   ].filter(Boolean);
   const tailParts = [
     !director && baton?.isBudgetLastBaton && "这是本轮最后一棒，请自然收尾，不再邀请他人接话。",
+    batonContext.kind === "persona" && "严禁在正文中输出任何设定术语、阶段编号或规则标签；仅以角色自然视角演出。",
     "仅输出文本，不调用工具。",
   ].filter(Boolean);
 
   let memoryText = "";
   if (batonContext.kind === "alcor") {
     memoryText = batonContext.globalMemory;
-  } else if (batonContext.kind === "persona" && (batonContext.readMemory || batonContext.readState)) {
+  } else if (batonContext.kind === "persona" && (batonContext.readLorebook || batonContext.readState || batonContext.readMemory)) {
     const baseText = [...baseParts, ...tailParts].join("\n\n");
     const rowCost = (r: Projection) => {
       const images = r.sourceMessageIds.reduce((n, id) => n + (counts.get(id) ?? 0), 0);
@@ -213,7 +215,7 @@ export function buildBatonRequest(
     const tailCost = requiredTailRows.reduce((sum, r) => sum + rowCost(r), 0);
     const hintCost = (rows.at(-1)?.role !== "user" ? 20 : 0) + (requiredTailRows[0]?.role === "assistant" ? 20 : 0);
     const reservedHistoryTokens = Math.max(tailCost + hintCost + 48, Math.min(512, Math.floor(window * 0.25)));
-    for (const read of [batonContext.readState, batonContext.readMemory]) {
+    for (const read of [batonContext.readLorebook, batonContext.readState, batonContext.readMemory]) {
       const candidate = read?.({
         windowTokens: window,
         baseInstructionTokens: estimateTokens(baseText + memoryText) + 32,

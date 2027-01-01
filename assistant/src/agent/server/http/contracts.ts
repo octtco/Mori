@@ -1,4 +1,5 @@
 import type { MobilePairingManager } from "../mobile_pairing.ts";
+import type { LorebookService } from "../../orchestration/lorebook_service.ts";
 import type { SideChatStateService } from "../../orchestration/side_chat_state_service.ts";
 import type { PersonaMemoryService } from "../../orchestration/persona_memory_service.ts";
 import type { LocalImageService } from "../../execution/local_image_service.ts";
@@ -53,6 +54,7 @@ export interface ApiRouterDeps {
   localImageService?: LocalImageService;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   personaMemory?: PersonaMemoryService;
+  lorebook?: LorebookService;
   sideChatState?: SideChatStateService;
   inlineCards?: InlineCardsService;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;

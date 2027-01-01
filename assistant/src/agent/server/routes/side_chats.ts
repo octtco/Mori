@@ -10,7 +10,7 @@ import { type RequestContext, parseCapabilities, hasV2, hasPersonaMemoryCapabili
 import { readJson, readJsonObject, readOptionalJsonObject, parseIfMatch } from "../http/body.ts";
 import { json, err, CAPABILITY_HEADERS } from "../http/response.ts";
 
-const keys = ["db", "localImageService", "runtime", "sideChatState", "sideChats"] as const;
+const keys = ["db", "localImageService", "runtime", "lorebook", "sideChatState", "sideChats"] as const;
 type Deps = Pick<ApiRouterDeps, typeof keys[number]>;
 const route = defineRoute<Deps>(keys);
 
@@ -132,6 +132,7 @@ export const sideChatsRoutes = [
     return json(
       deps.sideChats.capabilities(url.searchParams.get("parentSessionId") ?? undefined, {
         personaMemory: v2 && caps.has("persona_memory"),
+        lorebook: v2 && Boolean(deps.lorebook),
         sideChatState: v2 && Boolean(deps.sideChatState),
         groupMemoryToggle: v2 && caps.has("group_memory_toggle"),
         trustedPresetSwitch: caps.has("trusted_preset_switch"),
@@ -179,6 +180,16 @@ export const sideChatsRoutes = [
       if (error instanceof SideChatConflictError) return json({ error: error.message, code: "SIDE_CHAT_IDEMPOTENCY_CONFLICT" }, 409);
       throw error;
     }
+  }),
+
+  route("GET", "/api/side-chats/:id/lorebook-preview", ({ req }, deps, params) => {
+    const id = decodeURIComponent(params.id);
+    const { spec } = resolveSideChatCapabilities(deps.db.getSession(id));
+    if (!spec || (spec.mode !== "group_chat" && !(spec.mode === "chat_only" && spec.personaId))) return err("Side chat not found.", 404);
+    if (spec.privacyMode === "local_only" && !hasV2(req)) return err("Upgrade required.", 426);
+    if (!deps.lorebook) return err("Lorebook unavailable.", 503);
+    const preview = deps.lorebook.previewForSession(id);
+    return preview ? json({ preview }) : err("Side chat not found.", 404);
   }),
 
   route("*", "/api/side-chats/:id/state", ({ req, method: m }, deps, params) => {

@@ -175,8 +175,9 @@ export function isPersonaMemoryDistill(request: ModelProviderRequest): boolean {
 }
 
 export function retryOptions(options: ProviderRetryOptions, request: ModelProviderRequest) {
+  const extraction = request.promptCacheKey?.endsWith(":side_chat_state") || request.promptCacheKey?.endsWith(":persona_stage");
   return {
-    maxRetries: isDirector(request) || isPersonaMemoryDistill(request) || request.promptCacheKey?.endsWith(":side_chat_state") ? 0 : options.maxRetries,
+    maxRetries: isDirector(request) || isPersonaMemoryDistill(request) || extraction ? 0 : options.maxRetries,
     baseDelayMs: options.retryBaseDelayMs, signal: request.signal, onRetry: request.onRetry,
     isOutputChunk: (c: ModelStreamChunk) => c.type === "tool_call" || c.type === "completed" || c.text.length > 0,
   };

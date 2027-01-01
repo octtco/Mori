@@ -6,10 +6,14 @@ export const parseClass = (v: unknown): StoredDataClass | undefined => (v === "p
 
 export function parseIfMatch(req: Request, bodyExpectedHash?: unknown): string | undefined {
   const fromBody = typeof bodyExpectedHash === "string" ? bodyExpectedHash.trim() : "";
-  if (fromBody) return fromBody;
+  return fromBody || parseStrictIfMatch(req) || undefined;
+}
+
+// Preserve an explicitly quoted empty tag so it fails the version check.
+export function parseStrictIfMatch(req: Request): string | undefined {
   const header = req.headers.get("If-Match")?.trim() ?? "";
   if (!header || header === "*") return undefined;
-  return header.replace(/^W\//i, "").replace(/^"|"$/g, "").trim() || undefined;
+  return header.replace(/^W\//i, "").replace(/^"|"$/g, "").trim();
 }
 
 export async function readJson<T>(req: Request): Promise<T> {

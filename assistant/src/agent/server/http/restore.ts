@@ -1,7 +1,7 @@
 import type { ApiRouterDeps } from "./contracts.ts";
 import { err } from "./response.ts";
 
-type RestoreDeps = Pick<ApiRouterDeps, "db" | "runtime" | "workSessions" | "personaMemory" | "sideChatState">;
+type RestoreDeps = Pick<ApiRouterDeps, "db" | "runtime" | "workSessions" | "personaMemory" | "sideChatState" | "lorebook">;
 
 export async function withRestorePause(deps: RestoreDeps, restore: () => Response): Promise<Response> {
   const wasRestorePaused = deps.db.getState("restore_paused") === "true";
@@ -9,16 +9,23 @@ export async function withRestorePause(deps: RestoreDeps, restore: () => Respons
   let started = false;
   let restoreSucceeded = false;
   try {
-    const [rtIdle, wkIdle, pmIdle, stateIdle] = await Promise.all([
+    const [rtIdle, wkIdle, pmIdle, stateIdle, lorebookIdle] = await Promise.all([
       deps.runtime.quiesce(5000),
       deps.workSessions.quiesce(5000),
       deps.personaMemory ? deps.personaMemory.quiesce(5000) : Promise.resolve(true),
       deps.sideChatState?.quiesce(5000) ?? true,
+      deps.lorebook?.quiesce(5000) ?? true,
     ]);
-    if (!rtIdle || !wkIdle || !pmIdle || !stateIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
+    if (!rtIdle || !wkIdle || !pmIdle || !stateIdle || !lorebookIdle) return err("Active tasks did not stop in time; restore aborted.", 409);
     deps.personaMemory?.beginRestore();
     try { deps.sideChatState?.beginRestore(); }
     catch (error) { deps.personaMemory?.finishRestore(false); throw error; }
+    try { deps.lorebook?.beginRestore(); }
+    catch (error) {
+      deps.sideChatState?.finishRestore(false);
+      deps.personaMemory?.finishRestore(false);
+      throw error;
+    }
     started = true;
     const response = restore();
     restoreSucceeded = response.status >= 200 && response.status < 300;
@@ -28,9 +35,11 @@ export async function withRestorePause(deps: RestoreDeps, restore: () => Respons
     // If restore failed AFTER database swap, finishRestore(false) keeps .restoring fail-closed!
     if (started) {
       if (restoreSucceeded) {
+        if (deps.lorebook?.isRestoring()) deps.lorebook.finishRestore(true);
         if (deps.sideChatState?.store.isRestoring()) deps.sideChatState.finishRestore(true);
         if (deps.personaMemory?.store.isRestoring()) deps.personaMemory.finishRestore(true);
       } else {
+        deps.lorebook?.finishRestore(false);
         deps.sideChatState?.finishRestore(false);
         deps.personaMemory?.finishRestore(false);
       }

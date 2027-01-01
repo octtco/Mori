@@ -4,6 +4,7 @@ import { ForgetAndBackupService } from "../agent/orchestration/forget_and_backup
 import { LearningWorker } from "../agent/orchestration/learning_worker.ts";
 import { MultiDeviceSyncService } from "../agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "../agent/orchestration/object_registry.ts";
+import { LorebookService } from "../agent/orchestration/lorebook_service.ts";
 import { SideChatStateService } from "../agent/orchestration/side_chat_state_service.ts";
 import { PersonaMemoryService } from "../agent/orchestration/persona_memory_service.ts";
 import { RecoveryWatchdog } from "../agent/orchestration/recovery_watchdog.ts";
@@ -21,7 +22,7 @@ type SessionInputs = Pick<BootstrappedAssistant,
 > & {
   overrides: Pick<BootstrapOverrides,
     "checkPinnedModel" | "learningProposalExtractor" | "syncAdapter" | "disableBackgroundTimers"
-    | "personaMemoryOptions" | "sideChatStateOptions" | "provider" | "fetchImpl" | "suppressPushWhenDeviceFocused"
+    | "personaMemoryOptions" | "lorebookOptions" | "sideChatStateOptions" | "provider" | "fetchImpl" | "suppressPushWhenDeviceFocused"
   >;
   worktreesBaseDir: string;
   approvals: ApprovalCoordinator;
@@ -61,6 +62,7 @@ export function createSessionServices({
     runtime.resetAfterRestore();
     personaMemory.finishRestore(true);
     sideChatState.finishRestore(true);
+    lorebook.finishRestore(true);
     sideChats.clearRecentPulls();
     workSessions.reloadArtifactsFromDisk();
     identity.reloadFromDisk();
@@ -136,31 +138,41 @@ export function createSessionServices({
     disableBackgroundTimers: overrides.disableBackgroundTimers,
     ...overrides.sideChatStateOptions,
   });
+  const lorebook = new LorebookService(db, gateway, runtime, {
+    disableBackgroundTimers: overrides.disableBackgroundTimers,
+    ...overrides.lorebookOptions,
+  });
   localImageService.setSessionStateReader(id => sideChatState.readSceneContextForImage(id));
   runtime.setPersonaMemoryHooks({
+    readLorebook: p => lorebook.readLorebookForPrompt(p),
     readSideChatState: p => sideChatState.readStateForPrompt(p),
     readPersonaMemory: (p) => personaMemory.readMemoryForPrompt(p),
     onMessagesSupersededSync: (sid, ids) => {
       sideChatState.onMessagesSupersededSync(sid, ids);
+      lorebook.onMessagesSupersededSync(sid, ids);
       personaMemory.onMessagesSupersededSync(sid, ids);
     },
   });
   sideChats.setPersonaMemoryHooks({
     onSessionDeleting: sid => {
       sideChatState.onSessionDeleting(sid);
+      lorebook.onSessionDeleting(sid);
       return personaMemory.onSessionDeleting(sid);
     },
     onSessionDeleted: sid => {
       sideChatState.onSessionDeleted(sid);
+      lorebook.onSessionDeleted(sid);
       personaMemory.onSessionDeleted(sid);
     },
     onPersonaDeletingSync: pid => {
       sideChatState.onPersonaDeletingSync(pid);
+      lorebook.onPersonaDeletingSync(pid);
       personaMemory.onPersonaDeletingSync(pid);
     },
   });
   forgetAndBackup.setOnForgetScrub((p) => {
     sideChatState.scrubForForgetSync(p);
+    lorebook.scrubForForgetSync(p);
     personaMemory.scrubForForgetSync(p);
     const sessions = localImageService.scrubForForgetSync(p);
     for (const sid of sessions) runtime.clearSessionEvents(sid);
@@ -168,6 +180,7 @@ export function createSessionServices({
   forgetAndBackup.setOnBeforeDatabaseSwap(() => {
     localImageService.cancelAll();
     sideChatState.markRestoreSwapped();
+    lorebook.markRestoreSwapped();
     personaMemory.markRestoreSwapped();
   });
   db.getOrCreatePrimaryBotSession();
@@ -187,6 +200,6 @@ export function createSessionServices({
 
   return {
     orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry,
-    sideChats, personaMemory, sideChatState, connections, notifications, routines, inlineCards,
+    sideChats, personaMemory, sideChatState, lorebook, connections, notifications, routines, inlineCards,
   };
 }

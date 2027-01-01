@@ -1,3 +1,7 @@
+import { LorebookCorruptError, LorebookNotFoundError, LorebookPreconditionError, LorebookUnavailableError,
+  LorebookValidationError } from "../../execution/lorebook_store.ts";
+import { PersonaStageCorruptError, PersonaStagePreconditionError, PersonaStageUnavailableError,
+  PersonaStageValidationError } from "../../execution/persona_stage_store.ts";
 import { PersonaConflict } from "../../execution/persona_store.ts";
 import { PersonaMemoryCorruptError, PersonaMemoryPreconditionError, PersonaMemoryUnavailableError } from "../../execution/persona_memory_store.ts";
 import { LocalModelConflict } from "../../execution/local_models.ts";
@@ -31,7 +35,15 @@ function errorStatus(error: unknown): number {
   return 400;
 }
 
-export function mapApiError(error: unknown, { isStatePath, isPrivatePersonaMemoryPath }: PrivacyContext): Response {
+export function mapApiError(error: unknown, { isStatePath, isLorebookOrStagePath, isPrivatePersonaMemoryPath }: PrivacyContext): Response {
+  if (isLorebookOrStagePath) {
+    if (error instanceof LorebookValidationError || error instanceof PersonaStageValidationError || error instanceof URIError) return err("Invalid request.");
+    if (error instanceof LorebookNotFoundError) return err("Lorebook not found.", 404);
+    if (error instanceof LorebookPreconditionError || error instanceof PersonaStagePreconditionError) return err("Version changed.", 412);
+    if (error instanceof LorebookCorruptError || error instanceof PersonaStageCorruptError) return err("Invalid private document.", 409);
+    if (error instanceof LorebookUnavailableError || error instanceof PersonaStageUnavailableError) return err("Service unavailable.", 503);
+    return err("Private request failed.", 500);
+  }
   const rawMessage = error instanceof Error ? error.message : String(error);
   if (isStatePath) {
     if (error instanceof SideChatStatePreconditionError) return err("State version changed.", 412);

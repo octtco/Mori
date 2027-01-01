@@ -136,7 +136,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   let server: RunningAssistantServer | null = null;
   const {
     orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry,
-    sideChats, personaMemory, sideChatState, connections, notifications, routines, inlineCards,
+    sideChats, personaMemory, sideChatState, lorebook, connections, notifications, routines, inlineCards,
   } = createSessionServices({
     config, overrides, db, toolGateway, runtime, workSessions, acpExecutor, cognitiveIndex, feedbackLedger,
     gateway, traceStore, identity, modelSettings, segmentedContext, markdownVault, decisionPointStore,
@@ -155,7 +155,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     dreamingService, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     traceStore, traceQueries,
     getConnectedDevices: () => server?.getConnectedDevices() ?? [],
-    identity, modelSettings, sideChats, localImageService, personaMemory, sideChatState, ...connections,
+    identity, modelSettings, sideChats, localImageService, personaMemory, sideChatState, lorebook, ...connections,
     recoveryReport, startedAt,
   };
 
@@ -166,7 +166,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const { runMaintenanceTick, shutdown, shutdownGracefully } = startLifecycle({
     config, overrides, db, routines, deviceNodeHub, recoveryWatchdog, learningWorker,
     toolGateway, workSessions, executorRouter,
-    notifications, sideChatState, personaMemory, browserAdapter, runtime, traceStore, server, sideEffectLedger,
+    notifications, sideChatState, lorebook, personaMemory, browserAdapter, runtime, traceStore, server, sideEffectLedger,
     forgetAndBackup, selfEvolution, dreamingService, autoEvolutionRunner,
     shutdownController, unsubscribeDeviceNodes, cancelLearningDrain, daemonReloader,
   });
@@ -174,7 +174,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, permissionPolicy, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, localImageService,
-    personaMemory, sideChatState, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup,
+    personaMemory, sideChatState, lorebook, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup,
     multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, dreamingAuditor, decisionPointStore, workDistillation, selfEvolution, autoEvolutionRunner, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,

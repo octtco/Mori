@@ -8,7 +8,7 @@ import { withRestorePause } from "../http/restore.ts";
 
 const keys = [
   "backupService", "cognitiveIndex", "forgetAndBackup", "personaMemory", "runtime",
-  "segmentedContext", "sideChatState", "db", "workSessions",
+  "segmentedContext", "lorebook", "sideChatState", "db", "workSessions",
 ] as const;
 type Deps = Pick<ApiRouterDeps, typeof keys[number]>;
 const route = defineRoute<Deps>(keys);
@@ -37,6 +37,7 @@ export const backupsRoutes = [
       if (!fs.lstatSync(backupPath, { throwIfNoEntry: false })?.isFile()) return err("Backup file not found.");
     } catch (e) { return err(e instanceof Error ? e.message : String(e), 400); }
     return withRestorePause(deps, () => {
+      deps.lorebook?.markRestoreSwapped();
       deps.sideChatState?.markRestoreSwapped();
       deps.personaMemory?.markRestoreSwapped();
       const result = deps.backupService.restoreFromBackup(backupPath);

@@ -1,15 +1,53 @@
+import { validSideId } from "../../cognition/side_chat_policy.ts";
+import { PersonaStagePreconditionError, PersonaStageValidationError } from "../../execution/persona_stage_store.ts";
 import { isPersonaMemoryDomain, PersonaMemoryPreconditionError, PersonaMemoryUnavailableError } from "../../execution/persona_memory_store.ts";
 import type { ApiRouterDeps } from "../http/contracts.ts";
 import { defineRoute } from "../http/router.ts";
-import { hasPersonaMemoryCapability } from "../http/context.ts";
-import { readJsonObject, parseIfMatch } from "../http/body.ts";
+import { hasPersonaMemoryCapability, hasV2, type RequestContext } from "../http/context.ts";
+import { readModelBody, readJsonObject, parseIfMatch, parseStrictIfMatch } from "../http/body.ts";
 import { json, err } from "../http/response.ts";
 
-const keys = ["personaMemory", "sideChats"] as const;
+const keys = ["personaMemory", "sideChats", "lorebook"] as const;
 type Deps = Pick<ApiRouterDeps, typeof keys[number]>;
 const route = defineRoute<Deps>(keys);
 
+async function stageRoute({ req, url, method }: RequestContext, deps: Deps, params: { personaId: string }) {
+  const domain = url.searchParams.get("privacyMode");
+  if (url.searchParams.getAll("privacyMode").length !== 1 || !isPersonaMemoryDomain(domain)) return err("Valid privacyMode required.");
+  if (domain === "local_only" && !hasV2(req)) return err("Upgrade required.", 426);
+  const service = deps.lorebook;
+  if (!service) return err("Stage service unavailable.", 503);
+  const id = decodeURIComponent(params.personaId);
+  if (!validSideId(id)) return err("Invalid persona id.");
+  let patch: Record<string, unknown> = {};
+  if (method === "PATCH") {
+    try { patch = await readModelBody(req); }
+    catch { throw new PersonaStageValidationError(); }
+  }
+  try { deps.sideChats.personas.get(id); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return err("Persona not found.", 404);
+    throw error;
+  }
+  const token = parseStrictIfMatch(req);
+  try {
+    let stage;
+    if (method === "PATCH") stage = service.patchStage(domain, id, patch, token);
+    else if (method === "DELETE") stage = service.resetStage(domain, id, token);
+    else stage = service.getStage(domain, id);
+    return json({ stage }, 200, { ETag: '"' + stage.versionToken + '"' });
+  } catch (error) {
+    if (!(error instanceof PersonaStagePreconditionError)) throw error;
+    const stage = service.getStage(domain, id);
+    return json({ error: "Stage version changed.", stage }, 412, { ETag: '"' + stage.versionToken + '"' });
+  }
+}
+
 export const personasRoutes = [
+  route("GET", "/api/personas/:personaId/stage", stageRoute),
+  route("PATCH", "/api/personas/:personaId/stage", stageRoute),
+  route("DELETE", "/api/personas/:personaId/stage", stageRoute),
+
   route("*", "/api/personas/:personaId/memory/:entryId?", async ({ req, url, method: m }, deps, params) => {
     if (!hasPersonaMemoryCapability(req)) return err("Upgrade required.", 426);
     if (!deps.personaMemory) return err("Persona memory unavailable.", 503);
@@ -55,6 +93,7 @@ export const personasRoutes = [
       const rawIfMatch = req.headers.get("If-Match");
       const expectedVersion = rawIfMatch === null ? undefined : (parseIfMatch(req) ?? "");
       const cleared = await deps.personaMemory.clearPersonaMemory(privacyMode, personaId, expectedVersion);
+      deps.lorebook?.onPersonaMemoryClearedSync(privacyMode, personaId);
       return json(cleared, 200, { "Cache-Control": "no-store" });
     }
     return null;

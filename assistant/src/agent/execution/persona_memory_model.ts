@@ -140,7 +140,7 @@ function extractModelWindow(spec: SideChatSpec): number {
 }
 
 export async function runBoundDistillInference(params: {
-  cacheLane?: "persona_memory" | "side_chat_state";
+  cacheLane?: "persona_memory" | "side_chat_state" | "persona_stage";
   db: KernelDatabase;
   gateway: KernelGateway;
   sessionId: string;

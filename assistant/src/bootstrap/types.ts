@@ -10,6 +10,7 @@ import type { ForgetAndBackupService } from "../agent/orchestration/forget_and_b
 import type { LearningWorker, LearningProposalExtractor, PinnedModelCheck } from "../agent/orchestration/learning_worker.ts";
 import type { MultiDeviceSyncService } from "../agent/orchestration/multi_device_sync.ts";
 import type { ObjectRegistryService } from "../agent/orchestration/object_registry.ts";
+import type { LorebookService, LorebookServiceOptions } from "../agent/orchestration/lorebook_service.ts";
 import type { SideChatStateService, SideChatStateServiceOptions } from "../agent/orchestration/side_chat_state_service.ts";
 import type { PersonaMemoryService, PersonaMemoryServiceOptions } from "../agent/orchestration/persona_memory_service.ts";
 import type { RecoveryWatchdog } from "../agent/orchestration/recovery_watchdog.ts";
@@ -95,6 +96,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
   localImageService: LocalImageService;
+  lorebook: LorebookService;
   sideChatState: SideChatStateService; sideChats: SideChatManager; personaMemory: PersonaMemoryService; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
@@ -143,6 +145,7 @@ export interface BootstrapOverrides {
   fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
   personaMemoryOptions?: PersonaMemoryServiceOptions;
+  lorebookOptions?: LorebookServiceOptions;
   sideChatStateOptions?: SideChatStateServiceOptions;
   debugWireCapture?: DebugWireCaptureMode;
 }

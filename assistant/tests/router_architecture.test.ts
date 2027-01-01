@@ -183,7 +183,7 @@ test("all domain tables register deterministically with static routes before dyn
   const { registrations } = createRouter(tables);
   expect(createRouter(tables).registrations).toEqual(registrations);
   expect(new Set(registrations).size).toBe(registrations.length);
-  expect(registrations).toHaveLength(181);
+  expect(registrations).toHaveLength(190);
   for (const [specific, generic] of [
     ["GET /api/sessions/:/messages/search", "GET /api/sessions/:/messages/:"],
     ["POST /api/settings/cloud-models/batch", "* /api/settings/cloud-models/:"],
@@ -257,7 +257,7 @@ test("context checks availability before method and still rejects cross-session 
   expect(await edit.json()).toMatchObject({ code: "A06_CROSS_SESSION_DENIED" });
 });
 
-test("restore waits for all four services and releases a newly acquired pause on timeout", async () => {
+test("restore waits for all five services and releases a newly acquired pause on timeout", async () => {
   const { deps, request } = fixture();
   const events: string[] = [];
   const quiesce = (name: string) => async (ms: number) => {
@@ -269,6 +269,7 @@ test("restore waits for all four services and releases a newly acquired pause on
     runtime: { quiesce: quiesce("runtime"), resumeAccepting: () => events.push("resume") },
     workSessions: { quiesce: quiesce("work"), recoverPendingDeliveries: () => events.push("recover") },
     personaMemory: { quiesce: quiesce("persona") },
+    lorebook: { quiesce: quiesce("lorebook") },
     sideChatState: { quiesce: quiesce("state") },
     forgetAndBackup: { resolveManagedManifestBackup: () => "snapshot" },
   });
@@ -276,7 +277,7 @@ test("restore waits for all four services and releases a newly acquired pause on
   expect(res.status).toBe(409);
   expect(await res.json()).toEqual({ error: "Active tasks did not stop in time; restore aborted." });
   expect(events).toEqual([
-    "restore_paused=true", "runtime/5000", "work/5000", "persona/5000", "state/5000",
+    "restore_paused=true", "runtime/5000", "work/5000", "persona/5000", "state/5000", "lorebook/5000",
     "resume", "restore_paused=false", "recover",
   ]);
 });

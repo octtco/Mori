@@ -63,6 +63,7 @@ export interface RuntimeOptions {
   localImageService?: LocalImageService;
   readGlobalMemory?: (session: SessionRecord, query: string, allowRestricted: boolean) => string;
   readPersonaMemory?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
+  readLorebook?: PersonaMemoryRuntimeHooks["readLorebook"];
   readSideChatState?: PersonaMemoryRuntimeHooks["readSideChatState"];
   onMessagesSupersededSync?: PersonaMemoryRuntimeHooks["onMessagesSupersededSync"];
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
@@ -617,6 +618,7 @@ export class AssistantRuntime {
 
   public setPersonaMemoryHooks(hooks: PersonaMemoryRuntimeHooks): void {
     this.opts.readPersonaMemory = hooks.readPersonaMemory;
+    this.opts.readLorebook = hooks.readLorebook;
     this.opts.readSideChatState = hooks.readSideChatState;
     this.opts.onMessagesSupersededSync = hooks.onMessagesSupersededSync;
   }
@@ -659,13 +661,16 @@ export class AssistantRuntime {
       const liveSpec = resolveSideChatCapabilities(liveSession).spec;
       if (!liveSession || !liveSpec) throw new Error("Side chat unavailable.");
       const profile = liveSpec.includeUserProfile ? this.opts.identityStore?.read("USER.md") ?? "" : "";
-      const { readPersonaMemory, readSideChatState } = this.opts;
+      const { readPersonaMemory, readSideChatState, readLorebook } = this.opts;
       const speaker = { personaId: speakerId, session: liveSession, spec: liveSpec };
       batonContext = {
         kind: "persona",
         speakerId,
         profile,
         baton: relayMeta,
+        readLorebook: speakerId && readLorebook && liveSpec.privacyMode === spec.privacyMode
+          ? budget => readLorebook({ ...speaker, ...budget, recentMessages: scene.history })
+          : undefined,
         readState: speakerId && readSideChatState
           ? budget => readSideChatState({ ...speaker, ...budget })
           : undefined,

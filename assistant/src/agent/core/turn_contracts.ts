@@ -7,17 +7,20 @@ import type { SideChatCapabilities } from "../cognition/side_chat_policy.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { ChatOptions } from "./chat_controls.ts";
 
+interface PersonaMemoryPromptParams {
+  personaId: string;
+  session: SessionRecord;
+  spec: SideChatSpec;
+  windowTokens: number;
+  baseInstructionTokens: number;
+  maxOutputTokens: number;
+  reservedHistoryTokens: number;
+}
+
 export interface PersonaMemoryRuntimeHooks {
-  readSideChatState?: PersonaMemoryRuntimeHooks["readPersonaMemory"];
-  readPersonaMemory?: (params: {
-    personaId: string;
-    session: SessionRecord;
-    spec: SideChatSpec;
-    windowTokens: number;
-    baseInstructionTokens: number;
-    maxOutputTokens: number;
-    reservedHistoryTokens: number;
-  }) => string;
+  readLorebook?: (params: PersonaMemoryPromptParams & { recentMessages: readonly MessageRecord[] }) => string;
+  readSideChatState?: (params: PersonaMemoryPromptParams) => string;
+  readPersonaMemory?: (params: PersonaMemoryPromptParams) => string;
   onMessagesSupersededSync?: (sessionId: string, supersededIds: readonly string[]) => void;
 }
 

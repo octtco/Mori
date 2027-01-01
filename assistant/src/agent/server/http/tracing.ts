@@ -17,12 +17,12 @@ interface TraceContext extends PrivacyContext {
 export function finalizeApiResponse(
   res: Response,
   { method, url, requestTraceId, clientRequestId }: TracedRequest,
-  { requestSpanId, startedAtMs, startedAt, boundSession, policy, isStatePath, isPrivatePersonaMemoryPath }: TraceContext,
+  { requestSpanId, startedAtMs, startedAt, boundSession, policy, isStatePath, isLorebookOrStagePath, isPrivatePersonaMemoryPath }: TraceContext,
   deps: Pick<ApiRouterDeps, "traceStore">,
 ): Response {
-  if (isStatePath || isPrivatePersonaMemoryPath) {
+  if (isStatePath || isLorebookOrStagePath || isPrivatePersonaMemoryPath) {
     res.headers.set("Cache-Control", "no-store");
-    if (isStatePath) res.headers.set("Vary", CAPABILITY_HEADERS.Vary);
+    if (isStatePath || isLorebookOrStagePath) res.headers.set("Vary", CAPABILITY_HEADERS.Vary);
     return res;
   }
   if (url.pathname === "/api/side-chats" || (boundSession && policy.isLocalOnly)) return res;

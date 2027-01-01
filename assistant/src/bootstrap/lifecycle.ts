@@ -6,7 +6,7 @@ import { createMaintenanceRunner } from "./maintenance.ts";
 
 type LifecycleInputs = Pick<BootstrappedAssistant,
   "config" | "db" | "routines" | "deviceNodeHub" | "recoveryWatchdog" | "learningWorker" | "toolGateway" | "workSessions"
-  | "executorRouter" | "notifications" | "sideChatState" | "personaMemory" | "browserAdapter" | "runtime" | "traceStore"
+  | "executorRouter" | "notifications" | "lorebook" | "sideChatState" | "personaMemory" | "browserAdapter" | "runtime" | "traceStore"
   | "forgetAndBackup" | "selfEvolution" | "dreamingService" | "autoEvolutionRunner"
 > & {
   overrides: Pick<BootstrapOverrides, "disableBackgroundTimers" | "disableAutoEvolution" | "watchdogIntervalMs" | "learningIntervalMs">;
@@ -20,7 +20,7 @@ type LifecycleInputs = Pick<BootstrappedAssistant,
 
 export function startLifecycle({
   config, overrides, db, routines, deviceNodeHub, recoveryWatchdog, learningWorker, toolGateway, workSessions, executorRouter,
-  notifications, sideChatState, personaMemory, browserAdapter, runtime, traceStore, forgetAndBackup, selfEvolution,
+  notifications, lorebook, sideChatState, personaMemory, browserAdapter, runtime, traceStore, forgetAndBackup, selfEvolution,
   dreamingService, autoEvolutionRunner, server, sideEffectLedger, shutdownController, unsubscribeDeviceNodes, cancelLearningDrain,
   daemonReloader,
 }: LifecycleInputs) {
@@ -93,6 +93,7 @@ export function startLifecycle({
     unsubscribeDeviceNodes();
     deviceNodeHub.dispose();
     notifications.dispose();
+    lorebook.dispose();
     sideChatState.dispose();
     personaMemory.dispose();
     traceStore.close();
@@ -143,6 +144,7 @@ export function startLifecycle({
         runtimeIdle,
         workSessions.quiesce(waitMs),
         personaMemory.quiesce(waitMs),
+        lorebook.quiesce(waitMs),
         sideChatState.quiesce(waitMs),
         executorRouter.dispose(),
         Promise.resolve().then(() => browserAdapter.dispose?.()),

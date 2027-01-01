@@ -83,6 +83,8 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   "persona_memory",
   "side_chat_images",
   "side_chat_states",
+  "lorebooks",
+  "persona_stages",
   "tool_replay",
   "tool_spills",
 ]);

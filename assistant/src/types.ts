@@ -167,6 +167,8 @@ export const SYNC_DOMAIN_POLICY: Readonly<Record<string, SyncEntityClass>> = {
   "tool_replay": "device_local_only",
   "side_chat_images": "device_local_only",
   "side_chat_states": "device_local_only",
+  "lorebooks": "device_local_only",
+  "persona_stages": "device_local_only",
   "keychain_secrets": "device_local_only",
   "local_device_identity": "device_local_only",
 } as const;

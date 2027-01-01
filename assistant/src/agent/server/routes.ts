@@ -20,6 +20,7 @@ import { diagnosticsRoutes } from "./routes/diagnostics.ts";
 import { evolutionRoutes } from "./routes/evolution.ts";
 import { executorsRoutes } from "./routes/executors.ts";
 import { identityRoutes } from "./routes/identity.ts";
+import { lorebooksRoutes } from "./routes/lorebooks.ts";
 import { modelsRoutes } from "./routes/models.ts";
 import { handlePairing } from "./routes/pairing.ts";
 import { personasRoutes } from "./routes/personas.ts";
@@ -37,6 +38,7 @@ const museTables: readonly SubRouter<ApiRouterDeps, RequestContext>[] = [
   identityRoutes,
   modelsRoutes,
   mainChatRoutes,
+  lorebooksRoutes,
   personasRoutes,
   sideChatsRoutes,
   diagnosticsRoutes,
@@ -79,14 +81,17 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
   const startedAt = new Date(startedAtMs).toISOString();
 
   const resource = /^\/api\/(side-chats|sessions)\/([^/]+)(\/.*)?$/.exec(url.pathname);
+  const isLorebookOrStagePath = /^\/api\/(?:lorebooks(?:\/[^/]+)?|personas\/[^/]+\/stage|side-chats\/[^/]+\/lorebook-preview)$/.test(url.pathname);
+  let malformedSessionId = false;
   let boundSession: SessionRecord | null = null;
   if (resource) {
     try { boundSession = deps.db.getSession(decodeURIComponent(resource[2]!)); }
-    catch (error) { if (error instanceof URIError) return err("Malformed session id."); throw error; }
+    catch (error) { if (!(error instanceof URIError)) throw error; malformedSessionId = true; }
   }
   const policy = resolveSideChatCapabilities(boundSession);
   const trace = {
     requestSpanId, startedAtMs, startedAt, boundSession, policy,
+    isLorebookOrStagePath,
     isStatePath: SIDE_CHAT_STATE_ROUTE.test(url.pathname),
     isPrivatePersonaMemoryPath: /^\/api\/personas\/[^/]+\/memory(?:\/[^/]+)?$/.test(url.pathname)
       || url.pathname === "/api/side-chats/persona-recents"
@@ -95,6 +100,10 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
   const ctx: TracedRequest = { req, url, method, requestTraceId, clientRequestId };
   const finalizeResponse = (res: Response) => finalizeApiResponse(res, ctx, trace, deps);
 
+  if (malformedSessionId) {
+    const response = err("Malformed session id.");
+    return isLorebookOrStagePath ? finalizeResponse(response) : response;
+  }
   return runWithTraceContext({ traceId: requestTraceId, spanId: requestSpanId, rootKind: "http_request", clientRequestId }, async () => {
     try {
       // The upgrade response needs privacy headers. The two forbidden responses bypass finalization.
@@ -102,7 +111,8 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
         if (policy.isLocalOnly && !hasV2(req)) return finalizeResponse(err("Upgrade required.", 426));
         const path = resource![3] ?? "";
         if (policy.corrupt && method !== "GET" && !(method === "DELETE" && resource?.[1] === "side-chats")) {
-          return err("Invalid side chat configuration.", 403);
+          const response = err("Invalid side chat configuration.", 403);
+          return isLorebookOrStagePath ? finalizeResponse(response) : response;
         }
         if ((!policy.allowBringBack && /^\/(preview|bring-back|distill)$/.test(path))
           || (!policy.allowInlineCards && path.includes("/cards/"))

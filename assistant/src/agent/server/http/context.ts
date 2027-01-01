@@ -16,6 +16,7 @@ export interface TracedRequest extends RequestContext {
 
 export interface PrivacyContext {
   isStatePath: boolean;
+  isLorebookOrStagePath: boolean;
   isPrivatePersonaMemoryPath: boolean;
 }
 
