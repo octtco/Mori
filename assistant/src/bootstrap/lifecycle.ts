@@ -1,3 +1,4 @@
+import type { SafeDaemonReloader } from "../agent/orchestration/evolution_reload.ts";
 import type { RunningAssistantServer } from "../agent/server/server.ts";
 import type { SideEffectLedger } from "../kernel/tool_gateway.ts";
 import type { BootstrappedAssistant, BootstrapOverrides } from "./types.ts";
@@ -12,6 +13,7 @@ type LifecycleInputs = Pick<BootstrappedAssistant,
   server: RunningAssistantServer | null;
   sideEffectLedger: SideEffectLedger;
   shutdownController: AbortController;
+  daemonReloader: Pick<SafeDaemonReloader, "dispose">;
   unsubscribeDeviceNodes: () => void;
   cancelLearningDrain: () => void;
 };
@@ -20,6 +22,7 @@ export function startLifecycle({
   config, overrides, db, routines, deviceNodeHub, recoveryWatchdog, learningWorker, toolGateway, workSessions, executorRouter,
   notifications, sideChatState, personaMemory, browserAdapter, runtime, traceStore, forgetAndBackup, selfEvolution,
   dreamingService, autoEvolutionRunner, server, sideEffectLedger, shutdownController, unsubscribeDeviceNodes, cancelLearningDrain,
+  daemonReloader,
 }: LifecycleInputs) {
   const { signal } = shutdownController;
   const routineTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
@@ -71,8 +74,10 @@ export function startLifecycle({
   }
 
   let shutdownComplete = false;
+  let shutdownGracefullyPromise: Promise<void> | null = null;
   const clearBackgroundTimers = () => {
     shutdownController.abort();
+    daemonReloader.dispose();
     cancelLearningDrain();
     if (routineTimer) clearInterval(routineTimer);
     if (watchdogTimer) clearInterval(watchdogTimer);
@@ -80,22 +85,33 @@ export function startLifecycle({
     if (maintenanceTimer) clearInterval(maintenanceTimer);
     if (startupMaintenanceTimer) clearTimeout(startupMaintenanceTimer);
   };
-  const shutdown = () => {
-    if (shutdownComplete) return;
-    shutdownComplete = true;
+  const stopAcceptingWork = () => {
+    server?.stop();
     clearBackgroundTimers();
+  };
+  const closeResources = () => {
     unsubscribeDeviceNodes();
     deviceNodeHub.dispose();
-    void workSessions.quiesce(500);
-    void executorRouter.dispose();
     notifications.dispose();
     sideChatState.dispose();
     personaMemory.dispose();
-    void browserAdapter.dispose?.();
-    runtime.abortAll(); server?.stop(); traceStore.close(); db.close();
+    traceStore.close();
+    db.close();
   };
-  const shutdownGracefully = async (timeoutMs = 2000, reason?: string) => {
-    if (shutdownComplete) return;
+  const shutdown = () => {
+    if (shutdownComplete || shutdownGracefullyPromise) return;
+    shutdownComplete = true;
+    stopAcceptingWork();
+    runtime.abortAll();
+    void workSessions.quiesce(500);
+    void executorRouter.dispose();
+    void browserAdapter.dispose?.();
+    closeResources();
+  };
+  const drainAndClose = async (timeoutMs: number, reason?: string) => {
+    stopAcceptingWork();
+    const waitMs = Math.max(100, timeoutMs);
+    const runtimeIdle = runtime.quiesce(waitMs);
     const normalizedReason = reason?.trim() || "shutdown_graceful";
     const signalName = normalizedReason.startsWith("signal:") ? normalizedReason.slice("signal:".length) : null;
     try {
@@ -119,26 +135,38 @@ export function startLifecycle({
     } catch {
       // Ignore audit failure if database is already closed during shutdown.
     }
-    clearBackgroundTimers();
-    runtime.abortAll();
-    const waitMs = Math.max(100, timeoutMs);
-    await Promise.race([
-      Promise.allSettled([
+    const timeout = Promise.withResolvers<void>();
+    const timer = setTimeout(timeout.resolve, waitMs + 250);
+    timer.unref?.();
+    try {
+      const drained = Promise.allSettled([
+        runtimeIdle,
         workSessions.quiesce(waitMs),
         personaMemory.quiesce(waitMs),
         sideChatState.quiesce(waitMs),
         executorRouter.dispose(),
-        Promise.resolve(browserAdapter.dispose?.()),
-        getActiveDream() ?? Promise.resolve(),
-      ]),
-      new Promise<void>((resolve) => setTimeout(resolve, waitMs + 250)),
-    ]);
+        Promise.resolve().then(() => browserAdapter.dispose?.()),
+        getActiveDream(),
+      ]);
+      await Promise.race([drained, timeout.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
     try {
       workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
     } catch {
       // Ignore reconciliation failure if database already closed during shutdown.
     }
-    shutdown();
+    closeResources();
+  };
+  const shutdownGracefully = (timeoutMs = 2000, reason?: string): Promise<void> => {
+    if (shutdownGracefullyPromise) return shutdownGracefullyPromise;
+    if (shutdownComplete) return Promise.resolve();
+    // Publish before aborting turns so even reentrant shutdown requests join this drain.
+    const pending = Promise.withResolvers<void>();
+    shutdownGracefullyPromise = pending.promise;
+    pending.resolve(drainAndClose(timeoutMs, reason));
+    return shutdownGracefullyPromise;
   };
 
   return { runMaintenanceTick, shutdown, shutdownGracefully };

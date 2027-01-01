@@ -415,12 +415,14 @@ export class PersonaMemoryService {
     const job = this.activeJob;
     if (!job) return true;
     job.controller.abort("quiesce");
-    const deadline = Math.max(100, timeoutMs);
-    const done = await Promise.race([
-      job.promise.then(() => true, () => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), deadline)),
-    ]);
-    return done;
+    const timeout = Promise.withResolvers<boolean>();
+    const timer = setTimeout(() => timeout.resolve(false), Math.max(100, timeoutMs));
+    timer.unref?.();
+    try {
+      return await Promise.race([job.promise.then(() => true, () => true), timeout.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   public beginRestore(): void {

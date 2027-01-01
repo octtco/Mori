@@ -36,17 +36,19 @@ export class SessionConcurrencyController {
   }
 
   public async waitForAllIdle(timeoutMs = 5000): Promise<boolean> {
-    const deadline = Date.now() + Math.max(100, timeoutMs);
-    while (this.sessionQueues.size > 0) {
-      const rem = deadline - Date.now();
-      if (rem <= 0) return false;
-      const done = await Promise.race([
-        Promise.allSettled(Array.from(this.sessionQueues.values())).then(() => true),
-        new Promise<boolean>((r) => setTimeout(() => r(false), rem)),
-      ]);
-      if (!done) return false;
+    if (!this.sessionQueues.size) return true;
+    const timeout = Promise.withResolvers<boolean>();
+    const timer = setTimeout(() => timeout.resolve(false), Math.max(100, timeoutMs));
+    timer.unref?.();
+    try {
+      while (this.sessionQueues.size > 0) {
+        const idle = Promise.allSettled(this.sessionQueues.values()).then(() => true);
+        if (!await Promise.race([idle, timeout.promise])) return false;
+      }
+      return true;
+    } finally {
+      clearTimeout(timer);
     }
-    return true;
   }
 
   public runInSession<T>(sessionId: string, priority: ConcurrencyPriority, fn: () => Promise<T>): Promise<T> {

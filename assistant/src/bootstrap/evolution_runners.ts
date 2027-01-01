@@ -20,7 +20,7 @@ export function createEvolutionRunners({
       const targetHint = proposal.targetFiles.length > 0
         ? `优先修改这些目标文件：${proposal.targetFiles.join(", ")}。`
         : "请在允许的后端源码与测试目录（assistant/src/agent/*、assistant/tests/*）内定位并修改。";
-      const guardRules = "硬红线：禁止触碰 assistant/src/kernel/*、assistant/tests/arch_guard.test.ts、assistant/scripts/verify.ts、docs/doc.zip、docs/doc/*。自测请使用 `cd assistant && bun run typecheck && bun run lint && bun test <相关测试>`；完成后必须用单行 `git commit -m \"...\"` 将全部修改干净提交到当前隔离分支。";
+      const guardRules = "硬红线：禁止触碰 assistant/src/kernel/*、assistant/tests/arch_guard.test.ts、assistant/tests/support/architecture/、assistant/tests/bootstrap_order.test.ts、assistant/scripts/verify.ts、docs/doc.zip、docs/doc/*。自测请使用 `cd assistant && bun run typecheck && bun run lint && bun test <相关测试>`；完成后必须用单行 `git commit -m \"...\"` 将全部修改干净提交到当前隔离分支。";
       const goal = fb
         ? fb.kind === "verify_failed"
           ? `在现有隔离工作树 ${worktreePath} 中修复自进化提案「${proposal.title}」的验证失败（第 ${fb.round} 轮修复）。请先查看报错，精准修正代码或测试并通过 \`cd assistant && bun run verify\`，再用单行 \`git commit -m "..."\` 提交。\n${guardRules}\n验证失败输出：\n${fb.details.slice(0, 2500)}`

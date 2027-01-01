@@ -292,7 +292,7 @@ export function createEvolution({
   }));
 
   return {
-    decisionPointStore, dreamingAuditor, dreamingService, unsubscribeDeviceNodes,
+    decisionPointStore, dreamingAuditor, dreamingService, unsubscribeDeviceNodes, daemonReloader,
     workDistillation, selfEvolution, autoEvolutionRunner,
   };
 }

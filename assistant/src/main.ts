@@ -125,7 +125,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   });
 
   const {
-    decisionPointStore, dreamingAuditor, dreamingService, unsubscribeDeviceNodes,
+    decisionPointStore, dreamingAuditor, dreamingService, unsubscribeDeviceNodes, daemonReloader,
     workDistillation, selfEvolution, autoEvolutionRunner,
   } = createEvolution({
     config, overrides, env, db, gateway, traceQueries, traceStore, repoRoot, getDynamicSecrets, cognitiveIndex,
@@ -168,7 +168,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     toolGateway, workSessions, executorRouter,
     notifications, sideChatState, personaMemory, browserAdapter, runtime, traceStore, server, sideEffectLedger,
     forgetAndBackup, selfEvolution, dreamingService, autoEvolutionRunner,
-    shutdownController, unsubscribeDeviceNodes, cancelLearningDrain,
+    shutdownController, unsubscribeDeviceNodes, cancelLearningDrain, daemonReloader,
   });
 
   return {

@@ -10,5 +10,9 @@ export function vaultFileId(filePath: string): string {
 }
 
 export function sanitizeSegment(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 80) || "item";
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^[._]+|[._]+$/g, "")
+    .slice(0, 80);
+  return cleaned || "item";
 }

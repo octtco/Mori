@@ -485,6 +485,20 @@ function* callObjects(tokens: string[], method: string, receiver?: string) {
 }
 
 describe("Engineering rules", () => {
+  test("local pipeline secrets stay ignored and untracked", () => {
+    const local = "pipeline/config/local.yaml";
+    const rules = fs.readFileSync(path.join(repoRoot, ".gitignore"), "utf8").split(/\r?\n/);
+    expect(rules).toContain(local);
+    expect(rules).toContain("pipeline/config/*.local.yaml");
+    if (!fs.existsSync(path.join(repoRoot, ".git")) || !Bun.which("git")) return;
+
+    const tracked = Bun.spawnSync(["git", "ls-files", "--", local], { cwd: repoRoot });
+    expect(tracked.exitCode, tracked.stderr.toString()).toBe(0);
+    expect(tracked.stdout.toString()).toBe("");
+    const ignored = Bun.spawnSync(["git", "check-ignore", "--", local], { cwd: repoRoot });
+    expect(ignored.exitCode, ignored.stderr.toString()).toBe(0);
+  });
+
   test("D002: streamModel object calls declare a prompt cache lane or compaction", () => {
     const violations: string[] = [];
     let checked = 0;

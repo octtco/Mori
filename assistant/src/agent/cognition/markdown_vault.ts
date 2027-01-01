@@ -303,8 +303,17 @@ export class MarkdownVault {
     this.revocationsCache = null;
   }
 
+  private snapshotDir(itemId: string): string {
+    const root = path.resolve(this.historyDir);
+    const dir = path.resolve(root, sanitizeSegment(itemId));
+    if (dir === root || !dir.startsWith(`${root}${path.sep}`)) {
+      throw new Error("Snapshot directory must be strictly inside memory_history.");
+    }
+    return dir;
+  }
+
   private saveItemSnapshot(itemId: string, version: number, rawContent: string): void {
-    const dir = path.join(this.historyDir, sanitizeSegment(itemId));
+    const dir = this.snapshotDir(itemId);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     atomicWriteFile(path.join(dir, `v${version}.md`), rawContent);
     const files = fs.readdirSync(dir)
@@ -317,7 +326,7 @@ export class MarkdownVault {
   }
 
   public listSnapshots(itemId: string): Array<{ version: number; path: string }> {
-    const dir = path.join(this.historyDir, sanitizeSegment(itemId));
+    const dir = this.snapshotDir(itemId);
     if (!fs.existsSync(dir)) return [];
     return fs.readdirSync(dir)
       .filter((f) => /^v\d+\.md$/.test(f))
@@ -1368,7 +1377,7 @@ export class MarkdownVault {
     this.appendRevocation(tombstone);
     try { if (fs.existsSync(existing.filePath)) fs.unlinkSync(existing.filePath); } catch { /* already gone */ }
     this.recordDeletedFile(existing.filePath, existing.id);
-    const snapDir = path.join(this.historyDir, sanitizeSegment(existing.id));
+    const snapDir = this.snapshotDir(existing.id);
     if (fs.existsSync(snapDir)) fs.rmSync(snapDir, { recursive: true, force: true });
     this.emitMutation({ action: "revoke", docId: existing.id, kind: existing.kind, version: existing.version, contentHash: existing.contentHash, sourceRefs: existing.sourceRefs, reason });
     return { revoked: true, tombstone };
@@ -1408,7 +1417,7 @@ export class MarkdownVault {
     if (matchingRefs.length === 0) return { action: "untouched", purgedSnapshots: 0 };
 
     const remainingRefs = doc.sourceRefs.filter((r) => !revokedRefs.has(r));
-    const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
+    const snapDir = this.snapshotDir(doc.id);
     let purgedSnapshots = 0;
 
     const keepLine = (line: string) => !matchingRefs.some((ref) => textContainsRef(line, ref));
@@ -1639,7 +1648,7 @@ export class MarkdownVault {
       if (revokedItemIds.has(doc.id)) {
         try { if (fs.existsSync(doc.filePath)) { fs.unlinkSync(doc.filePath); scrubbedFiles += 1; } } catch { /* ignore */ }
         this.recordDeletedFile(doc.filePath, doc.id);
-        const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
+        const snapDir = this.snapshotDir(doc.id);
         if (fs.existsSync(snapDir)) {
           scrubbedSnapshots += fs.readdirSync(snapDir).length;
           fs.rmSync(snapDir, { recursive: true, force: true });

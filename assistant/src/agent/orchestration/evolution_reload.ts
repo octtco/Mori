@@ -88,6 +88,7 @@ export interface EvolutionReloadBreadcrumb {
 
 export interface SafeDaemonReloader {
   scheduleReload(proposal: SelfEvolutionProposal): boolean;
+  dispose(): void;
 }
 
 export function createSafeDaemonReloader(params: {
@@ -110,10 +111,17 @@ export function createSafeDaemonReloader(params: {
     || Boolean(params.env.INVOCATION_ID)
     || (platform === "darwin" && process.ppid === 1);
   const enabled = params.env.ASSISTANT_AUTO_RELOAD_ON_EVOLUTION !== "false" && managed && (!inTest || params.allowInTests === true);
+  const pending = new Set<ReturnType<typeof setTimeout>>();
+  let disposed = false;
 
   return {
+    dispose() {
+      disposed = true;
+      for (const timer of pending) clearTimeout(timer);
+      pending.clear();
+    },
     scheduleReload(proposal) {
-      if (!enabled) return false;
+      if (!enabled || disposed) return false;
       const breadcrumb: EvolutionReloadBreadcrumb = {
         proposalId: proposal.id,
         mergedCommitSha: proposal.mergedCommitSha,
@@ -122,8 +130,8 @@ export function createSafeDaemonReloader(params: {
       };
       params.db.setState("last_evolution_applied_reload_v1", JSON.stringify(breadcrumb));
       params.db.appendAuditEvent({ eventType: "evolution.reload_scheduled", actor: "system", dataClass: "public", payload: { ...breadcrumb } });
-      params.onScheduled?.(breadcrumb);
       const timer = setTimeout(() => {
+        pending.delete(timer);
         if (!injectedCommandRunner) {
           const spawnDetached = (command: string, args: string[], onFailure?: () => void) => {
             try {
@@ -159,7 +167,9 @@ export function createSafeDaemonReloader(params: {
           // Reload is best effort after the HTTP response has been scheduled.
         });
       }, delayMs);
+      pending.add(timer);
       timer.unref?.();
+      params.onScheduled?.(breadcrumb);
       return true;
     },
   };

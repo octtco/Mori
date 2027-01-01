@@ -245,7 +245,7 @@ export class SelfEvolutionService {
       // Corrupt state entry is ignored rather than crashing assistant boot.
       return;
     }
-    if (repaired) this.saveProposals();
+    if (repaired && this.db.getState("restore_paused") !== "true") this.saveProposals();
   }
 
   private saveProposals(): void {
@@ -2024,6 +2024,7 @@ export class SelfEvolutionService {
    * clean up their worktree/branch, and transition to `rejected` with `actor: "system"`.
    */
   public pruneNeedsAttentionRetention(options: { maxRetained?: number; now?: Date } = {}): string[] {
+    if (this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true") return [];
     const maxRetained = Math.max(1, Math.trunc(options.maxRetained ?? DEFAULT_MAX_NEEDS_ATTENTION_RETAINED));
     const nowMs = (options.now ?? this.now()).getTime();
     const attentionItems = Array.from(this.proposals.values())

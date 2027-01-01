@@ -395,10 +395,15 @@ export class WorkSessionManager {
   public async quiesce(timeoutMs = 5000): Promise<boolean> {
     this.bumpOwnerGeneration();
     for (const id of this.running.keys()) { this.runTokens.set(id, (this.runTokens.get(id) ?? 0) + 1); this.executor.cancel?.(id); }
-    return Promise.race([
-      Promise.allSettled([this.deliveries.drain(), ...Array.from(this.running.values(), (e) => e.promise)]).then(() => true),
-      new Promise<boolean>((r) => setTimeout(() => r(false), Math.max(100, timeoutMs))),
-    ]);
+    const timeout = Promise.withResolvers<boolean>();
+    const timer = setTimeout(() => timeout.resolve(false), Math.max(100, timeoutMs));
+    timer.unref?.();
+    try {
+      const pending = [this.deliveries.drain(), ...Array.from(this.running.values(), (e) => e.promise)];
+      return await Promise.race([Promise.allSettled(pending).then(() => true), timeout.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   public recoverPendingDeliveries() { this.deliveries.recover(); }
   public flushPendingDeliveries() { return this.deliveries.flush(); }
@@ -1411,6 +1416,7 @@ export class WorkSessionManager {
     evolutionWorktreesDir: string,
     reason = "关联的自进化隔离工作树已被清理，旧任务已自动关闭；如需重跑请在「设置 → 自主进化记录」中点击「重试」。",
   ): string[] {
+    if (this.db.getState("restore_paused") === "true") return [];
     const baseResolved = path.resolve(evolutionWorktreesDir);
     const basePrefix = baseResolved.endsWith(path.sep) ? baseResolved : `${baseResolved}${path.sep}`;
     const cancelledIds: string[] = [];

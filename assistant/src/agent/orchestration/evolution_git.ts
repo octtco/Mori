@@ -176,7 +176,9 @@ export function runDefaultVerifyCommand(worktreePath: string, timeoutMs = DEFAUL
     let output = "";
     let truncated = false;
     let settled = false;
+    let timedOut = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let forceSettleTimer: ReturnType<typeof setTimeout> | null = null;
 
     const append = (chunk: Buffer | string) => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -204,6 +206,7 @@ export function runDefaultVerifyCommand(worktreePath: string, timeoutMs = DEFAUL
       settled = true;
       clearTimeout(timeoutHandle);
       if (killTimer) clearTimeout(killTimer);
+      if (forceSettleTimer) clearTimeout(forceSettleTimer);
       const finalOut = [output, truncated ? "\n...[verify output truncated]..." : "", extraNote ?? ""]
         .filter(Boolean)
         .join("");
@@ -215,7 +218,10 @@ export function runDefaultVerifyCommand(worktreePath: string, timeoutMs = DEFAUL
       });
     };
 
+    const finishTimeout = () => finish(false, 124, `\n[verify timed out after ${timeoutMs}ms]`);
     const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      clearTimeout(timeoutHandle);
       try {
         child.kill("SIGTERM");
       } catch {
@@ -228,15 +234,19 @@ export function runDefaultVerifyCommand(worktreePath: string, timeoutMs = DEFAUL
           // Process already exited before SIGKILL.
         }
       }, 2000);
-      finish(false, 124, `\n[verify timed out after ${timeoutMs}ms]`);
+      killTimer.unref?.();
+      forceSettleTimer = setTimeout(finishTimeout, 2500);
+      forceSettleTimer.unref?.();
     }, timeoutMs);
+    timeoutHandle.unref?.();
 
     child.stdout?.on("data", append);
     child.stderr?.on("data", append);
     child.on("error", (err) => {
-      finish(false, 1, `\n[verify spawn error: ${err.message}]`);
+      if (!timedOut) finish(false, 1, `\n[verify spawn error: ${err.message}]`);
     });
     child.on("close", (code) => {
+      if (timedOut) return finishTimeout();
       const exitCode = code ?? 1;
       finish(exitCode === 0, exitCode);
     });

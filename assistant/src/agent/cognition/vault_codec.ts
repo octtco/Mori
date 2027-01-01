@@ -295,11 +295,13 @@ export function canonicalVisibilitySignature(vis: CognitiveVisibility): string {
   return n.kind === "global" ? "global" : `${n.kind}:${n.id ?? ""}`;
 }
 
+const NUMERIC_SCALAR = /^-?\d+(?:\.\d+)?$/;
+
 function formatScalar(value: string | number | null): string {
   if (value === null) return "null";
   if (typeof value === "number") return String(value);
-  if (/^[a-zA-Z0-9._:@/-]+$/.test(value) && value !== "null" && value !== "true" && value !== "false") return value;
-  return JSON.stringify(value);
+  if (NUMERIC_SCALAR.test(value) || ["~", "null", "true", "false"].includes(value)) return JSON.stringify(value);
+  return /^[a-zA-Z0-9._:@/-]+$/.test(value) ? value : JSON.stringify(value);
 }
 
 function parseScalar(raw: string): unknown {
@@ -307,7 +309,7 @@ function parseScalar(raw: string): unknown {
   if (!trimmed || trimmed === "null" || trimmed === "~") return null;
   if (trimmed === "true") return true;
   if (trimmed === "false") return false;
-  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (NUMERIC_SCALAR.test(trimmed)) return Number(trimmed);
   if ((trimmed.startsWith("{") && trimmed.endsWith("}"))
     || (trimmed.startsWith("[") && trimmed.endsWith("]"))
     || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {

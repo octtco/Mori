@@ -147,7 +147,10 @@ function checkSingleEvolutionPath(rawPath: string): { normalizedPath: string; vi
       },
     };
   }
-  if (lower === "assistant/tests/arch_guard.test.ts") {
+  if (lower === "assistant/tests/arch_guard.test.ts"
+    || lower === "assistant/tests/bootstrap_order.test.ts"
+    || lower === "assistant/tests/support/architecture"
+    || lower.startsWith("assistant/tests/support/architecture/")) {
     return {
       normalizedPath: normalized,
       violation: {
