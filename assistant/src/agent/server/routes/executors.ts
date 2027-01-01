@@ -97,17 +97,18 @@ export const executorsRoutes = [
     if (b.force !== undefined && typeof b.force !== "boolean") {
       return err("`force` must be a boolean.", 400);
     }
+    if (b.async !== undefined && typeof b.async !== "boolean") {
+      return err("`async` must be a boolean.", 400);
+    }
     if (
       b.windowHours !== undefined
       && (typeof b.windowHours !== "number" || !Number.isFinite(b.windowHours) || b.windowHours < 1 || b.windowHours > 168)
     ) {
       return err("`windowHours` must be a finite number between 1 and 168.", 400);
     }
-    const result = await deps.dreamingService.runDream({
-      force: typeof b.force === "boolean" ? b.force : undefined,
-      windowHours: typeof b.windowHours === "number" ? b.windowHours : undefined,
-    });
-    return json(result);
+    const options = { force: b.force, windowHours: b.windowHours };
+    if (b.async === true) return json(deps.dreamingService.startDreamAsync(options), 202);
+    return json(await deps.dreamingService.runDream(options));
   }),
 
   route("GET", "/api/eval/decision-points", ({ url }, deps) => {
