@@ -8,7 +8,7 @@ import { AcpCapabilityStore } from "../src/agent/orchestration/acp_capability_st
 import { FeedbackLedger } from "../src/agent/cognition/feedback_ledger.ts";
 import { AcpExecutor } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "../src/agent/orchestration/executors/executor_router.ts";
-import { probeAcpAgentStatus } from "../src/agent/orchestration/executors/acp_registry.ts";
+import { probeAcpAgentStatus } from "../src/agent/policy/acp_registry.ts";
 import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
@@ -18,7 +18,7 @@ import { KernelDatabase } from "../src/kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "../src/kernel/gateway.ts";
 import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
-import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, RuntimeEvent } from "../src/types.ts";
+import type { ModelProvider, ModelProviderRequest, RuntimeEvent } from "../src/types.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
 const cleanups: Array<() => void | Promise<void>> = [];

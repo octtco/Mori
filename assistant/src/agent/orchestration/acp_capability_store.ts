@@ -189,7 +189,7 @@ function isValidAuthStatus(raw: unknown): raw is AcpAuthStatus {
 }
 
 function inferPersistedAuthStatus(
-  agentId: AcpAgentPresetId,
+  _agentId: AcpAgentPresetId,
   available: boolean,
   authenticated: boolean,
   rawAuthStatus?: unknown,

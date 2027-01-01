@@ -6,11 +6,10 @@ import type { ModelConversationItem, ModelStreamRequest } from "../../types.ts";
 import { checkpointItem, isTruncatedFinishReason } from "../model_wire/conversation.ts";
 import { estimateTokens } from "../model_wire/token_estimation.ts";
 
-export * from "../model_wire/conversation.ts";
+export { currentTurnToolOutputs, repairConversationItemEdges } from "../model_wire/conversation.ts";
 export * from "../model_wire/time.ts";
-export * from "../model_wire/token_estimation.ts";
-export * from "../model_wire/tool_calls.ts";
-export * from "../model_wire/turn_envelope.ts";
+export { estimateTokens } from "../model_wire/token_estimation.ts";
+export { formatUserMessageEnvelope, withTurnContext, splitTurnContextEnvelope, stripTurnContext } from "../model_wire/turn_envelope.ts";
 export { isContextOverflowError } from "../providers/http_retry.ts";
 
 export const COMPACTION_SYSTEM_PROMPT = [

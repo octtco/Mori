@@ -16,9 +16,7 @@ import type { AssistantConfig, BootstrappedAssistant, BootstrapOverrides, Provid
 import { BackupService, KernelDatabase } from "./kernel/db.ts";
 
 export { getLatestDailyDreamSlotStart, isDailyDreamDue } from "./bootstrap/maintenance.ts";
-export type {
-  AssistantConfig, BootstrappedAssistant, BootstrapOverrides, MaintenanceTickReport, ProviderMode,
-} from "./bootstrap/types.ts";
+export type { BootstrappedAssistant, BootstrapOverrides } from "./bootstrap/types.ts";
 
 const MAX_TOOL_STEPS_CAP = 200;
 const MAX_WORKER_TOOL_STEPS_CAP = 300;

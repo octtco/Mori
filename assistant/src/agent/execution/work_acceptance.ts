@@ -9,7 +9,6 @@ import { evaluateStructuredReview, formatStructuredReviewPromptContract } from "
 import { redactSecretString } from "../observability/redaction.ts";
 import { formatTaskSource } from "./work_sources.ts";
 import type { WorkAcceptance, WorkReview, WorkTaskSpec } from "./work_contracts.ts";
-export type { WorkAcceptance, WorkReview } from "./work_contracts.ts";
 
 const READ_TOOLS = new Set([
   "workspace_read", "local_fs_read", "context_read_range", "spill_read", "web_search", "web_fetch",

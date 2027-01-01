@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { buildSanitizedChildEnv, spawnManagedProcess, terminateProcessGroup } from "../../../kernel/process_control.ts";
 import type { AcpRawFrameEvent } from "../../observability/acp_frame_archive.ts";
 import type { AcpPermissionOption, AcpPermissionRequest, AcpSessionModeOption, AcpToolCallInfo } from "../../contracts/acp.ts";
-export type { AcpPermissionOption, AcpPermissionRequest, AcpSessionModeOption, AcpToolCallInfo } from "../../contracts/acp.ts";
+export type { AcpPermissionRequest, AcpToolCallInfo } from "../../contracts/acp.ts";
 
 export const DEFAULT_ACP_HARD_STALL_SEC = 420;
 export const DEFAULT_ACP_SOFT_STALL_SEC = 180;

@@ -7,7 +7,7 @@ import path from "node:path";
 import { describeWorkSessionNonCompletedReason } from "../src/agent/orchestration/auto_evolution_runner.ts";
 import { createDefaultPostMergeHealthCheck, createSafeDaemonReloader, reconcileEvolutionReloadOnStartup } from "../src/agent/orchestration/evolution_reload.ts";
 import { AcpExecutor } from "../src/agent/orchestration/executors/acp_executor.ts";
-import { createDefaultAcpAgentProfile, DEFAULT_ACP_TIMEOUT_SEC } from "../src/agent/orchestration/executors/acp_registry.ts";
+import { createDefaultAcpAgentProfile, DEFAULT_ACP_TIMEOUT_SEC } from "../src/agent/policy/acp_registry.ts";
 import { createSelfEvolutionTool, SelfEvolutionService } from "../src/agent/orchestration/self_evolution_service.ts";
 import type { DreamReport } from "../src/agent/orchestration/dreaming_service.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";

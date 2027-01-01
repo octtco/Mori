@@ -5,7 +5,6 @@ import path from "node:path";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import type { AcpAgentCommandConfig, AcpAgentPresetId, AcpAgentPresetMeta, AcpAgentProfile } from "../contracts/acp.ts";
-export type { AcpAgentCommandConfig, AcpAgentPresetId, AcpAgentPresetMeta, AcpAgentProfile } from "../contracts/acp.ts";
 
 export const ALL_ACP_AGENT_IDS: readonly AcpAgentPresetId[] = [
   "agy",

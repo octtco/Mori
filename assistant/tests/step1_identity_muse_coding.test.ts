@@ -181,7 +181,7 @@ describe("Step 1 identity, Muse and coding", () => {
   });
 
   test("model settings persist three slots, research cap and outreach without storing a key", () => {
-    const { dir, db, gateway } = setup();
+    const { db, gateway } = setup();
     const secrets = new Map<string, string>();
     const broker = new CredentialBroker({}, { store: { kind: "local_file",
       get: (key) => secrets.get(key) ?? null,

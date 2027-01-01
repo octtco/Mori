@@ -2,7 +2,6 @@ import type { SessionStatus, WorkAttemptRecord } from "../../types.ts";
 import { buildWorkNotice, classifyWorkAction, isWorkActionKind } from "./work_notice.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import type { ExecutionEvidence, ExecutionOutcome, ExecutionReport } from "../contracts/execution.ts";
-export type { ExecutionBlockReason, ExecutionEvidence, ExecutionOutcome, ExecutionOutcomeKind } from "../contracts/execution.ts";
 
 export type WorkAttemptStatus = WorkAttemptRecord["status"];
 

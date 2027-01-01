@@ -3,7 +3,7 @@ import { isPathInsideBaseDir } from "../core/permission_policy.ts";
 import { isSensitiveLocalPath } from "../tools/local_paths.ts";
 import type { AcpSessionModeOption } from "../contracts/acp.ts";
 import type { ExecutionBoundary, ExecutionModeIntent, NegotiatedAcpModePlan } from "../contracts/execution.ts";
-export type { AcpPermissionDecisionSource, ExecutionBoundary, ExecutionModeIntent, NegotiatedAcpModePlan } from "../contracts/execution.ts";
+export type { ExecutionBoundary } from "../contracts/execution.ts";
 
 // Strictly verified read-only mode IDs only (`ask` is interactive/writable and MUST NOT satisfy readonly verification).
 const READONLY_MODE_CANDIDATES = ["read-only", "readonly", "read_only"] as const;

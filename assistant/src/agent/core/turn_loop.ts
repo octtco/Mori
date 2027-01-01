@@ -48,10 +48,8 @@ import { PrefixCacheTracker, type PrefixCacheCheckResult } from "./prefix_cache_
 import { SessionConcurrencyController, type ConcurrencyStats } from "./session_concurrency.ts";
 import type { BatonResult, PersonaMemoryRuntimeHooks, Scene, SendMessageInput, TurnHandle, TurnResult } from "./turn_contracts.ts";
 
-export { PrefixCacheTracker, type PrefixCacheCheckResult, type PrefixCacheDriftReason } from "./prefix_cache_tracker.ts";
-export { SessionConcurrencyController, type ConcurrencyPriority, type ConcurrencyStats } from "./session_concurrency.ts";
-export type { PersonaMemoryRuntimeHooks, SendMessageInput, TurnHandle, TurnResult } from "./turn_contracts.ts";
-export { buildToolFactCard } from "./tool_executor.ts";
+export { PrefixCacheTracker } from "./prefix_cache_tracker.ts";
+export { SessionConcurrencyController } from "./session_concurrency.ts";
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
 export const DEFAULT_MAX_TOOL_STEPS = 48;
 export const DEFAULT_MAX_WORKER_TOOL_STEPS = 80;
@@ -81,8 +79,6 @@ export interface RuntimeOptions {
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
   onTurnCompleted?: (p: { session: SessionRecord; userMessage: MessageRecord; assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[] }) => void;
 }
-export type AssistantRuntimeOptions = RuntimeOptions;
-
 type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; traceId: string; completion?: never };
 interface TurnInit {
   traceId: string;

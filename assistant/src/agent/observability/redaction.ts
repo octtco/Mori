@@ -69,12 +69,6 @@ export function extractWhitelistedHeaders(
   return out;
 }
 
-export function extractProviderRequestId(headers?: Headers | Record<string, string | undefined> | null): string | null {
-  if (!headers) return null;
-  const wl = extractWhitelistedHeaders(headers);
-  return wl["x-request-id"] ?? wl["request-id"] ?? wl["anthropic-request-id"] ?? null;
-}
-
 export function redactSecretString(input: string, extraSecrets?: readonly string[]): RedactResult<string> {
   if (!input) return { value: "", replacedCount: 0 };
   let out = input;

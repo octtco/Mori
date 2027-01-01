@@ -8,7 +8,7 @@ import { isValidTraceId } from "./trace_context.ts";
 import type { TraceStore } from "./trace_store.ts";
 import { compactNdjsonForArchive, isCriticalFrame, type AcpPersistedFrame, type AcpRawFrameEvent } from "./acp_frame_archive.ts";
 
-export { compactNdjsonForArchive, MAX_STORED_NDJSON_BYTES, type AcpPersistedFrame, type AcpRawFrameEvent } from "./acp_frame_archive.ts";
+export { compactNdjsonForArchive, MAX_STORED_NDJSON_BYTES } from "./acp_frame_archive.ts";
 
 export interface AcpRecorderFinalizeSummary {
   filePath: string;

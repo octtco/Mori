@@ -22,9 +22,9 @@ import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "../src/kernel/gateway.ts";
-import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
-import { bootstrapAssistant, loadConfig, type BootstrappedAssistant } from "../src/main.ts";
-import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ToolDescriptor } from "../src/types.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
+import { bootstrapAssistant, loadConfig } from "../src/main.ts";
+import type { ModelProvider, ModelProviderRequest, ModelStreamChunk } from "../src/types.ts";
 
 process.env.ASSISTANT_DISABLE_KEYCHAIN = "1";
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");

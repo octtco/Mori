@@ -37,8 +37,6 @@ export function resolveAuthorizedSourceContext(
   return messages;
 }
 
-export { stripTaskSourceBlock } from "../model_wire/task_source.ts";
-
 export function formatTaskSource(messages: readonly MessageRecord[]): string {
   if (!messages.length) return "";
   return "\n\n[ALCOR_TASK_SOURCE]\n" + JSON.stringify(messages.map((m) => m.content)) + "\n[/ALCOR_TASK_SOURCE]";

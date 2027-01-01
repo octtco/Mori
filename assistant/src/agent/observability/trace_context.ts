@@ -76,12 +76,6 @@ export function runWithTraceContext<T>(ctx: ActiveTraceContext, fn: () => T): T 
   return traceStorage.run(ctx, fn);
 }
 
-export function withChildSpan<T>(spanId: string, fn: () => T): T {
-  const cur = traceStorage.getStore();
-  if (!cur) return fn();
-  return traceStorage.run({ ...cur, spanId }, fn);
-}
-
 export function buildTraceCarrier(params: {
   traceId: string;
   originSpanId: string;
@@ -143,12 +137,4 @@ export function parseTraceCarrier(container: unknown): ParsedCarrierResult {
       createdAt,
     },
   };
-}
-
-/** Strips `_trace` before hashing, displaying, or rendering Task Briefs to ACP prompts. */
-export function stripTraceCarrier<T extends Record<string, unknown>>(obj: T): Omit<T, "_trace"> {
-  if (!Object.prototype.hasOwnProperty.call(obj, "_trace")) return obj;
-  const copy = { ...obj };
-  delete (copy as Record<string, unknown>)._trace;
-  return copy;
 }

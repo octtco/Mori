@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AutoEvolutionImplementerOptions } from "../src/agent/orchestration/auto_evolution_runner.ts";
-import { parseStrictReviewReport } from "../src/agent/orchestration/evolution_review.ts";
+import { parseStrictReviewReport } from "../src/agent/execution/structured_review.ts";
 import {
   classifyAcpShellRisk,
 } from "../src/agent/orchestration/executors/acp_executor.ts";

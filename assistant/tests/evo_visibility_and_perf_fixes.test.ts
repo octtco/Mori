@@ -323,7 +323,6 @@ describe("Fix #1 — ASSISTANT_DISABLE_KEYCHAIN=1 false-positive secret block & 
       },
     );
     apps.push(app);
-    const base = app.server!.url.replace(/\/+$/, "");
     app.executorRouter.updateSettings({ codingExecutor: "acp", acpAgentId: "agy", acpMode: "accept-edits", acpWorktreeIsolation: false });
 
     const liveCmd = "bun assistant/scripts/verify.ts --only=lint && cd assistant && ASSISTANT_DISABLE_KEYCHAIN=1 bun test tests/arch_guard.test.ts";

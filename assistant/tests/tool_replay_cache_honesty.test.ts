@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildConversationItems, type ContextMessage } from "../src/agent/core/context_builder.ts";
 import { executeToolBatch, ToolRwLock } from "../src/agent/core/tool_executor.ts";
-import { VALID_REPLAY_ID, writeToolReplay } from "../src/agent/core/tool_replay_store.ts";
+import { VALID_REPLAY_ID, writeToolReplay } from "../src/agent/replay/tool_replay_store.ts";
 import { PrefixCacheTracker } from "../src/agent/core/turn_loop.ts";
 import { cleanupExpiredToolReplays } from "../src/agent/observability/trace_store.ts";
 import { createLocalPaths } from "../src/agent/tools/local_paths.ts";

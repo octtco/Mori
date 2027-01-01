@@ -1,6 +1,6 @@
 # D002: Wire-Exact 工具回放侧车与缓存分道
 
-> 涉及：`assistant/src/agent/replay/tool_replay_store.ts`（`core/tool_replay_store.ts` 保留兼容转导出）、`context_builder.ts`、`tool_executor.ts`、`assistant/src/kernel/gateway.ts` | 状态：生效（2026-12-28，commit `9d48073`）
+> 涉及：`assistant/src/agent/replay/tool_replay_store.ts`、`context_builder.ts`、`tool_executor.ts`、`assistant/src/kernel/gateway.ts` | 状态：生效（2026-12-28，commit `9d48073`）
 
 ## 决定
 - 跨轮工具输出原文存在设备本地侧车 `tool_replay_store.ts`（`O_NOFOLLOW` + 作用域/密钥校验），保证跨轮发给模型的工具回放字节完全一致，且与遗忘/删除/恢复/7 天 GC 联动。

@@ -7,7 +7,7 @@ import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { EgressBlockedError } from "../src/kernel/gateway.ts";
 import { handleApiRequest, type ApiRouterDeps } from "../src/agent/server/routes.ts";
 import { buildConversationItems, collectDynamicTurnContext, sameProjection } from "../src/agent/core/context_builder.ts";
-import { writeToolReplay } from "../src/agent/core/tool_replay_store.ts";
+import { writeToolReplay } from "../src/agent/replay/tool_replay_store.ts";
 import { chatOptions } from "../src/agent/core/chat_controls.ts";
 import type { ModelProjection, ModelStreamRequest } from "../src/types.ts";
 

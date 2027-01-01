@@ -212,8 +212,8 @@ describe("Audit 78d7ebc hardcoded-rules & NL shortcuts regressions (A / B / C1 /
     try {
       const main = app.db.getOrCreatePrimaryBotSession().id;
       const w1 = app.db.createSession({ kind: "work", title: "整理周报", channel: "work", parentSessionId: main }).id;
-      const w2 = app.db.createSession({ kind: "work", title: "预订会议室", channel: "work", parentSessionId: main }).id;
-      const w3 = app.db.createSession({ kind: "work", title: "校对稿件", channel: "work", parentSessionId: main }).id;
+      app.db.createSession({ kind: "work", title: "预订会议室", channel: "work", parentSessionId: main });
+      app.db.createSession({ kind: "work", title: "校对稿件", channel: "work", parentSessionId: main });
 
       // Case 1: Mixed status (w1 completed, w2/w3 active) -> LLM shows 1..3 -> "第二个取消" MUST NOT cancel w3!
       app.db.updateSessionStatus(w1, "completed");

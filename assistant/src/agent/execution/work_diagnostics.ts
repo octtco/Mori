@@ -4,7 +4,6 @@ import path from "node:path";
 import { redactSecretString } from "../observability/redaction.ts";
 import { isWorkActionKind } from "./work_notice.ts";
 import type { DiagnosticInput, WorkDiagnostic } from "../contracts/execution.ts";
-export type { DiagnosticInput, WorkDiagnostic } from "../contracts/execution.ts";
 
 const workIdPattern = /^[a-zA-Z0-9_-]{1,80}$/;
 const diagnosticIdPattern = /^[a-f0-9]{32}$/;

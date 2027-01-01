@@ -33,17 +33,11 @@ import {
 } from "./evolution_tool.ts";
 
 export { type SelfEvolutionVerifyResult, buildSanitizedVerifyEnv } from "./evolution_git.ts";
+export { validateEvolutionPatchPaths } from "./evolution_path_fence.ts";
 export {
-  type PathFenceViolationCode, type PathFenceViolation, type PathFenceResult, validateEvolutionPatchPaths,
-} from "./evolution_path_fence.ts";
-export {
-  SELF_EVOLUTION_STATUSES, type SelfEvolutionStatus, SELF_EVOLUTION_APPLY_BLOCK_CODES,
-  type SelfEvolutionApplyBlockCode, type SelfEvolutionApplyBlock, type SelfEvolutionAttentionCode,
-  SELF_EVOLUTION_CATEGORIES, type SelfEvolutionCategory, isSelfEvolutionStatus, isSelfEvolutionCategory,
-  type SelfEvolutionVerifySummary, type SelfEvolutionCrossReview, DIFF_LIMITS, type DiffBudget,
-  type SelfEvolutionProposal, type CreateSelfEvolutionProposalInput,
+  type SelfEvolutionCategory, isSelfEvolutionStatus, isSelfEvolutionCategory, DIFF_LIMITS,
+  type DiffBudget, type SelfEvolutionProposal,
 } from "./evolution_contracts.ts";
-export type { DirectEvolutionRunToolInput, DirectEvolutionStartResult } from "./evolution_tool.ts";
 
 export const SELF_EVOLUTION_STATE_KEY = "self_evolution_proposals_v1";
 export const SELF_EVOLUTION_APPROVAL_KIND = "self_evolution_merge";

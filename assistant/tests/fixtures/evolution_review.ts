@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../src/kernel/db.ts";
 import type { SelfEvolutionProposal } from "../../src/agent/orchestration/self_evolution_service.ts";
-import type { StructuredReviewFinding } from "../../src/agent/orchestration/evolution_review.ts";
+import type { StructuredReviewFinding } from "../../src/agent/execution/structured_review.ts";
 
 /** Exercise the production provenance checks against actual session and attempt rows. */
 export function completedReview(

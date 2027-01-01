@@ -21,7 +21,7 @@ import { formatLocalTimestamp } from "../model_wire/time.ts";
 import { parseToolArguments, reserveToolCallId } from "../model_wire/tool_calls.ts";
 import { readToolReplay, removeToolReplay } from "../replay/tool_replay_store.ts";
 import { clearedToolOutput, EXCLUDE_CLEAR_TOOLS, type ContextWorkingState } from "./context_contracts.ts";
-export { clearedToolOutput, EXCLUDE_CLEAR_TOOLS } from "./context_contracts.ts";
+export { EXCLUDE_CLEAR_TOOLS } from "./context_contracts.ts";
 
 // --- Image Attachment Storage & Validation ---
 
@@ -1011,13 +1011,6 @@ export function selectContextHistoryWithDiagnostics(
   });
   const excludedMessageCount = Object.values(excludedReasons).reduce((acc, n) => acc + n, 0);
   return { history, excludedMessageCount, excludedReasons };
-}
-
-export function selectContextHistory(
-  all: MessageRecord[], upToMessageId: string, scope: ChannelDataScope, afterIndex: number, maxMessages: number,
-  includeRestricted = false,
-): ContextMessage[] {
-  return selectContextHistoryWithDiagnostics(all, upToMessageId, scope, afterIndex, maxMessages, includeRestricted).history;
 }
 
 export function buildContextManifest(params: {

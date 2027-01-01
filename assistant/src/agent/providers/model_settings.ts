@@ -28,7 +28,7 @@ import {
   type CloudProviderConfig, type CloudProviderInput, type CloudProviderView,
 } from "./cloud_providers.ts";
 
-export { checkPresetId, type CloudProviderConfig, type CloudProviderInput, type CloudProviderView };
+export { checkPresetId, type CloudProviderInput, type CloudProviderView };
 
 export class CloudModelConflict extends Error {}
 export class ModelStorageError extends Error {}

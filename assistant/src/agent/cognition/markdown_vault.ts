@@ -18,10 +18,9 @@ import { sanitizeSegment } from "./vault_identity.ts";
 
 export {
   type VaultDocument, type UpsertWikiPageInput, type TransitionEntityStateInput, type UpsertCandidateInput,
-  type UpsertNoteInput, type UpsertSkillInput, type RevocationTombstone, type UpsertRuleInput,
-  type VaultWriteResult, type CandidateSupportStats, type CandidatePromotionResult, sha256, normalizeCandidateTitle,
-  countIndependentCandidateSupport, normalizeScope, normalizeVisibility, canonicalScopeSignature,
-  canonicalVisibilitySignature, serializeVaultMarkdown, parseVaultMarkdown,
+  type UpsertNoteInput, type UpsertSkillInput, type UpsertRuleInput, type VaultWriteResult,
+  type CandidatePromotionResult, countIndependentCandidateSupport, normalizeScope, normalizeVisibility,
+  serializeVaultMarkdown, parseVaultMarkdown,
 } from "./vault_codec.ts";
 
 const MAX_SNAPSHOTS_PER_ITEM = 5;

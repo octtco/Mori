@@ -8,7 +8,7 @@ import type { TaskExecutor } from "../src/agent/extensions/types.ts";
 import { FileMemory } from "../src/agent/memory/file_memory.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { BackupService, KernelDatabase } from "../src/kernel/db.ts";
-import { IndeterminateSideEffectError, KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
+import { IndeterminateSideEffectError } from "../src/kernel/tool_gateway.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 import type { ModelProvider, PermissionMode } from "../src/types.ts";
 

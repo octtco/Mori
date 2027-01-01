@@ -1,6 +1,6 @@
 import { isEditAcpRequest, SHELL_TOOL_KINDS, SHELL_TOOL_NAMES } from "./acp_action.ts";
 import type { WorkActionKind, WorkNotice } from "../contracts/execution.ts";
-export type { WorkActionKind, WorkNotice } from "../contracts/execution.ts";
+export type { WorkNotice } from "../contracts/execution.ts";
 
 const labels: Record<WorkActionKind, string> = {
   git_commit: "提交代码", git_push: "推送代码", git_commit_push: "提交并推送",

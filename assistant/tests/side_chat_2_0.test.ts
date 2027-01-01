@@ -74,7 +74,7 @@ function fixture() {
 
 function stubLoopback(responseBody = frame) {
   const calls: string[] = [];
-  const spy = spyOn(http, "request").mockImplementation(((options: http.RequestOptions, cb: (res: Readable) => void) => {
+  const spy = spyOn(http, "request").mockImplementation(((_options: http.RequestOptions, cb: (res: Readable) => void) => {
     const req = new PassThrough();
     let data = "";
     req.on("data", b => { data += b.toString(); });

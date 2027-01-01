@@ -74,7 +74,7 @@ function fixture(fetchImpl: ImageFetch = success, transcode?: (source: string, o
 // Stub the existing loopback-only 9B transport without binding any ports.
 function model(chunks = ["星：你好[", "[IMG: " + scene, " | style=night]]"]) {
   const calls: string[] = [];
-  const spy = spyOn(http, "request").mockImplementation(((options: http.RequestOptions, cb: (res: Readable) => void) => {
+  const spy = spyOn(http, "request").mockImplementation(((_options: http.RequestOptions, cb: (res: Readable) => void) => {
     const req = new PassThrough();
     let data = "";
     req.on("data", b => { data += b.toString(); });

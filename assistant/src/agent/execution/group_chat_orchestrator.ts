@@ -13,7 +13,6 @@ import type { GroupRuntimePort, Scene, SendMessageInput } from "../core/turn_con
 import { newTraceId } from "../observability/trace_context.ts";
 import { checkBinding, referencedPersonas, streamBoundModel } from "./side_chat_model.ts";
 
-export type { BatonResult, Scene } from "../core/turn_contracts.ts";
 export type Projection = ModelInputMessage & { sourceMessageIds: string[] };
 export class RelayConflict extends Error {}
 

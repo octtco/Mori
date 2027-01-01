@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import { createLocalPaths, scrubLocal, type LocalFsReadOptions } from "./local_paths.ts";
-export { isSensitiveLocalPath, type LocalFsReadOptions } from "./local_paths.ts";
+export { isSensitiveLocalPath } from "./local_paths.ts";
 
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_READ_MAX_LINES = 250;

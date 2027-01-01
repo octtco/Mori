@@ -7,16 +7,12 @@ import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts
 import { DEFAULT_BOT_ID, type IdentityRevisionRecord, type SessionKind } from "../../types.ts";
 import type { MemoryModule } from "../extensions/types.ts";
 import {
-  BROWSER_HANDOFF_RULE,
   COMPANION_GROUNDING_PROTOCOL,
-  INVARIABLE_EXECUTION_PROTOCOL,
   NEUTRAL_WORK_SESSION_INSTRUCTIONS,
 } from "./kernel_prompt.ts";
 
 export {
-  BROWSER_HANDOFF_RULE,
   COMPANION_GROUNDING_PROTOCOL,
-  INVARIABLE_EXECUTION_PROTOCOL,
   NEUTRAL_WORK_SESSION_INSTRUCTIONS,
 };
 

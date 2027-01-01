@@ -37,7 +37,7 @@ import { createRuntimeInspectTools } from "../src/agent/tools/runtime_inspect.ts
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "../src/kernel/gateway.ts";
-import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { bootstrapAssistant, loadConfig, type BootstrappedAssistant, type BootstrapOverrides } from "../src/main.ts";
 import type { ContextManifest, ModelProvider, ModelProviderRequest, ModelStreamChunk, TraceRootKind } from "../src/types.ts";
 

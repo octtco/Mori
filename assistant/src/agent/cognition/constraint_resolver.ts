@@ -21,11 +21,6 @@ export interface ConstraintSnapshot {
   temporaryOverrides?: readonly TemporaryConstraintOverride[];
 }
 
-export interface ResolvedRuleEntry {
-  rule: CognitiveIndexRecord;
-  decision: "applied" | "candidate";
-}
-
 export interface SuppressedRuleEntry {
   rule: CognitiveIndexRecord;
   reason: "temporary_override" | "dominated_by_more_specific_scope" | "overridden_by_side_chat";

@@ -9,7 +9,7 @@ import type { TraceStore } from "../observability/trace_store.ts";
 import { newSpanId } from "../observability/trace_context.ts";
 import { BindingError, LiveSlotDescriptorRegistry } from "../providers/slot_registry.ts";
 
-export { BindingError, LiveSlotDescriptorRegistry };
+export { LiveSlotDescriptorRegistry };
 
 type Local = Extract<SideChatModelBinding, { kind: "local_preset" }>;
 

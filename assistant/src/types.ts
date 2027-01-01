@@ -84,9 +84,6 @@ export interface RailUserPrefRecord {
   updatedAt: string;
 }
 
-export type ObjectRefPlaceholder = ObjectRegistryRecord;
-export type RailUserPrefPlaceholder = RailUserPrefRecord;
-
 /**
  * Reserved Phase 3 Soft Topic reranking & diversity contract (V1.3 §3.3).
  * Phase 1 runs No-Topic baseline; Phase 3 plugs in soft TopicCluster with betaMax <= 0.20 + global diversity slots.
@@ -370,51 +367,9 @@ export interface AcpRosterEntry {
   stats: AcpEmpiricalStats;
 }
 
-export interface AcpCapabilityRosterSnapshot {
-  generatedAt: string;
-  defaultNodeId: string;
-  defaultAgentId: string;
-  codingExecutor: "internal" | "acp";
-  entries: AcpRosterEntry[];
-  readyCount: number;
-  needsResearchAgents: string[];
-  nodes?: DeviceNodeCapability[];
-}
-
 // --- Phase 2A: Offline Dreaming, Work Distillation & Self-Evolution Contracts ---
 
 export type DreamTailNoticeSource = "dreaming" | "memory" | "evolution";
-
-export interface DreamTailNoticeInput {
-  id?: string;
-  source: DreamTailNoticeSource;
-  text: string;
-  createdAt?: string;
-}
-
-export type DreamProposalCategory = "memory_or_prompt" | "agent_code_fix" | "acp_routing";
-
-export type WorkDistillationErrorCode =
-  | "INVALID_INPUT"
-  | "NOT_FOUND"
-  | "A06_VISIBILITY_DENIED"
-  | "V05_RESTRICTED_DENIED"
-  | "PUBLIC_ONLY_DENIED";
-
-export type SelfEvolutionStatus =
-  | "draft"
-  | "implementing"
-  | "verifying"
-  | "reviewing"
-  | "awaiting_approval"
-  | "merging"
-  | "applied"
-  | "rolled_back"
-  | "rollback_failed"
-  | "rejected"
-  | "failed";
-
-export type SelfEvolutionCategory = "agent_code_fix" | "acp_routing" | "memory_or_prompt";
 
 export interface CognitiveVisibility {
   kind: "global" | "project" | "side_chat";
@@ -847,43 +802,6 @@ export type TraceRootKind =
   | "self_evolution"
   | "card_action"
   | "side_distill";
-
-export type TraceSpanKind =
-  | "turn"
-  | "model"
-  | "provider_retry"
-  | "context_manifest"
-  | "tool"
-  | "tool_policy"
-  | "approval"
-  | "approval_created"
-  | "approval_resolved"
-  | "work_attempt"
-  | "work_handoff"
-  | "acp_execute"
-  | "acp_tool"
-  | "acp_orphan_recovered"
-  | "acp_late_archived"
-  | "learning_packet"
-  | "learning_proposal"
-  | "vault_mutation"
-  | "notification"
-  | "routine"
-  | "dreaming"
-  | "dreaming_collect"
-  | "dreaming_synthesis"
-  | "dreaming_proposals"
-  | "self_evolution"
-  | "evolution_phase"
-  | "card_action"
-  | "card_values"
-  | "card_freeze"
-  | "side_distill"
-  | "client_diagnostic"
-  | "carrier_reconcile"
-  | "orphan_reconciled"
-  | "steer"
-  | (string & {});
 
 export type TraceLinkRelation =
   | "learning_derived_from"

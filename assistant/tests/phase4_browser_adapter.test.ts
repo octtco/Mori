@@ -322,7 +322,7 @@ const sessionKey = "test-session";
 const navigate = { action: "navigate", sessionKey, url: page.url } as const;
 describe("Ego Lite script contract", () => {
   test("no accidental spaces, strict labels, user delegation, explicit takeover/adoption, protected spaces and close", async () => {
-    const { adapter, state, calls, inputs, p2 } = fakeEgo();
+    const { adapter, state, calls, inputs } = fakeEgo();
     const handOff = () => adapter.handOff({ sessionKey, reason: "人工验证" });
     const resume = () => adapter.act({ sessionKey, action: "resume" });
     const close = () => adapter.read({ sessionKey, action: "close", keepPages: ["p2"] });

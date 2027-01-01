@@ -12,11 +12,8 @@ import {
   computeAtomicTurnToolGroups, collectMessageDataClasses, isMessageRestricted, formatWorkingStateBlock,
 } from "./segmented_context_helpers.ts";
 
-export type { ContextWorkingState, ContextWorkingStatePatch, ContextWorkingTodo } from "./context_contracts.ts";
-export {
-  type ContextCompressionBlock, type SegmentedContextErrorCode, SegmentedContextError, formatMessageRef,
-  formatBlockId, formatWorkingStateBlock,
-} from "./segmented_context_helpers.ts";
+export type { ContextWorkingStatePatch } from "./context_contracts.ts";
+export { SegmentedContextError, formatWorkingStateBlock } from "./segmented_context_helpers.ts";
 
 // --- Constants & Limits ---
 

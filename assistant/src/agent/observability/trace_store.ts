@@ -32,12 +32,7 @@ import {
 import { addHoursIso } from "./trace_retention.ts";
 
 export { cleanupExpiredToolReplays } from "../replay/tool_replay_store.ts";
-export type {
-  DebugWireCaptureMode, TraceStoreOptions, TraceHealthSnapshot, StartTraceRunParams, RecordSpanParams,
-  FinishSpanParams, LinkTraceParams, PutBlobParams, TraceTombstoneRecord, TraceForgetReport,
-  TraceRestoreReconcileReport, TraceGcReport, ClientDiagnosticInput, OrphanRunningReconcileReport,
-  ToolSpillCleanupReport,
-} from "./trace_schema.ts";
+export type { DebugWireCaptureMode, TraceHealthSnapshot } from "./trace_schema.ts";
 export { cleanupExpiredToolSpills } from "./trace_retention.ts";
 
 type QueuedOp =

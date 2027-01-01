@@ -23,7 +23,7 @@ import {
   clearAcpProbeCache,
   probeAgentAsync,
   probeAgentsAsync,
-} from "../src/agent/orchestration/executors/acp_registry.ts";
+} from "../src/agent/policy/acp_registry.ts";
 import { WorkExecutorRouter } from "../src/agent/orchestration/executors/executor_router.ts";
 import { RemoteNodeExecutor } from "../src/agent/orchestration/executors/remote_node_executor.ts";
 import { RecoveryWatchdog } from "../src/agent/orchestration/recovery_watchdog.ts";

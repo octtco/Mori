@@ -11,7 +11,7 @@ import { AcpCapabilityStore } from "../src/agent/orchestration/acp_capability_st
 import { AcpExecutor, type AcpTaskExecutionResult } from "../src/agent/orchestration/executors/acp_executor.ts";
 import {
   ALL_ACP_AGENT_IDS, buildAcpLaunchSpec, createDefaultAcpAgentProfile, listAcpAgentPresets, probeAcpAgentStatus, resolveAcpBinary,
-} from "../src/agent/orchestration/executors/acp_registry.ts";
+} from "../src/agent/policy/acp_registry.ts";
 import { WorkExecutorRouter } from "../src/agent/orchestration/executors/executor_router.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";

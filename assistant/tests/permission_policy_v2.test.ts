@@ -7,7 +7,6 @@ import {
   isHardRedLineAllowPattern,
   isPathInsideBaseDir,
   matchPermissionPattern,
-  PermissionPolicyManager,
 } from "../src/agent/core/permission_policy.ts";
 import {
   classifyAcpShellRisk,

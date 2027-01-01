@@ -55,11 +55,10 @@ import {
   canonicalizePathForCompare, normalizeAcpDiffPath, buildWorktreeHandoffMetadataAsync,
 } from "./acp_worktree.ts";
 
-export type { AcpExecutionMode, AcpEffortLevel, ResolvedAcpAgentConfig } from "../../contracts/acp.ts";
 export { extractAcpPermissionCommand } from "../../execution/acp_action.ts";
 export { classifyAcpShellRisk, isHighConfidenceSecretFilePath } from "../../execution/execution_boundary.ts";
 export { redactAcpPreviewText } from "./acp_tool_mapper.ts";
-export { type AcpWorktreeHandoffMetadata, normalizeAcpDiffPath } from "./acp_worktree.ts";
+export { normalizeAcpDiffPath } from "./acp_worktree.ts";
 
 export interface AcpPermissionBridge {
   ledger: SideEffectLedger;

@@ -12,7 +12,7 @@ import {
   formatStructuredReviewPromptContract,
   parseStrictReviewReport,
   type StructuredReviewFinding,
-} from "../src/agent/orchestration/evolution_review.ts";
+} from "../src/agent/execution/structured_review.ts";
 import { createSelfEvolutionTool, SelfEvolutionService } from "../src/agent/orchestration/self_evolution_service.ts";
 import type { DreamReport } from "../src/agent/orchestration/dreaming_service.ts";
 import { TraceStore } from "../src/agent/observability/trace_store.ts";

@@ -6,8 +6,6 @@ import { buildTraceCarrier } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import { buildWorkNotice, sanitizePauseSummary } from "./work_notice.ts";
 import type { DeliveryItem, WorkDeliveryIntent, WorkTaskSpec } from "./work_contracts.ts";
-export type { DeliveryItem, WorkDeliveryIntent } from "./work_contracts.ts";
-export { parseDeliveryIntent } from "./work_spec_parser.ts";
 
 export function isPending(intent?: WorkDeliveryIntent | null): intent is WorkDeliveryIntent & { state: "pending" | "claimed" } {
   return intent?.state === "pending" || intent?.state === "claimed";

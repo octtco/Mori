@@ -37,15 +37,9 @@ import {
   renderReportMarkdown,
 } from "./dreaming_report.ts";
 
-export type {
-  DreamDecisionPointCandidate, DreamEvolutionProposalDraft, DreamPainPointClassification, DreamProposalCategory,
-  DreamTracePainPoint, DreamUxFrictionEpisode, DreamUxFrictionSignalKind, DreamUxReflectionFinding, DreamUxReflectionResult,
-};
+export type { DreamEvolutionProposalDraft, DreamUxFrictionEpisode };
 export { type DreamGitDiffSummary, classifyTracePainPoint } from "./dreaming_diagnostics.ts";
-export type {
-  DreamPromotedPreference, DreamAcpResearchItem, DreamAcpLowPassItem, DreamFeedbackSignal, DreamReportSummary,
-  DreamReport,
-} from "./dreaming_report.ts";
+export type { DreamReport } from "./dreaming_report.ts";
 
 export interface DreamingServiceDeps {
   dataDir: string;

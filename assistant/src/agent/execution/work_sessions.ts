@@ -40,13 +40,10 @@ import {
   MAX_HANDOFF_DIFF_CHARS, normalizeWorkNodeId, parseTaskSpec, sanitizeHandoffExcerpt, sanitizeScopePaths,
 } from "./work_spec_parser.ts";
 
-export {
-  VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, WorkControlConflictError, type ArtifactRecord,
-  type WorkExecutorChoice, type WorkLiveProgress, type WorkScopeViolation, type WorkTaskSpec,
-} from "./work_contracts.ts";
+export { WorkControlConflictError, type ArtifactRecord, type WorkLiveProgress } from "./work_contracts.ts";
 export {
   authoritativeChanges, evaluateFileScopeGuard, extractCanonicalChangedPaths, extractScopeConstraintsFromGoal,
-  formatCrossWorkerHandoffBlock, parseTaskSpec,
+  formatCrossWorkerHandoffBlock,
 } from "./work_spec_parser.ts";
 
 const ACP_AGENT_EXECUTOR_CHOICES = new Set<string>(["agy", "claude_code", "codex", "opencode", "pi", "custom"]);

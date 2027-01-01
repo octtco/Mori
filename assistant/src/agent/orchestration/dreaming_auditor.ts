@@ -23,12 +23,8 @@ import type {
   DreamAuditor, DreamingAuditDecisionPointCandidate, DreamingAuditResult, DreamingAuditRunInput,
   DreamEvolutionProposalDraft,
   DreamProposalCategory,
-  DreamTracePainPoint,
-  DreamUxFrictionEpisode,
   DreamUxReflectionFinding,
 } from "./dreaming_contracts.ts";
-
-export type { DreamingAuditDecisionPointCandidate, DreamingAuditResult, DreamingAuditRunInput };
 
 export interface DreamingAuditAgentDeps {
   dataDir: string;
@@ -340,7 +336,6 @@ function detectSiblingClientRepo(repoRoot: string | undefined): string | null {
 }
 
 export class DreamingAuditAgent implements DreamAuditor {
-  private readonly dataDir: string;
   private readonly db: KernelDatabase;
   private readonly gateway?: KernelGateway;
   private readonly traceQueries?: TraceQueryService;
@@ -354,7 +349,8 @@ export class DreamingAuditAgent implements DreamAuditor {
   private readonly maxOutputTokens: number;
 
   constructor(deps: DreamingAuditAgentDeps) {
-    this.dataDir = path.resolve(deps.dataDir);
+    // Preserve the constructor's path validation without retaining the resolved directory.
+    path.resolve(deps.dataDir);
     this.db = deps.db;
     this.gateway = deps.gateway;
     this.traceQueries = deps.traceQueries;

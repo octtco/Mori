@@ -4,7 +4,6 @@ import type { TaskExecutionRequest } from "../extensions/types.ts";
 import type { ResolvedAcpAgentConfig } from "../contracts/acp.ts";
 import type { ExecutionModeIntent, ExecutionSource } from "../contracts/execution.ts";
 import { getAcpAgentPreset } from "../policy/acp_registry.ts";
-export type { ExecutionSource } from "../contracts/execution.ts";
 
 export interface ResolvedExecutionPolicy {
   source: ExecutionSource;
