@@ -38,7 +38,12 @@ export interface Edge {
 export const location = ({ from, line, to }: Edge) => `${from}:${line} -> ${to}`;
 
 export function dependencyGraphs(srcDir: string) {
-  const files = new Set(Array.from(new Bun.Glob("**/*.ts").scanSync({ cwd: srcDir, dot: true })).sort());
+  const entries = new Bun.Glob("**/*").scanSync({ cwd: srcDir, dot: true, onlyFiles: true });
+  const sourceFiles = [...entries].filter(file => {
+    const name = path.basename(file);
+    return name !== ".DS_Store" && !name.startsWith("._");
+  }).sort();
+  const files = new Set(sourceFiles.filter(file => file.endsWith(".ts")));
   const full: Edge[] = [];
   const runtime: Edge[] = [];
   const topLevel: Edge[] = [];
@@ -93,7 +98,7 @@ export function dependencyGraphs(srcDir: string) {
     }
     visit(file);
   }
-  return { files, full, topLevel, runtime, external };
+  return { sourceFiles, files, full, topLevel, runtime, external };
 }
 
 export interface Cycle {

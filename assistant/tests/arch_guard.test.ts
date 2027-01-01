@@ -168,8 +168,23 @@ describe("Dependency graph", () => {
   });
 
   test("every source file has an architecture module owner", () => {
-    const files = [...new Bun.Glob("**/*").scanSync({ cwd: srcDir, dot: true, onlyFiles: true })];
-    expect(files.filter(file => !owner(file))).toEqual([]);
+    expect(graph.sourceFiles.filter(file => !owner(file))).toEqual([]);
+  });
+
+  test("ownership scan skips Finder metadata but keeps hidden and non-TS sources", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-ownership-"));
+    try {
+      fs.mkdirSync(path.join(dir, "agent"));
+      const unowned = ["agent/.hidden.ts", "agent/extra.js", "agent/extra.ts", "script.py"];
+      for (const file of ["agent/.DS_Store", "agent/._extra.ts", ...unowned]) {
+        fs.writeFileSync(path.join(dir, file), "");
+      }
+      const fixture = dependencyGraphs(dir);
+      expect(fixture.sourceFiles.filter(file => !owner(file))).toEqual(unowned);
+      expect([...fixture.files]).toEqual(["agent/.hidden.ts", "agent/extra.ts"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("module dependencies obey the layered DAG", () => {
