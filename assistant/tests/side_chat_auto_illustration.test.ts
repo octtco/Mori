@@ -472,9 +472,63 @@ describe("local image boundaries", () => {
     const jiangLiPlan = planImage(
       JSON.stringify({ people_count: 1, framing: "medium", clothing: "white satin mini dress", action: "holding champagne", expression: "smirk", background: "hallway" }),
       "江梨端着香槟", "auto",
-      { expectedSolo: true, speakerAppearance: "成年娇小丰满甜辣千金，半扎香槟金长卷发配黑丝带、锐利绯红猫眼，娇小身型配饱满巨乳细腰肉感大腿" },
+      { expectedSolo: true, speakerAppearance: "成年娇小丰满甜辣千金，半扎香槟金长卷发配黑丝带、锐利绯红猫眼，娇小身型配极饱满爆乳细腰与丰腴肉感大腿" },
     );
-    expect(jiangLiPlan.tags).toContain("blonde hair, long hair, wavy hair, glossy wavy hair draped over one shoulder, half updo, red eyes");
+    expect(jiangLiPlan.tags).toContain("blonde hair, long hair, wavy hair, glossy wavy hair draped over one shoulder, half updo, red eyes, black ribbon, large breasts, busty, deep cleavage, voluptuous hourglass, narrow waist, curvy hips, thick thighs, plump thighs");
+
+    // 2-person group Shuraba: automatic 2-zone split, height-contrast Y-offset, outfit de-bleed, and eye-line guard
+    const shurabaPlan = planDirectorImage(
+      JSON.stringify({
+        should_draw: true,
+        scene_zh: "深夜门缝推开，江瑶冷眼看着门后惊慌的江梨",
+        style: "night",
+        people_count: 2,
+        framing: "landscape",
+        male_presence: "none",
+        clothing: "black velvet dress, white lace mini dress",
+        action: "pushing half-open wooden door, confronting across doorway",
+        expression: "cold glare, startled gasping, looking at viewer",
+        background: "dimly lit luxury apartment hallway, warm lamp light",
+      }),
+      "深夜推开门撞破江梨站在门后整理裙摆，江瑶居高临下冷笑审视", "auto",
+      {
+        expectedSolo: false,
+        mode: "group_chat",
+        speakerName: "江梨",
+        speakerAppearance: "成年娇小丰满甜辣千金，半扎香槟金长卷发配黑丝带、锐利绯红猫眼，娇小身型配极饱满爆乳细腰与丰腴肉感大腿，白色露背丝绸蕾丝束腰短裙配黑蕾丝吊带过膝袜与黑细带高跟",
+        otherPersonas: [
+          { name: "江瑶", appearance: "成年冻龄成熟高挑御姐，偏分及腰乌黑长卷发带暗紫挑光、狭长暗紫眼，巨乳细腰超长腿，黑丝绒蕾丝高叉长裙与黑细带高跟最适合她" },
+        ],
+      },
+    );
+    expect(shurabaPlan).toMatchObject({ shouldDraw: true, width: 1280, height: 832, scale: 1.35, maturePortrait: true, avoidViewerGaze: true });
+    if (shurabaPlan.shouldDraw) {
+      expect(shurabaPlan.regionSpecs).toHaveLength(2);
+      // Tall persona (江瑶) auto-placed on left at y=0, petite persona (江梨) shifted down on right at y=144
+      expect(shurabaPlan.regionSpecs[0]).toMatchObject({ x: 0, y: 0, width: 688, height: 832, strength: 0.85 });
+      expect(shurabaPlan.regionSpecs[1]).toMatchObject({ x: 592, y: 144, width: 688, height: 688, strength: 0.85 });
+      expect(shurabaPlan.regionSpecs[0]!.prompt).toContain("(black hair:1.15)");
+      expect(shurabaPlan.regionSpecs[0]!.prompt).toContain("(purple eyes:1.25)");
+      expect(shurabaPlan.regionSpecs[0]!.prompt).toContain("(black velvet high-slit dress:1.15)");
+      expect(shurabaPlan.regionSpecs[0]!.prompt).toContain("looking right");
+      expect(shurabaPlan.regionSpecs[1]!.prompt).toContain("(blonde hair:1.15)");
+      expect(shurabaPlan.regionSpecs[1]!.prompt).toContain("(red eyes:1.25)");
+      expect(shurabaPlan.regionSpecs[1]!.prompt).toContain("(large breasts:1.12)");
+      expect(shurabaPlan.regionSpecs[1]!.prompt).toContain("(white satin lace corset mini dress:1.2)");
+      expect(shurabaPlan.regionSpecs[1]!.prompt).toContain("looking left");
+      expect(shurabaPlan.tags).toContain("2girls");
+      expect(shurabaPlan.tags).toContain("height difference");
+      expect(shurabaPlan.tags).not.toContain("looking at viewer");
+      expect(shurabaPlan.tags).not.toContain("black velvet dress");
+      const shurabaGraph = buildImageWorkflow(shurabaPlan, 9941);
+      expect(shurabaGraph["100"]?.inputs).toMatchObject({ x: 0, y: 0, width: 1280, height: 832, strength: 0.62 });
+      expect(shurabaGraph["102"]?.inputs).toMatchObject({ x: 0, y: 0, width: 688, height: 832, strength: 0.85 });
+      expect(shurabaGraph["105"]?.inputs).toMatchObject({ x: 592, y: 144, width: 688, height: 688, strength: 0.85 });
+      expect(shurabaGraph["32"]?.inputs).toMatchObject({ denoise: 0.33 });
+      expect(shurabaGraph["21"]?.inputs).toMatchObject({ denoise: 0.28 });
+      expect(String(shurabaGraph["7"]!.inputs.text)).toContain("looking at viewer, eye contact with viewer");
+      expect(String(shurabaGraph["7"]!.inputs.text)).toContain("1girl, solo, 3girls, crowd");
+    }
   });
 });
 
@@ -657,9 +711,10 @@ describe("local_only image pipeline", () => {
     expect(llm[0]).toContain("仅输出文本，不调用工具。");
     expect(llm[0]).not.toMatch(/酒红|琥珀/);
     expect(JSON.parse(llm[0]!)).toMatchObject({
-      temperature: 0.92, top_p: 0.95, min_p: 0.06, presence_penalty: 0.55, presence_context_size: 900,
-      xtc_probability: 0.25, xtc_threshold: 0.15,
+      temperature: 0.80, top_p: 0.90, min_p: 0.05,
     });
+    expect(JSON.parse(llm[0]!).presence_penalty).toBeUndefined();
+    expect(JSON.parse(llm[0]!).xtc_probability).toBeUndefined();
     const msg = app.db.insertMessage({ sessionId, role: "assistant", content: dialogue, status: "committed" });
     expect((await api(`/api/side-chats/${sessionId}/messages/${msg.id}/illustrate`, {})).status).toBe(202);
     await app.localImageService.whenIdle();

@@ -49,20 +49,29 @@ export function checkBinding(db: KernelDatabase, gateway: KernelGateway, session
   }
 }
 
-function localRpSamplingDefaults(binding: Local, cacheLane?: string): Record<string, unknown> | null {
+function estimateHistoryTokens(messages: ModelStreamRequest["messages"]): number {
+  let chars = 0;
+  for (const m of messages) chars += m.content.length;
+  return Math.ceil(chars * 0.8);
+}
+
+function localRpSamplingDefaults(
+  binding: Local,
+  messages: ModelStreamRequest["messages"],
+  cacheLane?: string,
+): Record<string, unknown> | null {
   if (!cacheLane || !/^(?:chat|group):/.test(cacheLane) || /:(?:director|alcor)$/.test(cacheLane)) return null;
+  const hasPriorAssistant = messages.some(m => m.role === "assistant");
+  const historyCtx = hasPriorAssistant ? Math.min(720, Math.max(64, estimateHistoryTokens(messages))) : 0;
   if (binding.runtime === "mlx" || (binding.runtime === "openai_compatible" && /(?:mlx|mxfp)/i.test(binding.model))) {
     return {
-      temperature: 0.92,
-      top_p: 0.95,
-      min_p: 0.06,
-      presence_penalty: 0.55,
-      presence_context_size: 900,
-      xtc_probability: 0.25,
-      xtc_threshold: 0.15,
+      temperature: 0.80,
+      top_p: 0.90,
+      min_p: 0.05,
+      ...(historyCtx > 0 ? { presence_penalty: 0.42, presence_context_size: historyCtx } : {}),
     };
   }
-  return { temperature: 0.92, top_p: 0.95, presence_penalty: 0.55 };
+  return { temperature: 0.80, top_p: 0.90, ...(hasPriorAssistant ? { presence_penalty: 0.42 } : {}) };
 }
 
 /** Pure loopback local inference without turn_traces / TraceStore writes (reused by foreground turns and private background distillation). */
@@ -80,7 +89,7 @@ export async function* streamLocalPresetInference(
   if (detectInlineSecretPattern([req.instructions, ...req.messages.map(m => m.content)])) {
     throw new EgressBlockedError("Credentials blocked before local model inference.", "secret");
   }
-  const sampling = localRpSamplingDefaults(binding, req.cacheLane);
+  const sampling = localRpSamplingDefaults(binding, req.messages, req.cacheLane);
   const fetchImpl = (sampling
     ? (input: string | URL | Request, init?: RequestInit) => {
         if (typeof init?.body === "string") {

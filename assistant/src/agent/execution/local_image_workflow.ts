@@ -196,9 +196,26 @@ function inferCount(source: string, fallback: number) {
 
 const subjectCount = /\b(?:[1-9]\d*\s*(?:girls?|boys?|people|persons?|women|men)|multiple\s+(?:girls|boys|people)|couple|duo|group)\b/i;
 
+interface PersonaAppearanceRef {
+  name: string;
+  appearance?: string;
+}
+
+export interface RegionSpec {
+  prompt: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  strength: number;
+}
+
 interface PlanOptions {
   expectedSolo?: boolean;
+  mode?: "chat_only" | "group_chat";
+  speakerName?: string;
   speakerAppearance?: string;
+  otherPersonas?: PersonaAppearanceRef[];
   userMessage?: string;
   sourceText?: string;
   previousScene?: string;
@@ -288,17 +305,57 @@ function buildLockedAppearanceTags(appearance: string, maturePortrait: boolean):
   if (maturePortrait && /(?:狭长|锐利|妩媚)/.test(appearance)) add("narrow alluring eyes", "long dark eyelashes");
   if (/(?:金丝.*眼镜|半框眼镜|细框眼镜|眼镜)/.test(appearance)) add("glasses", "semi-rimless eyewear");
   if (/眼下小?痣|泪痣/.test(appearance)) add("mole under eye");
+  if (/黑丝带/.test(appearance)) add("black ribbon");
+  if (/翡翠耳钉/.test(appearance)) add("emerald earrings");
   if (/红山茶花发夹/.test(appearance)) add("red camellia hairclip");
   if (/珍珠发夹/.test(appearance)) add("pearl hairclip");
-  if (/巨乳|丰满|爆乳/.test(appearance)) add("large breasts");
-  else if (/小荷才露尖尖角|小巧微隆|小巧精致微隆/.test(appearance)) add("small breasts");
+  if (/极饱满|爆乳/.test(appearance)) add("large breasts", "busty", "deep cleavage", "voluptuous hourglass");
+  else if (/巨乳|丰满/.test(appearance)) add("large breasts");
+  else if (/小荷才露尖尖角|小巧微隆|小巧精致微隆/.test(appearance)) add("small breasts", "slender");
   else if (/平胸/.test(appearance)) add("flat chest");
   if (/马甲线/.test(appearance)) add("toned midriff");
   if (/细腰|纤腰/.test(appearance)) add("narrow waist");
-  if (/细长腿|超长腿|长腿/.test(appearance)) add("long slender legs");
+  if (/肉感大腿|丰腴大腿|软嫩肉感大腿|丰腴肉感大腿/.test(appearance)) add("curvy hips", "thick thighs", "plump thighs");
+  else if (/细长腿|超长腿|长腿/.test(appearance)) add("long slender legs");
   if (/高挑/.test(appearance)) add("tall", "slender");
   return tags;
 }
+
+const customOutfitOverrideRe = /(?:全裸|赤裸|脱光|一丝不挂|睡袍|睡衣|睡裙|浴袍|泳衣|比基尼|换上|只穿|内衣|真空)/;
+const shurabaCueRe = /(?:撞破|撞见|推门|推开门|门缝|门后|偷看|偷拍|对峙|抓现行|背着|躲在|捉奸|修罗场|审视|举着手机)/;
+
+function extractSignatureOutfitTags(appearance: string): string[] {
+  const out: string[] = [];
+  const add = (...items: string[]) => {
+    for (const item of items) if (!out.includes(item)) out.push(item);
+  };
+  if (/黑丝绒.*高叉长裙|黑丝绒蕾丝高叉长裙/.test(appearance)) add("(black velvet high-slit dress:1.15)", "black lace trim");
+  if (/墨绿丝绸高叉长裙/.test(appearance)) add("(deep emerald green silk high-slit dress:1.15)", "plunging v-neck");
+  if (/透视黑花纹蕾丝长袖/.test(appearance)) add("sheer black floral lace sleeves");
+  if (/白色露背丝绸蕾丝束腰短裙/.test(appearance)) add("(white satin lace corset mini dress:1.2)", "pure white bustier");
+  if (/敞开黑皮衣/.test(appearance)) add("open black leather biker jacket");
+  if (/红色挂脖露腰背心/.test(appearance)) add("(crimson red halter crop top:1.2)");
+  if (/链条皮短裤/.test(appearance)) add("black leather shorts");
+  if (/贴身黑无袖高领针织/.test(appearance)) add("fitted black sleeveless turtleneck");
+  if (/滑肩藏蓝西装外套/.test(appearance)) add("draped navy blazer");
+  if (/漆皮紧身包臀短裙/.test(appearance)) add("glossy dark navy pencil miniskirt");
+  if (/露肩米白紧身麻花针织包臀短裙/.test(appearance)) add("(off-shoulder ivory cable knit bodycon mini dress:1.15)");
+  if (/滑肩米白宽松麻花针织开衫/.test(appearance)) add("off-shoulder ivory knit cardigan");
+  if (/白蕾丝吊带/.test(appearance)) add("white lace camisole");
+  if (/酒红百褶短裙/.test(appearance)) add("burgundy pleated mini skirt");
+  if (/黑蕾丝吊带过膝袜/.test(appearance)) add("garter straps", "dark sheer thighhighs");
+  else if (/蕾丝过膝黑丝/.test(appearance)) add("black lace thighhighs");
+  else if (/蕾丝过膝白丝/.test(appearance)) add("white lace thighhighs");
+  else if (/透肉黑丝/.test(appearance)) add("sheer black pantyhose");
+  return out;
+}
+
+const isTallAppearance = (appearance: string) => /(?:高挑|17[0-9]cm)/.test(appearance);
+const isPetiteAppearance = (appearance: string) => /(?:娇小|15[0-9]cm|160cm)/.test(appearance);
+const isMatureAppearance = (appearance: string) =>
+  /(?:成熟|御姐|熟女|人妻)/.test(appearance) && !/(?:少女|萝莉|幼女|小女孩|儿童)/.test(appearance);
+const isAdultAppearance = (appearance: string) =>
+  /成年/.test(appearance) && !/(?:少女|萝莉|幼女|小女孩|儿童)/.test(appearance);
 
 interface ExplicitActRule {
   id: string;
@@ -534,10 +591,12 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   let rawTagCount = 0;
   let faceExpressionTags: string[] = [];
   let lockedFaceTraits: string[] = [];
+  let slotClothingParts: string[] = [];
 
   if (isSlotFormat) {
     let clothingParts = cleanSlotTags(slotClothing, count, sceneZh, 5);
     if (carryNude) clothingParts = clothingParts.filter(t => !phantomClothingWhenNude.test(t));
+    slotClothingParts = clothingParts;
     const actionParts = cleanSlotTags(slotAction, count, sceneZh, 6);
     const rawExprParts = cleanSlotTags(slotExpression, count, sceneZh, 6);
     const backgroundParts = cleanSlotTags(slotBackground, count, sceneZh, 6);
@@ -683,6 +742,113 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   }
   const zones = (count === 3 || count === 4) && Array.isArray(regions) && regions.length === count
     ? regions.map((z: unknown) => typeof z === "string" ? sanitizeTags(z, count, sceneZh) : "") : [];
+  let regionSpecs: RegionSpec[] = [];
+  let resolvedAdultPortrait = adultPortrait;
+  let resolvedMaturePortrait = maturePortrait;
+  let avoidViewerGaze = false;
+
+  const hasMaleCue = /\b(?:1boy|boy|man|men|male|penis)\b/i.test(combinedRawSource);
+  const candidateOther = count === 2 && !isPartialMale && !hasMaleCue && options?.speakerAppearance && options?.otherPersonas?.length
+    ? (options.otherPersonas.find(p => p.appearance && p.name && context.includes(p.name))
+      ?? (options.otherPersonas.length === 1 && options.otherPersonas[0]?.appearance ? options.otherPersonas[0] : undefined))
+    : undefined;
+
+  if (candidateOther?.appearance && options?.speakerAppearance) {
+    const first = { name: options.speakerName ?? "", appearance: options.speakerAppearance };
+    const second = { name: candidateOther.name, appearance: candidateOther.appearance };
+    const firstTall = isTallAppearance(first.appearance);
+    const firstPetite = isPetiteAppearance(first.appearance);
+    const secondTall = isTallAppearance(second.appearance);
+    const secondPetite = isPetiteAppearance(second.appearance);
+    const hasHeightContrast = (firstTall && secondPetite) || (firstPetite && secondTall);
+    const [left, right] = firstPetite && secondTall ? [second, first] : [first, second];
+    const leftTall = isTallAppearance(left.appearance);
+    const leftPetite = isPetiteAppearance(left.appearance);
+    const rightTall = isTallAppearance(right.appearance);
+    const rightPetite = isPetiteAppearance(right.appearance);
+
+    resolvedAdultPortrait = resolvedAdultPortrait || isAdultAppearance(second.appearance);
+    resolvedMaturePortrait = resolvedMaturePortrait || isMatureAppearance(second.appearance);
+
+    const isShuraba = shurabaCueRe.test(context);
+    avoidViewerGaze = isShuraba || !/(?:盯着你|看着你|注视着你|望着你|仰望着你)/.test(context);
+    const useSignatureOutfits = !carryNude && !customOutfitOverrideRe.test(turnText);
+    const leftOutfit = useSignatureOutfits ? extractSignatureOutfitTags(left.appearance) : [];
+    const rightOutfit = useSignatureOutfits ? extractSignatureOutfitTags(right.appearance) : [];
+
+    const regWidth = 1280;
+    const regHeight = 832;
+    const leftW = align(regWidth * 0.5375);
+    const rightX = regWidth - leftW;
+    const petiteY = align(regHeight * 0.175);
+
+    const buildSidePrompt = (side: { name: string; appearance: string }, sidePos: "left" | "right", outfit: string[], tall: boolean, petite: boolean) => {
+      const sideMature = isMatureAppearance(side.appearance);
+      const { hair, eye } = extractAppearanceAnchors(side.appearance);
+      const isUltraBusty = /极饱满|爆乳/.test(side.appearance);
+      const locked = buildLockedAppearanceTags(side.appearance, sideMature).map(tag => {
+        if (eye && tag === eye.tag) return `(${tag}:1.25)`;
+        if (hair && tag === hair.tags[0]) return `(${tag}:1.15)`;
+        if (isUltraBusty && tag === "large breasts") return "(large breasts:1.12)";
+        return tag;
+      });
+      const statureTags = hasHeightContrast
+        ? (tall ? ["tall statuesque woman", "head near top of frame"] : ["noticeably shorter stature", "head noticeably lower", "standing beside taller woman"])
+        : [];
+      const gazeTags = avoidViewerGaze
+        ? (sidePos === "left"
+          ? (hasHeightContrast && tall ? ["looking right", "facing right", "looking down at shorter woman"] : ["looking right", "facing right"])
+          : (hasHeightContrast && petite ? ["looking left", "facing left", "looking up at taller woman"] : ["looking left", "facing left"]))
+        : [];
+      const boostBust = isUltraBusty ? ["voluptuous shortstack figure"] : [];
+      return joinUniqueTags(
+        ["1girl", sidePos === "left" ? "on left side" : "on right side"],
+        statureTags,
+        locked,
+        boostBust,
+        outfit,
+        gazeTags,
+      );
+    };
+
+    regionSpecs = [
+      {
+        prompt: buildSidePrompt(left, "left", leftOutfit, leftTall, leftPetite),
+        x: 0,
+        y: hasHeightContrast && leftPetite ? petiteY : 0,
+        width: leftW,
+        height: hasHeightContrast && leftPetite ? regHeight - petiteY : regHeight,
+        strength: 0.85,
+      },
+      {
+        prompt: buildSidePrompt(right, "right", rightOutfit, rightTall, rightPetite),
+        x: rightX,
+        y: hasHeightContrast && rightPetite ? petiteY : 0,
+        width: leftW,
+        height: hasHeightContrast && rightPetite ? regHeight - petiteY : regHeight,
+        strength: 0.85,
+      },
+    ];
+
+    const dropGlobalClothing = leftOutfit.length > 0 && rightOutfit.length > 0
+      ? new Set(slotClothingParts.map(t => t.toLowerCase()))
+      : new Set<string>();
+    const globalParts = tags.split(", ").filter(tag => {
+      if (!tag || /^(?:solo|alone|1person|2people)$/i.test(tag)) return false;
+      if (avoidViewerGaze && /^looking at viewer$/i.test(tag)) return false;
+      if (dropGlobalClothing.has(tag.toLowerCase())) return false;
+      return true;
+    });
+    const extraGlobal: string[] = [];
+    if (!/\b2girls\b/i.test(globalParts.join(", "))) extraGlobal.push("2girls");
+    if (hasHeightContrast) extraGlobal.push("height difference", "tall woman and shorter woman");
+    if (isShuraba && /(?:推门|门缝|门后|开门|门口)/.test(context) && !/\bdoor\b/i.test(globalParts.join(", "))) {
+      extraGlobal.push("half-open wooden door", "dramatic doorway confrontation");
+    }
+    if (isShuraba) extraGlobal.push("dramatic eye-line tension");
+    tags = joinUniqueTags(extraGlobal, globalParts);
+  }
+
   const text = (sceneZh + " " + tags).toLowerCase().replaceAll("_", " ");
   const style = hint === "auto" ? autoStyle(text, count) : hint;
   const wide = framingNorm === "landscape" || text.includes("wide shot");
@@ -693,14 +859,21 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   const facePrompt = (count <= 1 || isPartialMale) && (lockedFaceTraits.length || faceExpressionTags.length)
     ? joinUniqueTags(["1girl"], lockedFaceTraits, faceExpressionTags, explicitSkinMode ? ["nsfw"] : [])
     : undefined;
-  return { style, tags, rawTagCount, zones: zones.every(Boolean) ? zones : [], count, hadCjkLeakage, explicitSkinMode, maturePortrait, adultPortrait, facePrompt, ...canvas(layoutCount, !offscreenViewer && !povPortrait && !isPartialMale && wide, !offscreenViewer && !povPortrait && !isPartialMale && full) };
+  const baseCanvas = regionSpecs.length === 2
+    ? { width: 1280, height: 832, scale: 1.35 }
+    : canvas(layoutCount, !offscreenViewer && !povPortrait && !isPartialMale && wide, !offscreenViewer && !povPortrait && !isPartialMale && full);
+  const finalZones = regionSpecs.length ? regionSpecs.map(r => r.prompt) : (zones.every(Boolean) ? zones : []);
+  return {
+    style, tags, rawTagCount, zones: finalZones, regionSpecs, avoidViewerGaze, count, hadCjkLeakage,
+    explicitSkinMode, maturePortrait: resolvedMaturePortrait, adultPortrait: resolvedAdultPortrait, facePrompt, ...baseCanvas,
+  };
 }
 
 const align = (n: number) => Math.floor(n / 8) * 8;
 type Node = { class_type: string; inputs: Record<string, unknown> };
 
 export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, seed: number) {
-  const { width, height, scale, style, zones, tags, count, explicitSkinMode, maturePortrait, adultPortrait, facePrompt } = plan;
+  const { width, height, scale, style, zones, regionSpecs, avoidViewerGaze, tags, count, explicitSkinMode, maturePortrait, adultPortrait, facePrompt } = plan;
   const preset = presets[style];
   let loras: [string, number][];
   let suffix: string;
@@ -718,11 +891,20 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     ]);
     if (!loras.some(([name]) => name === light)) loras.splice(loras.length - 1, 0, [light, 0.34]);
     suffix = preset.suffix.includes("s1_dram") ? preset.suffix : preset.suffix + ", s1_dram";
+  } else if (adultPortrait && style !== "wai_raw") {
+    loras = preset.loras.map(([name, strength]) => [
+      name,
+      name === gothic ? Math.min(strength, 0.24) : name === detail ? Math.min(strength, 0.50) : strength,
+    ]);
+    suffix = preset.suffix;
   } else {
     loras = preset.loras;
     suffix = preset.suffix;
   }
-  const negativeText = maturePortrait ? negative + matureNegativeExtra : adultPortrait ? negative + adultNegativeExtra : negative;
+  const hasTwoRegions = Boolean(regionSpecs?.length === 2);
+  let negativeText = maturePortrait ? negative + matureNegativeExtra : adultPortrait ? negative + adultNegativeExtra : negative;
+  if (hasTwoRegions) negativeText += ", 1girl, solo, 3girls, crowd, gigantic breasts, hyper breasts, exaggerated breasts";
+  if (avoidViewerGaze) negativeText += ", looking at viewer, eye contact with viewer";
   const faceBoost = style === "wai_raw" ? "" : (maturePortrait && !explicitSkinMode ? vnMatureFaceBoost : vnDefaultFaceBoost);
   const angleBoost = style !== "wai_raw" && !explicitSkinMode && count <= 1 && !/\b(?:close-up|from behind|back|doggystyle|lying|sitting|kneeling|three-quarter)\b/i.test(tags)
     ? ", slight three-quarter view, graceful relaxed pose"
@@ -742,9 +924,23 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
   const encode = (id: number, text: string) => add(id, "CLIPTextEncode", {
     clip, text: "masterpiece, best quality, amazing quality, " + text + stylePolish + suffix,
   });
+  const regionPolish = style === "wai_raw" ? "" : ", slender sculpted oval face, refined Japanese anime art style, glossy hair highlights, subtle skin sheen, rich deep shadows";
+  const encodeRegion = (id: number, text: string) => add(id, "CLIPTextEncode", {
+    clip, text: "masterpiece, best quality, amazing quality, " + text + regionPolish + suffix,
+  });
   const global = encode(6, tags);
   let positive = global;
-  if (zones.length) {
+  if (regionSpecs?.length) {
+    positive = add(100, "ConditioningSetArea", { conditioning: global, width, height, x: 0, y: 0, strength: 0.62 });
+    for (const [i, region] of regionSpecs.entries()) {
+      const id = 101 + i * 3;
+      const area = add(id + 1, "ConditioningSetArea", {
+        conditioning: encodeRegion(id, region.prompt),
+        x: region.x, y: region.y, width: region.width, height: region.height, strength: region.strength,
+      });
+      positive = add(id + 2, "ConditioningCombine", { conditioning_1: positive, conditioning_2: area });
+    }
+  } else if (zones.length) {
     positive = add(100, "ConditioningSetArea", { conditioning: global, width, height, x: 0, y: 0, strength: 0.95 });
     const halfOverlap = align(width * 0.12) / 2;
     for (const [i, zone] of zones.entries()) {
@@ -769,15 +965,17 @@ export function buildImageWorkflow(plan: ReturnType<typeof planTranslation>, see
     });
     const latent_image = add(31, "VAEEncode", { pixels, vae });
     // Pass 2 uses the global conditioning only, blending away zone boundaries.
-    const refined = add(32, "KSampler", { ...sampler, latent_image, seed: seed + 7, steps: 10, denoise: count >= 3 ? 0.36 : 0.40 });
+    const hiresDenoise = hasTwoRegions ? 0.33 : (count >= 3 ? 0.36 : 0.40);
+    const refined = add(32, "KSampler", { ...sampler, latent_image, seed: seed + 7, steps: 10, denoise: hiresDenoise });
     image = add(33, "VAEDecode", { samples: refined, vae });
   }
   if (count <= 2) {
     const bbox_detector = add(20, "UltralyticsDetectorProvider", { model_name: "bbox/face_yolov8m.pt" });
     const facePositive = facePrompt ? encode(22, facePrompt) : global;
+    const faceDenoise = hasTwoRegions ? 0.28 : (scale ? 0.40 : 0.42);
     image = add(21, "FaceDetailer", {
       ...sampler, positive: facePositive, image, clip, vae, bbox_detector, guide_size: 384, guide_size_for: true, max_size: 768,
-      seed: seed + 1, steps: 10, denoise: scale ? 0.40 : 0.42, feather: 12, noise_mask: true, force_inpaint: true,
+      seed: seed + 1, steps: 10, denoise: faceDenoise, feather: 12, noise_mask: true, force_inpaint: true,
       bbox_threshold: 0.4, bbox_dilation: 16, bbox_crop_factor: 2, sam_detection_hint: "center-1",
       sam_dilation: 0, sam_threshold: 0.93, sam_bbox_expansion: 0, sam_mask_hint_threshold: 0.7,
       sam_mask_hint_use_negative: "False", drop_size: 10, wildcard: "", cycle: 1,

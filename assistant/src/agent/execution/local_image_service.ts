@@ -493,10 +493,16 @@ export class LocalImageService {
           const translation = await response.json() as { choices: { message: { content: string } }[] };
           const raw = translation.choices[0]!.message.content;
           checkSecrets(raw);
-          const options = { expectedSolo: spec.mode === "chat_only", speakerAppearance: speaker?.appearance,
+          const options = {
+            expectedSolo: spec.mode === "chat_only",
+            mode: translationInput.mode,
+            speakerName: speaker?.name,
+            speakerAppearance: speaker?.appearance,
+            otherPersonas: translationInput.otherPersonas,
             userMessage: translationInput.userMessage, explicitDrawRequest: translationInput.explicitDrawRequest,
             previousLocation: translationInput.previousLocation, stillNude: translationInput.stillNude,
-            sourceText: sceneZh };
+            sourceText: sceneZh,
+          };
           if (director) return planDirectorImage(raw, sceneZh, style, options);
           const planned = planImage(raw, sceneZh, style, options);
           const finalSceneZh = input.refreshSceneZh && planned.parsedSceneZh ? planned.parsedSceneZh : sceneZh;
