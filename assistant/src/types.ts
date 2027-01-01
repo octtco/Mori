@@ -1213,6 +1213,22 @@ export interface RuntimeEventEnvelope {
   originDeviceId?: string;
 }
 
+export interface WorkLiveProgressSnapshot {
+  stage: "starting" | "thinking" | "tool" | "streaming" | "stalled" | "finishing";
+  agentId?: string | null;
+  agentLabel?: string | null;
+  executor?: string | null;
+  title?: string | null;
+  toolSummary?: string | null;
+  toolName?: string | null;
+  stepState?: string | null;
+  textSnippet?: string | null;
+  thoughtSnippet?: string | null;
+  stalled?: boolean;
+  startedAt?: string | null;
+  updatedAt: string;
+}
+
 export type RuntimeEvent = (
   | { type: "messages.superseded"; sessionId: string; messageIds: string[] }
   | { type: "message.created"; sessionId: string; message: MessageRecord }
@@ -1232,7 +1248,7 @@ export type RuntimeEvent = (
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
   | { type: "side_chat.deleted"; sessionId: string; parentSessionId: string }
   | { type: "inbox.updated"; botId?: string; approvalId: string }
-  | { type: "work.updated"; sessionId: string; status: SessionStatus; factCard?: StructuredFactCard }
+  | { type: "work.updated"; sessionId: string; status: SessionStatus; factCard?: StructuredFactCard; progress?: WorkLiveProgressSnapshot }
   | { type: "device.updated"; nodeId: string; online: boolean; label?: string; platform?: DevicePlatform; reason?: string }
   | { type: "sync.resync_required"; reason: string; oldestEventSeq: number; latestEventSeq: number }
   | { type: "system.status"; status: Record<string, unknown> }

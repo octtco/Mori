@@ -510,8 +510,9 @@ describe("Engineering rules", () => {
   });
 
   test("D003: ACP preset decisions stay in the registry", () => {
-    for (const file of ["execution_policy.ts", "execution_boundary.ts"]) {
-      const tokens = codeTokens(fs.readFileSync(path.join(srcDir, "agent/execution", file), "utf8"));
+    for (const file of ["execution/execution_policy.ts", "execution/execution_boundary.ts",
+      "orchestration/executors/acp_executor.ts", "orchestration/executors/acp_resilience.ts"]) {
+      const tokens = codeTokens(fs.readFileSync(path.join(srcDir, "agent", file), "utf8"));
       const literals = tokens.filter(t => /^["'`](?:claude_code|opencode|codex|agy)["'`]$/.test(t));
       expect(literals, file).toEqual([]);
       const presetBranches = tokens.filter((t, i) =>

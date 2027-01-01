@@ -96,7 +96,8 @@ const SENSITIVE_SUBPATH_RES: readonly RegExp[] = [
 ];
 
 const SENSITIVE_BASENAME_RES: readonly RegExp[] = [
-  /^\.env(?:\.[A-Za-z0-9_.-]+)?$/i,
+  /^\.env(?!\.(?:example|sample|template)$)(?:\.[A-Za-z0-9_.-]+)?$/i,
+  /^(?:authstore\.enc|antigravity-oauth-token.*|antigravity-unified-session|jetski-standalone-oauth-token)$/i,
   /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys)(?:\.[A-Za-z0-9_-]+)?$/i,
   /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|token|secret|secrets)$/i,
   /^credentials?(?:\.[A-Za-z0-9_-]+)?$/i,

@@ -29,6 +29,7 @@ import type { IdentityStore } from "../identity/identity_store.ts";
 import {
   buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext,
 } from "../observability/trace_context.ts";
+import { redactSecretString } from "../observability/redaction.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import {
   VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, WorkControlConflictError, type ArtifactRecord, type DeliveryItem,
@@ -125,6 +126,15 @@ function composeWorkPrompt(spec: WorkTaskSpec, executions: ReturnType<SideEffect
   ].filter(Boolean).join("\n\n");
 }
 
+function resolveWorkAgentIdentity(target: { executorName: string; isExternal: boolean }, agentId?: string | null) {
+  if (!target.isExternal) return { agentId: "alcor", agentLabel: "Alcor" };
+  const id = agentId?.trim() || target.executorName;
+  const labels: Record<string, string> = {
+    agy: "Antigravity", codex: "Codex", claude_code: "Claude Code", opencode: "OpenCode", pi: "Pi", custom: "Custom Agent",
+  };
+  return { agentId: id, agentLabel: Object.hasOwn(labels, id) ? labels[id]! : id };
+}
+
 /** Default built-in TaskExecutor backed by AssistantRuntime (swappable with external Coding Agents). */
 export class RuntimeTaskExecutor implements TaskExecutor {
   public readonly name = "runtime_worker";
@@ -132,6 +142,27 @@ export class RuntimeTaskExecutor implements TaskExecutor {
   constructor(private readonly runtime: AssistantRuntime) {}
 
   public async execute(request: TaskExecutionRequest): Promise<TaskExecutionResult> {
+    const onProgress = request.onProgress;
+    if (!onProgress) return this.run(request);
+    // Finish broadcasting the original event before progress emits a higher WebSocket sequence.
+    const progress: typeof onProgress = (signal) => queueMicrotask(() => onProgress(signal));
+    const unsubscribe = this.runtime.subscribe((ev) => {
+      if (!("sessionId" in ev) || ev.sessionId !== request.workSession.id) return;
+      switch (ev.type) {
+        case "tool.started": progress({ toolName: ev.toolName, toolSummary: ev.summary, stepState: "running" }); break;
+        case "tool.completed": progress({ toolName: ev.toolName, toolSummary: ev.detail, stepState: ev.status }); break;
+        case "message.reasoning_delta": progress({ thoughtDelta: ev.delta }); break;
+        case "message.delta": progress({ textDelta: ev.delta }); break;
+      }
+    });
+    try {
+      return await this.run(request);
+    } finally {
+      unsubscribe();
+    }
+  }
+
+  private async run(request: TaskExecutionRequest): Promise<TaskExecutionResult> {
     const res = await this.runtime.sendMessage({
       sessionId: request.workSession.id, content: request.prompt, dataClass: request.dataClass,
       allowRestrictedModelEgress: request.allowRestrictedModelEgress,
@@ -218,6 +249,7 @@ export class WorkSessionManager {
   private readonly running = new Map<string, { token: number; promise: Promise<void> }>();
   private readonly runTokens = new Map<string, number>();
   private readonly activeAttempts = new Map<string, AttemptFence>();
+  private readonly getDynamicSecrets?: () => readonly string[];
   private readonly liveProgress = new Map<string, WorkLiveProgress>();
   private readonly inFlightSteers = new Map<string, Set<Promise<void>>>();
   private readonly steerPauseReasons = new Map<string, string>();
@@ -238,6 +270,7 @@ export class WorkSessionManager {
     private readonly traceStore?: TraceStore,
     options?: WorkSessionManagerOptions,
   ) {
+    this.getDynamicSecrets = options?.getDynamicSecrets;
     this.diagnostics = new WorkDiagnosticStore(db.dataDir, options?.getDynamicSecrets);
     this.vault = cognitiveIndex?.vault ?? new MarkdownVault(db.dataDir);
     this.deliveries = new WorkDeliveryCoordinator(db, runtime, {
@@ -339,6 +372,9 @@ export class WorkSessionManager {
   public getLiveProgress(workSessionId: string): WorkLiveProgress | null {
     const entry = this.liveProgress.get(workSessionId);
     return entry ? { ...entry } : null;
+  }
+  public listLiveProgress(): Record<string, WorkLiveProgress> {
+    return Object.fromEntries(Array.from(this.liveProgress, ([id, progress]) => [id, { ...progress }]));
   }
   public isRunning(workSessionId: string): boolean {
     const cur = this.running.get(workSessionId);
@@ -2301,28 +2337,41 @@ export class WorkSessionManager {
     const WORK_PROGRESS_THROTTLE_MS = 250;
     let lastProgressEmitAt = 0;
     let progressEmitTimer: ReturnType<typeof setTimeout> | null = null;
-    let rollingTextSnippet = "";
-    let rollingThoughtSnippet = "";
+    const secrets = this.getDynamicSecrets?.();
+    const safeProgressText = (raw: string): string => {
+      // Inspect before clipping, including credentials split across adjacent model deltas.
+      if (classifyLocalSensitivity(raw).level === "secret" || redactSecretString(raw, secrets).replacedCount
+        || /\b(?:sk-|gh[pousr]_|github_pat_|Bearer\s+\S|(?:api[_-]?key|token|secret|password|passwd)\s*[:=])/i.test(raw)) {
+        return "[redacted]";
+      }
+      return raw;
+    };
+    const attemptStartedAtMs = Date.now();
+    const startedAt = new Date(attemptStartedAtMs).toISOString();
     let latestProgress: WorkLiveProgress = {
       stage: "starting",
+      ...resolveWorkAgentIdentity(target, target.agentId ?? requestedAgentId),
+      executor: target.executorName,
+      title: safeProgressText(current.title),
       toolName: null,
+      toolSummary: null,
       stepState: null,
       textSnippet: null,
       thoughtSnippet: null,
       stalled: false,
-      updatedAt: new Date().toISOString(),
+      startedAt,
+      updatedAt: startedAt,
     };
-    this.liveProgress.set(workSessionId, latestProgress);
-    const sanitizeProgressSnippet = (raw: string): string => {
-      const clipped = raw.length > 220 ? raw.slice(-220) : raw;
-      return classifyLocalSensitivity(clipped).level === "secret" ? "[redacted]" : clipped;
+    const appendSnippet = (previous: string | null | undefined, delta?: string) => {
+      if (!delta || previous === "[redacted]") return previous;
+      return safeProgressText((previous ?? "") + delta).slice(-220);
     };
     const emitLiveWorkProgress = () => {
       try {
         const cur = this.db.getSession(workSessionId);
         if (this.fenceFailure(fence, cur)) return;
         lastProgressEmitAt = Date.now();
-        const ev: RuntimeEvent & { progress?: WorkLiveProgress } = {
+        const ev: RuntimeEvent = {
           type: "work.updated",
           sessionId: workSessionId,
           status: "active",
@@ -2348,6 +2397,8 @@ export class WorkSessionManager {
         progressEmitTimer.unref?.();
       }
     };
+    this.liveProgress.set(workSessionId, latestProgress);
+    scheduleLiveWorkProgress(true);
     let agentsContract: string | undefined;
     if (target.isExternal && this.identity) {
       try {
@@ -2357,7 +2408,6 @@ export class WorkSessionManager {
         // Non-fatal: continue external ACP dispatch even if AGENTS.md cannot be read.
       }
     }
-    const attemptStartedAtMs = Date.now();
     let result: ExtendedTaskExecutionResult;
     try {
       result = await runWithTraceContext(
@@ -2393,34 +2443,35 @@ export class WorkSessionManager {
             if (this.fenceFailure(fence)) return;
             const hasSignal = Boolean(ev.toolName || ev.textDelta || ev.thoughtDelta || ev.stepState);
             if (!hasSignal) return;
-            if (ev.textDelta) {
-              rollingTextSnippet = sanitizeProgressSnippet(rollingTextSnippet + ev.textDelta);
+            const previous = latestProgress;
+            const isStallSignal = ev.stepState?.startsWith("stalled:") === true;
+            const waiting = ev.stepState?.startsWith("waiting_on_tools:");
+            const toolName = ev.toolName ? safeProgressText(ev.toolName) : previous.toolName;
+            const toolChanged = toolName !== previous.toolName;
+            const startsTool = ev.toolName && (ev.stepState === "running" || ev.stepState === "pending");
+            let stage = previous.stage;
+            if (isStallSignal) stage = "stalled";
+            else if (waiting || (ev.toolName && (ev.stepState !== "completed" || !(ev.textDelta || ev.thoughtDelta)))) stage = "tool";
+            else if (ev.thoughtDelta) stage = "thinking";
+            else if (ev.textDelta) stage = "streaming";
+
+            let toolSummary = toolChanged || startsTool ? null : previous.toolSummary;
+            if (ev.toolSummary !== undefined) {
+              toolSummary = safeProgressText(ev.toolSummary.replace(/\s+/g, " ").trim()).slice(0, 100) || null;
             }
-            if (ev.thoughtDelta) {
-              rollingThoughtSnippet = sanitizeProgressSnippet(rollingThoughtSnippet + ev.thoughtDelta);
-            }
-            const isStallSignal = Boolean(ev.stepState && ev.stepState.startsWith("stalled:"));
-            const wasStalled = latestProgress.stalled === true;
-            const stage: WorkLiveProgress["stage"] = isStallSignal
-              ? "stalled"
-              : ev.toolName
-                ? "tool"
-                : ev.thoughtDelta
-                  ? "thinking"
-                  : ev.textDelta
-                    ? "streaming"
-                    : latestProgress.stage;
             latestProgress = {
+              ...previous,
               stage,
-              toolName: ev.toolName ?? latestProgress.toolName ?? null,
-              stepState: ev.stepState ?? (isStallSignal ? latestProgress.stepState : null),
-              textSnippet: rollingTextSnippet || null,
-              thoughtSnippet: rollingThoughtSnippet || null,
+              toolName,
+              toolSummary,
+              stepState: ev.stepState ?? null,
+              textSnippet: appendSnippet(previous.textSnippet, ev.textDelta),
+              thoughtSnippet: appendSnippet(previous.thoughtSnippet, ev.thoughtDelta),
               stalled: isStallSignal,
               updatedAt: new Date().toISOString(),
             };
             this.liveProgress.set(workSessionId, latestProgress);
-            scheduleLiveWorkProgress(isStallSignal && !wasStalled);
+            scheduleLiveWorkProgress((isStallSignal && !previous.stalled) || stage !== previous.stage || toolChanged);
           },
         }),
       );
@@ -2475,7 +2526,7 @@ export class WorkSessionManager {
         clearTimeout(progressEmitTimer);
         progressEmitTimer = null;
       }
-      this.liveProgress.delete(workSessionId);
+      if (this.liveProgress.get(workSessionId) === latestProgress) this.liveProgress.delete(workSessionId);
     }
     // Await any in-flight ACP steer attempts BEFORE deciding completion so rejected steers stay queued!
     await this.awaitPendingSteers(workSessionId);

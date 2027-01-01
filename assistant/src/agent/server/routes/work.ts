@@ -61,7 +61,11 @@ export const workRoutes = [
   }),
 
   route("GET", "/api/work", (_ctx, deps) => {
-    return json({ sessions: deps.db.listSessions("work"), artifacts: deps.workSessions.listArtifacts() });
+    return json({
+      sessions: deps.db.listSessions("work"),
+      artifacts: deps.workSessions.listArtifacts(),
+      liveProgress: deps.workSessions.listLiveProgress(),
+    });
   }),
 
   route("POST", "/api/work/spawn", async ({ req, url }, deps) => {

@@ -13,6 +13,7 @@ import type {
   CardItem, CardShare, CardShareItem, CardShareStyle, CardStatTone, CardState, CardTable, CardText,
   CardTextWithBadges, CardTimelineEvent, CardTrendPoint, CardTrendSeries, CardTrendStyle,
 } from "./types.ts";
+import { expandUiTableBlocks, hasUiTableFence } from "./ui_table_sugar.ts";
 import { cardTitle } from "./card_metadata.ts";
 import { classifyCard, collectCardControls as collect, HTTP_URL, isActionButton } from "./card_actions.ts";
 /** 卡片里能用的图标（web/src/icons.tsx 的名字）；速查里列的常用几个在前。生造的名字忽略并记一条。 */
@@ -85,7 +86,7 @@ const HAS_CARD_TAG = /<card(?=[\s/>]|$)/i;
 
 /** 正文里是否可能包含卡片标签（大小写不敏感），流式和落定共用同一入口判定。 */
 export function mayHaveInlineCards(text: string): boolean {
-  return HAS_CARD_TAG.test(text);
+  return HAS_CARD_TAG.test(text) || hasUiTableFence(text);
 }
 
 /** 计算卡片原文切片的稳定摘要（前后端共用、同步无依赖），用于核对记录与回复里的哪张卡对应。 */
@@ -522,6 +523,20 @@ function splitBlocks(source: string, streaming: boolean): { blocks: Block[]; pen
       // 围栏开始：看看这个代码块是不是只装了一张卡片（流式时要等闭合）
       if (!wasFenced && code.fence && line.next > i) {
         const close = findFenceEnd(src, line.next, code.fence!, code.fenceLen);
+        if (close && hasUiTableFence(src.slice(i, line.next))) {
+          // Keep the scanner on normalized source. The range includes the fence, not its trailing newline.
+          const end = close.closed && src[close.end - 1] === "\n" ? close.end - 1 : close.end;
+          const raw = src.slice(i, end);
+          const expanded = expandUiTableBlocks(raw, { streaming });
+          const parsed = cardOnlyInFence(expanded);
+          pushText(src.slice(textStart, i));
+          if (parsed) blocks.push({ ...parsed, closed: close.closed, raw, start: i, end });
+          else pushText(expanded);
+          code.fence = null;
+          code.fenceLen = 0;
+          i = textStart = end;
+          continue;
+        }
         const inner = src.slice(line.next, close?.bodyEnd ?? len).trim();
         const lowerInner = inner.toLowerCase();
         const looksLikeCard = lowerInner.startsWith("<card") || "<card".startsWith(lowerInner) || /^<card[")\s][\s\S]*/i.test(inner);

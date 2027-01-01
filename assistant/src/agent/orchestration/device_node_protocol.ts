@@ -82,6 +82,7 @@ export interface NodeTaskEventPayload {
   textDelta?: string;
   thoughtDelta?: string;
   toolName?: string;
+  toolSummary?: string;
   stepState?: string;
   conversationId?: string;
 }
@@ -443,6 +444,7 @@ export function parseNodeToHubFrame(raw: string): { ok: true; frame: NodeToHubFr
       const textDelta = parseOptionalString(obj.textDelta, 64_000);
       const thoughtDelta = parseOptionalString(obj.thoughtDelta, 64_000);
       const toolName = sanitizeNodeMetadataText(obj.toolName, 120) ?? undefined;
+      const toolSummary = sanitizeNodeMetadataText(obj.toolSummary, 120) ?? undefined;
       const stepState = sanitizeNodeMetadataText(obj.stepState, 120) ?? undefined;
       const conversationId = parseNonEmptyId(obj.conversationId, 160) ?? undefined;
       return {
@@ -454,6 +456,7 @@ export function parseNodeToHubFrame(raw: string): { ok: true; frame: NodeToHubFr
           ...(textDelta !== undefined ? { textDelta } : {}),
           ...(thoughtDelta !== undefined ? { thoughtDelta } : {}),
           ...(toolName ? { toolName } : {}),
+          ...(toolSummary ? { toolSummary } : {}),
           ...(stepState ? { stepState } : {}),
           ...(conversationId ? { conversationId } : {}),
         },

@@ -149,7 +149,7 @@ const RAW_HARD_RED_LINE_RES: ReadonlyArray<{ re: RegExp; reason: string }> = [
     reason: "mutating_curl",
   },
   {
-    re: /(?:^|[\s"'`=/(])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|\.ssh(?:\/|$)|\.aws(?:\/|$)|\.gnupg(?:\/|$)|\.netrc\b|\.git-credentials\b|id_(?:rsa|dsa|ecdsa|ed25519)\b|login\.keychain(?:-db)?\b|cookies\.sqlite\b|data\/assistant\/state\.json\b|\/etc\/(?:shadow|sudoers|master\.passwd)\b|assistant\.token\b)/mi,
+    re: /(?:^|[\s"'`=/(])(?:\.env(?!\.(?:example|sample|template)(?=$|[\s;&|)]))(?:\.[A-Za-z0-9_.-]+)?|authstore\.enc\b|antigravity-oauth-token|antigravity-unified-session\b|jetski-standalone-oauth-token\b|\.(?:kube|npmrc|pypirc)\b|\.ssh(?:\/|$)|\.aws(?:\/|$)|\.gnupg(?:\/|$)|\.netrc\b|\.git-credentials\b|id_(?:rsa|dsa|ecdsa|ed25519)\b|login\.keychain(?:-db)?\b|cookies\.sqlite\b|data\/assistant\/state\.json\b|\/etc\/(?:shadow|sudoers|master\.passwd)\b|assistant\.token\b)/mi,
     reason: "sensitive_secret_path",
   },
 ];
@@ -213,7 +213,8 @@ export function extractUnparsedCommandFamilyKeys(command: string): string[] {
 export function isHighConfidenceSecretFilePath(rawPath: string): boolean {
   const p = rawPath.trim();
   if (!p) return false;
-  if (/(?:^|[\\/])\.env(?:\.[A-Za-z0-9_.-]+)?$/i.test(p)) return true;
+  if (/(?:^|[\\/])\.env(?!\.(?:example|sample|template)$)(?:\.[A-Za-z0-9_.-]+)?$/i.test(p)) return true;
+  if (/(?:^|[\\/])(?:authstore\.enc|antigravity-oauth-token[^\\/]*|antigravity-unified-session|jetski-standalone-oauth-token)(?:$|[\\/])/i.test(p)) return true;
   if (/(?:^|[\\/])\.(?:ssh|gnupg|gpg|aws|kube|netrc|npmrc|pypirc|git-credentials|pgpass|my\.cnf)(?:$|[\\/])/i.test(p)) {
     return true;
   }

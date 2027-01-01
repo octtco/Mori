@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { buildSanitizedChildEnv, spawnManagedProcess, terminateProcessGroup } from "../../../kernel/process_control.ts";
 import type { AcpRawFrameEvent } from "../../observability/acp_frame_archive.ts";
-import type { AcpPermissionOption, AcpPermissionRequest, AcpSessionModeOption, AcpToolCallInfo } from "../../contracts/acp.ts";
+import type { AcpElicitationRequest, AcpElicitationResponse, AcpPermissionOption, AcpPermissionRequest, AcpSessionModeOption, AcpToolCallInfo } from "../../contracts/acp.ts";
 export type { AcpPermissionRequest, AcpToolCallInfo } from "../../contracts/acp.ts";
 
 export const DEFAULT_ACP_HARD_STALL_SEC = 420;
@@ -19,6 +19,7 @@ export interface AcpMcpServerConfig {
 export interface AcpClientCapabilities {
   fs?: { readTextFile?: boolean; writeTextFile?: boolean };
   terminal?: boolean;
+  elicitation?: { form?: Record<string, unknown> };
 }
 
 export interface AcpInitializeResult {
@@ -38,7 +39,7 @@ export interface AcpSessionNewResult {
   sessionId: string;
   modes?: { currentModeId?: string; availableModes?: AcpSessionModeOption[] };
   models?: { currentModelId?: string; availableModels?: Array<{ modelId: string; name?: string }> };
-  configOptions?: Array<{ id: string; name?: string; currentValue?: string; options?: Array<{ value: string; name?: string }> }>;
+  configOptions?: Array<{ id: string; name?: string; currentValue?: string | null; options?: Array<{ value: string; name?: string }> }>;
 }
 
 export type AcpPermissionResponse = {
@@ -59,6 +60,8 @@ export interface AcpSessionUpdatePayload {
   rawOutput?: unknown;
   locations?: Array<{ path?: string; line?: number }>;
   entries?: Array<{ content?: string; status?: string; priority?: string }>;
+  used?: number;
+  size?: number;
   currentModeId?: string;
   [key: string]: unknown;
 }
@@ -87,8 +90,9 @@ export interface AcpPromptOptions {
   softStallMs?: number;
   /** Hard idle abort in ms (defaults to DEFAULT_ACP_HARD_STALL_MS; <= 0 disables). */
   hardStallMs?: number;
+  hasActiveToolCalls?: () => boolean;
   /** Invoked once per idle streak when softStallMs elapses without activity while not paused. */
-  onSoftStall?: (info: { sessionId: string; idleMs: number }) => void;
+  onSoftStall?: (info: { sessionId: string; idleMs: number; waitingOnTools: boolean }) => void;
   /** Returns true while human approval is pending; pauses BOTH idle-stall and overall timeout countdowns. */
   isPaused?: () => boolean;
 }
@@ -123,6 +127,7 @@ export interface AcpClientOptions {
   extraEnv?: Record<string, string | undefined>;
   allowGeminiApiKey?: boolean;
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
+  onElicitationRequest?: (request: AcpElicitationRequest) => Promise<AcpElicitationResponse>;
   onPermissionRequest?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
   onPermissionError?: (error: unknown) => void;
   onFrame?: (event: AcpRawFrameEvent) => void;
@@ -171,6 +176,7 @@ export class AcpStdioClient {
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private updateHandler?: (event: AcpSessionUpdateEvent) => void;
   private onPermissionError?: (error: unknown) => void;
+  private elicitationHandler?: AcpClientOptions["onElicitationRequest"];
   private permissionHandler?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
   private frameHandler?: (event: AcpRawFrameEvent) => void;
   private lastActivityAtMs = Date.now();
@@ -180,6 +186,7 @@ export class AcpStdioClient {
 
   constructor(private readonly options: AcpClientOptions) {
     this.updateHandler = options.onSessionUpdate;
+    this.elicitationHandler = options.onElicitationRequest;
     this.permissionHandler = options.onPermissionRequest;
     this.onPermissionError = options.onPermissionError;
     this.frameHandler = options.onFrame;
@@ -214,11 +221,13 @@ export class AcpStdioClient {
   public setHandlers(handlers: {
     onPermissionError?: (error: unknown) => void;
     onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
+    onElicitationRequest?: AcpClientOptions["onElicitationRequest"];
     onPermissionRequest?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
     onFrame?: (event: AcpRawFrameEvent) => void;
   }): void {
     if ("onSessionUpdate" in handlers) this.updateHandler = handlers.onSessionUpdate;
     if ("onPermissionError" in handlers) this.onPermissionError = handlers.onPermissionError;
+    if ("onElicitationRequest" in handlers) this.elicitationHandler = handlers.onElicitationRequest;
     if ("onPermissionRequest" in handlers) this.permissionHandler = handlers.onPermissionRequest;
     if ("onFrame" in handlers) this.frameHandler = handlers.onFrame;
   }
@@ -358,7 +367,8 @@ export class AcpStdioClient {
         direction: "inbound",
         rpcId: msg.id,
         method: msg.method,
-        eventKind: msg.method === "session/request_permission" ? "permission_request" : "agent_request",
+        eventKind: msg.method === "session/request_permission" ? "permission_request"
+          : msg.method === "elicitation/create" ? "elicitation_request" : "agent_request",
         payload: msg.params ?? {},
       });
       void this.handleAgentRequest(msg.id, msg.method, msg.params ?? {});
@@ -366,6 +376,26 @@ export class AcpStdioClient {
   }
 
   private async handleAgentRequest(id: string | number, method: string, params: Record<string, unknown>): Promise<void> {
+    if (method === "elicitation/create") {
+      let result: AcpElicitationResponse = { action: "decline" };
+      if (this.elicitationHandler) {
+        try {
+          result = await this.elicitationHandler({
+            requestId: id,
+            sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
+            mode: params.mode === undefined ? "form" : String(params.mode),
+            message: typeof params.message === "string" ? params.message : "",
+            requestedSchema: params.requestedSchema,
+            toolCallId: typeof params.toolCallId === "string" ? params.toolCallId : undefined,
+          });
+        } catch {
+          // An optional form must never abort the agent's turn.
+          result = { action: "decline" };
+        }
+      }
+      if (this.isAlive()) this.writeFrame({ jsonrpc: "2.0", id, result }, "elicitation_response");
+      return;
+    }
     if (method === "session/request_permission") {
       const rawOptions = Array.isArray(params.options) ? params.options : [];
       const options: AcpPermissionOption[] = rawOptions
@@ -611,15 +641,16 @@ export class AcpStdioClient {
 
           if (softStallMs > 0 && !softStallNotified && idleMs >= softStallMs) {
             softStallNotified = true;
+            const waitingOnTools = options.hasActiveToolCalls?.() === true;
             this.emitFrame({
               direction: "meta",
               rpcId: id,
               method: "session/prompt",
-              eventKind: "idle_stall_warning",
-              payload: { sessionId, idleMs, softStallMs, hardStallMs },
+              eventKind: waitingOnTools ? "tool_wait_warning" : "idle_stall_warning",
+              payload: { sessionId, idleMs, softStallMs, hardStallMs, waitingOnTools },
             });
             try {
-              options.onSoftStall?.({ sessionId, idleMs });
+              options.onSoftStall?.({ sessionId, idleMs, waitingOnTools });
             } catch {
               // Soft stall callback is strictly fail-open
             }

@@ -14,6 +14,7 @@ interface Permission {
   workSessionId: string;
   agentId: string;
   toolKind: string;
+  riskLevel?: string;
   targets?: string[];
   cwd: string;
   worktreePath?: string;
@@ -27,16 +28,20 @@ interface Permission {
   grantConsumedAt?: string;
 }
 function permission(a: ApprovalRequestRecord) {
-  return a.details.acpPermission as Permission;
+  return (a.details.acpElicitation ? a.details : a.details.acpPermission) as Permission;
 }
 
 // Chat is a separate, durable projection. Never copy argv, options, paths or trace payloads into it.
 export function inlineAcpApproval(a: ApprovalRequestRecord): ApprovalRequestRecord {
-  const { agentId, toolKind, canRemember, rememberablePattern } = permission(a);
+  const { agentId, toolKind, canRemember, rememberablePattern, riskLevel } = permission(a);
   const title = "ACP 权限审批 · " + agentId + " · " + toolKind;
   return { ...a, title, summary: "请在审批卡中核对操作详情。", decisionNote: null,
-    details: { acpPermission: { agentId, toolKind, workSessionId: a.sessionId, canRemember,
-      rememberablePattern: rememberablePattern ?? null } } };
+    details: {
+      riskLevel: a.details.riskLevel ?? riskLevel,
+      ...(a.details.acpElicitation === true ? { acpElicitation: true } : {}),
+      acpPermission: { agentId, toolKind, workSessionId: a.sessionId, canRemember,
+        rememberablePattern: rememberablePattern ?? null },
+    } };
 }
 
 export class ApprovalCoordinator {
@@ -171,6 +176,7 @@ export class ApprovalCoordinator {
     const response = approval.status === "approved" || approval.status === "rejected"
       ? approval.status : approval.approvalState === "revoked" ? "cancelled" : "expired";
     const acpDelivered = this.executor.resolvePermission(id, response, options.optionId, {
+      note: options.note, answers: options.answers,
       allowSimilar: approval.details.allowSimilar === true, remember: approval.details.remember === true,
     });
     this.emit(approval, message);

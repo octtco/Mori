@@ -15,6 +15,7 @@ export const ALL_ACP_AGENT_IDS: readonly AcpAgentPresetId[] = [
   "custom",
 ];
 
+export const DEFAULT_ACP_AGENT_ID: AcpAgentPresetId = "agy";
 export const DEFAULT_ACP_NODE_ID = "local";
 
 export type AcpAuthStatus = "verified" | "unverified_binary_only" | "unauthenticated";
@@ -57,6 +58,10 @@ const PRESET_MAP: Record<AcpAgentPresetId, AcpAgentPresetMeta> = {
     defaultCommand: "agy",
     defaultArgs: ["acp", "--process-per-session"],
     envBinKey: "AGY_BIN",
+    supportsFormElicitation: true,
+    detectPoisonedModelTable: true,
+    earlyUsageBeforeToolCall: true,
+    allowGeminiApiKey: true,
     extraCandidatePaths: [
       "~/.local/bin/agy",
       "/opt/homebrew/bin/agy",

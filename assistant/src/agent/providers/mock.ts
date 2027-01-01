@@ -1,5 +1,6 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ToolDescriptor } from "../../types.ts";
 import { currentTurnToolOutputs } from "../model_wire/conversation.ts";
+import { mockScenario } from "./mock_scenarios.ts";
 import { stripTurnContext } from "../model_wire/turn_envelope.ts";
 
 export interface MockModelOptions {
@@ -51,18 +52,20 @@ export class MockModelProvider implements ModelProvider {
     const latestUser = latestItem?.type === "message" ? latestItem : request.messages.findLast((m) => m.role === "user");
     const lastUser = latestUser?.content ?? "";
 
-    if (!toolOutputs.length) {
-      const toolCall = parseExplicitTool(lastUser, request.tools);
-      if (toolCall) {
-        yield { type: "tool_call", call: toolCall };
-        yield { type: "completed", text: "", toolCalls: [toolCall], usage: { inputTokens: 20, cachedTokens: 0, outputTokens: 12, estimatedCostUsd: 0 }, responseId: `mock_tc_${crypto.randomUUID().slice(0, 8)}` };
-        return;
-      }
+    const scenario = mockScenario(stripTurnContext(lastUser), request.tools, toolOutputs.length);
+    const explicit = !scenario && !toolOutputs.length ? parseExplicitTool(lastUser, request.tools) : null;
+    const calls = explicit ? [explicit] : scenario?.calls;
+    if (calls) {
+      for (const call of calls) yield { type: "tool_call", call };
+      yield { type: "completed", text: "", toolCalls: calls,
+        usage: { inputTokens: 20, cachedTokens: 0, outputTokens: 12 * calls.length, estimatedCostUsd: 0 },
+        responseId: `mock_tc_${crypto.randomUUID().slice(0, 8)}` };
+      return;
     }
 
-    const reply = this.responseBuilder
+    const reply = scenario?.text ?? (this.responseBuilder
       ? this.responseBuilder({ instructions: request.instructions, messages: request.messages })
-      : defaultMockReply(request.instructions, request.messages, toolOutputs.at(-1)?.output);
+      : defaultMockReply(request.instructions, request.messages, toolOutputs.at(-1)?.output));
     const fullText = latestUser?.images?.length ? `${reply}\n已收到 ${latestUser.images.length} 张图片。` : reply;
     const chars = Array.from(fullText);
     let emitted = "";
@@ -76,6 +79,7 @@ export class MockModelProvider implements ModelProvider {
     const inputChars = request.instructions.length + request.messages.reduce((s, m) => s + m.content.length, 0);
     yield {
       type: "completed", text: emitted,
+      ...(scenario?.finishReason && { finishReason: scenario.finishReason }),
       usage: { inputTokens: Math.max(1, Math.ceil(inputChars / 4)), cachedTokens: 0, outputTokens: Math.max(1, Math.ceil(emitted.length / 4)), estimatedCostUsd: 0 },
       responseId: `mock_${crypto.randomUUID().slice(0, 12)}`,
     };

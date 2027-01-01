@@ -277,6 +277,7 @@ export class RemoteNodeExecutor implements TaskExecutor {
               ...(ev.textDelta !== undefined ? { textDelta: ev.textDelta } : {}),
               ...(ev.thoughtDelta !== undefined ? { thoughtDelta: ev.thoughtDelta } : {}),
               ...(ev.toolName !== undefined ? { toolName: ev.toolName } : {}),
+              ...(ev.toolSummary !== undefined ? { toolSummary: ev.toolSummary } : {}),
               ...(ev.stepState !== undefined ? { stepState: ev.stepState } : {}),
               ...(ev.conversationId !== undefined ? { conversationId: ev.conversationId } : {}),
             });

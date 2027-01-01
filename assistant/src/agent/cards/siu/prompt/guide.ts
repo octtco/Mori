@@ -5,6 +5,8 @@ import { MERMAID_SUMMARY_EN, MERMAID_SUMMARY_ZH } from "./mermaid.ts";
  */
 const CARD_GUIDE_ZH_HEAD = `# 写卡片
 
+只读表格简写：用 \`\`\`ui <kind> 开围栏，可先写一行 title: 标题，再写标准 Markdown 表格（含表头和分隔行）。bars、share、trend 用名称和数值两列，stat、timeline、checks、facts、steps 可再加说明和色调。table 或不支持的类型保留普通表格。
+
 卡片直接写在回复正文里，用 \`<card>…</card>\` 包住；前后的文字照常是气泡，界面按你写的顺序显示（气泡 → 卡片 → 气泡）。卡片是回复的一部分：气泡说结论、背景和下一步，不复述卡片里已经写出的内容。
 
 \`\`\`markdown
@@ -505,6 +507,8 @@ export const CARD_GUIDE_ZH = `${CARD_GUIDE_ZH_HEAD}\n## 图示\n\n${MERMAID_SUMM
  * icon list, and interaction model for models.
  */
 const CARD_GUIDE_EN_HEAD = `# Writing Inline Cards
+
+Read-only shorthand: open a \`\`\`ui <kind> fence, optionally add a title: line, then a Markdown table with header and separator. Use label and number for bars, share or trend. For stat, timeline, checks, facts and steps you can add detail and tone. Use table for a plain table.
 
 Write cards directly inside your reply using \`<card>…</card>\`. Text before and after the card renders as normal chat bubbles in the exact order written (bubble → card → bubble). A card is part of your reply: use the surrounding bubble for the takeaway, context, and next step without repeating what the card already shows.
 

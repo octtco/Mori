@@ -1,8 +1,9 @@
 import type {
   AcpAgentPresetId, AcpAgentProfile, AcpEffortLevel, AcpExecutionMode, AcpPermissionOption,
+  AcpElicitationRequest, AcpElicitationResponse, AcpStructuredQuestion,
   AcpPermissionRequest, AcpToolCallInfo, ResolvedAcpAgentConfig,
 } from "../../contracts/acp.ts";
-import type { ApprovalCoordinatorPort } from "../../contracts/approval.ts";
+import type { ApprovalCoordinatorPort, ResolutionOptions } from "../../contracts/approval.ts";
 import type { AcpPermissionDecisionSource, ExecutionBoundary } from "../../contracts/execution.ts";
 import { resolveExecutionPolicy } from "../../execution/execution_policy.ts";
 import crypto from "node:crypto";
@@ -11,7 +12,7 @@ import path from "node:path";
 import {
   cleanupWorktreeIsolation, inspectWorktreeChanges, prepareWorktreeIsolation, type WorktreeHandle,
 } from "../../../kernel/process_control.ts";
-import type { SideEffectLedger } from "../../../kernel/tool_gateway.ts";
+import { classifyLocalSensitivity, type SideEffectLedger } from "../../../kernel/tool_gateway.ts";
 import type {
   PermissionMode, BudgetCapMode, ExecutorCapabilities, ToolExecutionRecord, ToolExecutionStatus,
   TraceRootKind,
@@ -21,7 +22,7 @@ import { prependAcpAgentsContract } from "../../identity/identity_store.ts";
 import {
   AcpPromptStallError, AcpPromptTimeoutError, AcpRpcError, AcpStdioClient, DEFAULT_ACP_HARD_STALL_MS,
   DEFAULT_ACP_SOFT_STALL_MS, type AcpMcpServerConfig, type AcpPermissionResponse, type AcpSessionNewResult,
-  type AcpSessionUpdateEvent,
+  type AcpSessionUpdateEvent, type AcpSessionUpdatePayload,
 } from "./acp_client.ts";
 import {
   classifyAcpShellRisk, hasAcpEnvInjection, isHighConfidenceSecretFilePath, extractUnparsedCommandFamilyKeys,
@@ -29,7 +30,7 @@ import {
 } from "../../execution/execution_boundary.ts";
 import {
   computeAcpExactActionFingerprint, DELETE_TOOL_KINDS, DELETE_TOOL_NAME_RE, extractAcpPermissionCommand,
-  extractRequestPaths, isEditAcpRequest, isShellPermissionRequest, parseShellAction,
+  extractRequestPaths, isEditAcpRequest, isShellPermissionRequest, parseShellAction, RAW_INPUT_COMMAND_KEYS,
 } from "../../execution/acp_action.ts";
 import { isSensitiveLocalPath } from "../../tools/local_paths.ts";
 import { buildWorkNotice, classifyWorkAction } from "../../execution/work_notice.ts";
@@ -43,9 +44,13 @@ import {
 } from "../../core/permission_policy.ts";
 import {
   ALL_ACP_AGENT_IDS, augmentAcpLaunchEnv, buildAcpLaunchSpec, createDefaultAcpAgentProfile, DEFAULT_ACP_NODE_ID,
-  DEFAULT_ACP_TIMEOUT_SEC, disablesAcpHostPolicy, parseArgsString, probeAcpAgentStatus, probeAgentAsync, probeAgentsAsync, VALID_ACP_AGENT_IDS,
+  DEFAULT_ACP_AGENT_ID, DEFAULT_ACP_TIMEOUT_SEC, getAcpAgentPreset, disablesAcpHostPolicy,
+  parseArgsString, probeAcpAgentStatus, probeAgentAsync, probeAgentsAsync, VALID_ACP_AGENT_IDS,
   type AcpAgentStatus,
 } from "../../policy/acp_registry.ts";
+import {
+  encodeElicitationAnswer, extractAcpToolAnnotations, isEmptySessionModelConfig, isPoisonedModelTableError, parseElicitationForm,
+} from "./acp_resilience.ts";
 import {
   MAX_ACP_RESULT_PREVIEW_CHARS, redactAcpPreviewText, normalizeAcpToolStatus, statusToExecutionState,
   extractAcpResultPreview, buildStructuredAcpToolArgs, normalizeUsage, choosePermissionResponse,
@@ -59,6 +64,21 @@ export { extractAcpPermissionCommand } from "../../execution/acp_action.ts";
 export { classifyAcpShellRisk, isHighConfidenceSecretFilePath } from "../../execution/execution_boundary.ts";
 export { redactAcpPreviewText } from "./acp_tool_mapper.ts";
 export { normalizeAcpDiffPath } from "./acp_worktree.ts";
+
+function buildLiveAcpToolSummary(
+  update: AcpSessionUpdatePayload, hint: AcpToolCallInfo | undefined, rawLabel: string,
+  command: string | null, args: Record<string, unknown>,
+): string | undefined {
+  const file = update.locations?.find(loc => loc.path)?.path ?? hint?.locations?.find(loc => loc.path)?.path
+    ?? args.path ?? args.filePath;
+  const title = (update.title || hint?.title)?.trim();
+  const path = typeof file === "string" ? file.trim() : "";
+  const candidate = path || command || (title !== rawLabel.trim() ? title : undefined);
+  if (!candidate) return undefined;
+  if (classifyLocalSensitivity(candidate).level === "secret") return "[redacted]";
+  const preview = path ? path.split(/[\\/]/).filter(Boolean).slice(-2).join("/") : candidate;
+  return redactAcpPreviewText(preview.replace(/\s+/g, " "), command && !path ? 64 : 72);
+}
 
 export interface AcpPermissionBridge {
   ledger: SideEffectLedger;
@@ -82,6 +102,7 @@ export interface AcpExecutorConfig {
   softStallMs?: number;
   hardStallMs?: number;
   idleTtlMs?: number;
+  poisonRetryDelayMs?: number;
   dangerouslySkipPermissions?: boolean;
   defaultCwd?: string;
   worktreesBaseDir?: string;
@@ -99,9 +120,11 @@ export interface AcpTaskExecutionResult extends TaskExecutionResult {
   headSha?: string | null;
   handoffMetadata?: AcpWorktreeHandoffMetadata;
   configWarnings?: string[];
+  contextUsage?: { used: number; size: number };
 }
 
 interface StartingAcpAttempt {
+  poisonRetried?: boolean;
   workSessionId: string;
   attemptId: string;
   cancelled: boolean;
@@ -153,6 +176,14 @@ function recordPermissionFailure(
   if (failure.kind === "expired") tracker.expiredCount++;
   else tracker.deniedCount++;
   tracker.lastFailure = failure;
+}
+
+interface PendingElicitation {
+  workSessionId: string;
+  expiresAtMs: number;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
+  questions: AcpStructuredQuestion[];
+  resolve: (response: AcpElicitationResponse) => void;
 }
 
 interface PendingPermissionEntry {
@@ -251,7 +282,7 @@ export class AcpExecutor implements TaskExecutor {
   private permissionPolicy?: PermissionPolicyManager;
   private readonly starting = new Map<string, StartingAcpAttempt>();
   private readonly pool = new Map<string, PooledAcpSession>();
-  private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly pendingPermissions = new Map<string, PendingPermissionEntry | PendingElicitation>();
   private readonly sessionAllowedKeys = new Map<string, Set<string>>();
   public approvals?: Pick<ApprovalCoordinatorPort, "create" | "resolve" | "consume">;
   private readonly activeTurnTrackers = new Map<string, AcpTurnPermissionTracker>();
@@ -263,7 +294,7 @@ export class AcpExecutor implements TaskExecutor {
     permissionPolicy?: PermissionPolicyManager,
   ) {
     this.config = {
-      agentId: "agy",
+      agentId: DEFAULT_ACP_AGENT_ID,
       mode: "accept-edits",
       sandbox: true,
       worktreeIsolation: false,
@@ -289,7 +320,7 @@ export class AcpExecutor implements TaskExecutor {
   }
 
   public updateConfig(patch: Partial<AcpExecutorConfig>): void {
-    const nextAgentId = patch.agentId ?? this.config.agentId ?? "agy";
+    const nextAgentId = patch.agentId ?? this.config.agentId ?? DEFAULT_ACP_AGENT_ID;
     const nextProfiles = "profiles" in patch
       ? cloneProfilesMap(patch.profiles)
       : cloneProfilesMap(this.config.profiles);
@@ -337,7 +368,7 @@ export class AcpExecutor implements TaskExecutor {
 
   /** Resolves an immutable per-agent execution snapshot without mutating shared executor config. */
   public resolveAgentRuntimeConfig(overrideAgentId?: AcpAgentPresetId): ResolvedAcpAgentConfig {
-    const agentId = overrideAgentId ?? this.config.agentId ?? "agy";
+    const agentId = overrideAgentId ?? this.config.agentId ?? DEFAULT_ACP_AGENT_ID;
     const profile = this.config.profiles?.[agentId];
     if (profile) {
       return {
@@ -357,7 +388,7 @@ export class AcpExecutor implements TaskExecutor {
       };
     }
 
-    const isCurrentAgent = agentId === (this.config.agentId ?? "agy");
+    const isCurrentAgent = agentId === (this.config.agentId ?? DEFAULT_ACP_AGENT_ID);
     return {
       agentId,
       enabled: true,
@@ -467,7 +498,7 @@ export class AcpExecutor implements TaskExecutor {
     approvalId: string,
     decision: "approved" | "rejected" | "cancelled" | "expired",
     optionId?: string,
-    options?: { allowSimilar?: boolean; remember?: boolean },
+    options?: Pick<ResolutionOptions, "allowSimilar" | "remember" | "note" | "answers">,
   ): boolean {
     const entry = this.pendingPermissions.get(approvalId);
     if (!entry) return false;
@@ -478,6 +509,15 @@ export class AcpExecutor implements TaskExecutor {
     }
     this.pool.get(entry.workSessionId)?.client.recordActivity();
 
+    if ("questions" in entry) {
+      if (decision === "approved" && Date.now() < entry.expiresAtMs) {
+        const content = encodeElicitationAnswer(entry.questions, { ...options, optionId });
+        entry.resolve({ action: "accept", content });
+      } else {
+        entry.resolve({ action: decision === "rejected" ? "decline" : "cancel" });
+      }
+      return true;
+    }
     const blocked = decision === "approved" && (Date.now() >= entry.expiresAtMs
       || this.permissionPolicy?.evaluateIntent(entry.intent).decision === "deny");
     const expired = decision === "expired" || (blocked && Date.now() >= entry.expiresAtMs);
@@ -579,7 +619,7 @@ export class AcpExecutor implements TaskExecutor {
         clearTimeout(entry.expiryTimer);
         entry.expiryTimer = null;
       }
-      if (this.traceStore && entry.traceId && entry.spanId) {
+      if ("traceId" in entry && this.traceStore && entry.traceId && entry.spanId) {
         this.traceStore.finishSpan({
           spanId: entry.spanId,
           traceId: entry.traceId,
@@ -592,7 +632,8 @@ export class AcpExecutor implements TaskExecutor {
           },
         });
       }
-      entry.resolve({ outcome: { outcome: "cancelled" } });
+      if ("questions" in entry) entry.resolve({ action: "cancel" });
+      else entry.resolve({ outcome: { outcome: "cancelled" } });
       if (this.permissionBridge?.ledger.getApproval(approvalId)?.status === "pending") {
         if (this.approvals) this.approvals.resolve(approvalId, "revoke", { note: reason });
         else {
@@ -707,7 +748,42 @@ export class AcpExecutor implements TaskExecutor {
     if (requested && VALID_ACP_AGENT_IDS.has(requested as AcpAgentPresetId)) {
       return requested as AcpAgentPresetId;
     }
-    return this.config.agentId ?? "agy";
+    return this.config.agentId ?? DEFAULT_ACP_AGENT_ID;
+  }
+
+  private async handleElicitation(
+    request: TaskExecutionRequest, pooled: PooledAcpSession, attemptId: string, req: AcpElicitationRequest,
+  ): Promise<AcpElicitationResponse> {
+    const bridge = this.permissionBridge;
+    if (!bridge || req.mode !== "form" || !pooled.busy || pooled.cancelled
+      || (req.sessionId && req.sessionId !== pooled.acpSessionId)
+      || (request.isAuthorized && !request.isAuthorized())) return { action: "decline" };
+    const questions = parseElicitationForm(req.requestedSchema);
+    if (!questions) return { action: "decline" };
+
+    const { workSessionId, agentId } = pooled;
+    const taskRevision = request.workSession.taskRevision ?? 1;
+    const ttl = Math.max(10, bridge.approvalTtlMs ?? 30 * 60_000);
+    const expiresAtMs = Date.now() + ttl;
+    const details = {
+      acpPermission: true, acpElicitation: true, riskLevel: "safe", canRemember: false,
+      workSessionId, agentId, taskRevision, attemptId, dataClass: request.dataClass,
+      acpSessionId: pooled.acpSessionId, requestId: req.requestId, toolCallId: req.toolCallId,
+      toolKind: "elicitation", message: req.message, questions,
+    };
+    const input: Parameters<SideEffectLedger["createApproval"]>[0] = {
+      kind: "confirmation", sessionId: workSessionId, taskId: workSessionId, taskRevision, attemptId,
+      title: "ACP 表单提问", summary: req.message || questions[0]!.question, details,
+      bindingHash: crypto.createHash("sha256").update(JSON.stringify(details)).digest("hex"),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+    const approval = this.approvals ? this.approvals.create(input) : bridge.ledger.createApproval(input);
+    return new Promise(resolve => {
+      const expiryTimer = setTimeout(() => this.expirePendingPermission(approval.id), ttl);
+      expiryTimer.unref?.();
+      this.pendingPermissions.set(approval.id, { workSessionId, questions, expiresAtMs, expiryTimer, resolve });
+      if (!this.approvals) bridge.onInboxUpdated?.(approval.id);
+    });
   }
 
   private async handlePermissionRequest(
@@ -733,7 +809,10 @@ export class AcpExecutor implements TaskExecutor {
     const traceId = traceInfo?.traceId ?? null;
     const parentSpanId = traceInfo?.parentSpanId ?? null;
     const toolTitle = redactAcpPreviewText(req.toolCall?.title || req.toolCall?.name || req.title || "外部代理操作", 160);
-    const { isShell, toolKind, toolName } = isShellPermissionRequest(req);
+    const { isShell: shellTool, toolKind, toolName } = isShellPermissionRequest(req);
+    const hints = extractAcpToolAnnotations(req.toolCall);
+    const isShell = shellTool || (hints?.readOnlyHint === true
+      && RAW_INPUT_COMMAND_KEYS.some(key => req.toolCall?.rawInput?.[key] !== undefined));
     const command = isShell ? extractAcpPermissionCommand(req) : null;
     const action: AcpActionInfo = { toolTitle, command, toolKind: isEditAcpRequest(toolKind, toolName) ? "edit" : toolKind };
     const effectiveMode = runtimeContext?.effectiveMode ?? "accept-edits";
@@ -796,7 +875,10 @@ export class AcpExecutor implements TaskExecutor {
     const risk = isShell ? classifyAcpShellRisk(command ?? "", execCwd, boundary?.writeRoots, boundary, shell) : null;
     const deleting = DELETE_TOOL_KINDS.has(toolKind) || DELETE_TOOL_NAME_RE.test(toolName);
     const editing = !isShell && isEditAcpRequest(toolKind, toolName);
-    const reading = !deleting && !editing && (isShell ? risk?.level === "read" : ["read", "search", "think"].includes(toolKind));
+    const destructive = hints?.destructiveHint === true || deleting || risk?.level === "hard_red_line";
+    const externalWrite = /(?:send|publish|upload|submit|post)(?:_|$)/.test(toolName);
+    const reading = !destructive && !editing && (isShell ? risk?.level === "read"
+      : ["read", "search", "think"].includes(toolKind) || (hints?.readOnlyHint === true && !externalWrite));
     const forced = runtimeContext?.forced ?? environment !== "host";
     const roots = reading ? boundary?.readRoots : boundary?.writeRoots;
     const outside = (!reading || forced) && requestPaths.some(p => !isPathInsideBaseDir(p, execCwd)
@@ -806,12 +888,13 @@ export class AcpExecutor implements TaskExecutor {
         || (!reading && /(?:^|\/)assistant\/src\/kernel(?:\/|$)/i.test(path.resolve(execCwd, p)))) ? "sensitive_path"
       : risk?.level === "hard_red_line" && !risk.confirmation ? risk.reason
       : outside && forced ? "outside_boundary" : undefined;
+    const riskLevel = destructive || hardDeny === "sensitive_path" ? "destructive" : reading ? "safe" : "risky";
     const effect = risk?.confirmation ?? (deleting ? "delete" : reading ? "read"
-      : editing ? "write" : /(?:send|publish|upload|submit|post)(?:_|$)/.test(toolName) ? "external_write" : "execute");
+      : editing ? "write" : externalWrite ? "external_write" : "execute");
     const keys = extractUnparsedCommandFamilyKeys(shell?.inspection ?? "");
     const family = permissionFamily(toolKind, toolName, isShell, command, keys, risk?.level);
     // Family rules can restrict every matching command. Grants bind to the exact cwd, argv and paths.
-    const permissionFamilyKey = family && !hardDeny && !risk?.confirmation && !deleting && effect !== "external_write"
+    const permissionFamilyKey = family && !hardDeny && riskLevel !== "destructive" && effect !== "external_write"
       ? `${family}:${exactActionFingerprint}` : null;
     const rememberablePattern = permissionFamilyKey && !isHardRedLineAllowPattern(`acp:${permissionFamilyKey}`)
       ? `acp:${permissionFamilyKey}` : null;
@@ -827,7 +910,7 @@ export class AcpExecutor implements TaskExecutor {
       environment: environment === "isolated" && !isShell && !editing && !reading ? "host" : environment,
       interaction: runtimeContext?.foreground ? "foreground" : "background",
       authorization: sessionGrant ? "explicit" : "none",
-      requiresConfirmation: outside || risk?.confirmation === "execute" || (editing && !requestPaths.length && environment === "host")
+      requiresConfirmation: destructive || outside || risk?.confirmation === "execute" || (editing && !requestPaths.length && environment === "host")
         || (!isShell && !editing && !reading && !family),
       grantTarget: rememberablePattern ?? "",
     };
@@ -889,7 +972,7 @@ export class AcpExecutor implements TaskExecutor {
       attemptId,
       expiresAt: new Date(expiresAtMs).toISOString(),
       details: {
-        dataClass,
+        dataClass, riskLevel, canRemember: Boolean(rememberablePattern),
         ...(permCarrier ? { _trace: permCarrier } : {}),
         acpPermission: {
           requestId: req.requestId,
@@ -904,7 +987,7 @@ export class AcpExecutor implements TaskExecutor {
           worktreePath: runtimeContext?.worktreePath ?? null,
           permissionFamilyKey,
           rememberablePattern,
-          canRemember: Boolean(rememberablePattern),
+          riskLevel, canRemember: Boolean(rememberablePattern),
           taskRevision,
           attemptId,
           grantConsumedAt: null,
@@ -1073,7 +1156,10 @@ export class AcpExecutor implements TaskExecutor {
     let worktree: WorktreeHandle | null = null;
     let execCwd = requestedCwd;
 
-    if (explicitWorktreePath) {
+    if (starting.worktree) {
+      worktree = starting.worktree;
+      execCwd = worktree.worktreePath;
+    } else if (explicitWorktreePath) {
       if (!fs.existsSync(explicitWorktreePath) || !fs.statSync(explicitWorktreePath).isDirectory()) {
         throw new Error(
           `隔离工作树目录已不存在（可能已在提案结束或驳回后清理）：${explicitWorktreePath}。无法原地继续，请在「自主进化记录」中点击「重试」或重新发起任务。`,
@@ -1112,12 +1198,13 @@ export class AcpExecutor implements TaskExecutor {
       return { aborted: true };
     }
 
+    const preset = getAcpAgentPreset(agentId);
     const client = new AcpStdioClient({
       command: launch.binaryPath,
       args: launch.args,
       cwd: execCwd,
       baseEnv: augmentAcpLaunchEnv(baseEnv, launch.binaryPath),
-      allowGeminiApiKey: agentId === "agy",
+      allowGeminiApiKey: preset.allowGeminiApiKey,
       onFrame,
       onExit: () => {
         const cur = this.pool.get(workSessionId);
@@ -1137,8 +1224,13 @@ export class AcpExecutor implements TaskExecutor {
       return { aborted: true as const };
     };
 
+    let creatingSession = false;
     try {
-      const init = await client.initialize();
+      const init = await client.initialize(preset.supportsFormElicitation ? {
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} },
+        },
+      } : {});
       if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
 
       const mcpServers = this.config.mcpServers ?? [];
@@ -1146,7 +1238,7 @@ export class AcpExecutor implements TaskExecutor {
       let sessionModes: AcpSessionNewResult["modes"] | undefined;
       let isNewSession = false;
 
-      if (request.externalConversationId && init.agentCapabilities?.loadSession !== false) {
+      if (!starting.poisonRetried && request.externalConversationId && init.agentCapabilities?.loadSession !== false) {
         try {
           const loaded = await client.loadSession({
             sessionId: request.externalConversationId,
@@ -1176,7 +1268,12 @@ export class AcpExecutor implements TaskExecutor {
       }
 
       if (!acpSessionId) {
+        creatingSession = true;
         const created = await client.newSession({ cwd: execCwd, mcpServers });
+        if (preset.detectPoisonedModelTable && isEmptySessionModelConfig(created)) {
+          throw new Error("ACP session/new: must specify a valid model (empty model selector)");
+        }
+        creatingSession = false;
         acpSessionId = created.sessionId;
         sessionModes = created.modes;
         isNewSession = true;
@@ -1311,6 +1408,13 @@ export class AcpExecutor implements TaskExecutor {
         return await abortStartup();
       }
       await client.close(1000);
+      if (creatingSession && preset.detectPoisonedModelTable && !starting.poisonRetried
+        && isPoisonedModelTableError(err) && this.isAttemptStillAuthorized(starting, request)) {
+        starting.poisonRetried = true;
+        await Bun.sleep(this.config.poisonRetryDelayMs ?? 250);
+        if (!this.isAttemptStillAuthorized(starting, request)) return abortStartup();
+        return this.acquireOrCreateSession(request, agentConfig, starting, onFrame);
+      }
       if (worktree?.isolated && !starting.externallyManagedWorktree) cleanupWorktreeIsolation(worktree, { force: false });
       throw err;
     }
@@ -1387,6 +1491,7 @@ export class AcpExecutor implements TaskExecutor {
         })
       : null;
     const onFrame = frameRecorder ? (ev: AcpRawFrameEvent) => frameRecorder.record(ev) : undefined;
+    let contextUsage: AcpTaskExecutionResult["contextUsage"];
     let acpAgentsContractInjected = false;
     let acpAgentsContractHash: string | null = null;
     const finalizeAcpTrace = (info: {
@@ -1456,6 +1561,7 @@ export class AcpExecutor implements TaskExecutor {
             stopReason: info.stopReason ?? null,
             error: info.error ? info.error.slice(0, 300) : null,
             ...(info.pooled?.configWarnings?.length ? { configWarnings: info.pooled.configWarnings } : {}),
+            ...(contextUsage && { contextUsage }),
             agentsContractInjected: acpAgentsContractInjected,
             ...(acpAgentsContractHash ? { agentsContractHash: acpAgentsContractHash } : {}),
             worktree: wtInfo,
@@ -1702,10 +1808,19 @@ export class AcpExecutor implements TaskExecutor {
       }
     };
 
+    const preset = getAcpAgentPreset(agentId);
+    const activeToolIds = new Set<string>();
     const onUpdate = (event: AcpSessionUpdateEvent) => {
       if (event.sessionId && event.sessionId !== pooled.acpSessionId) return;
       const u = event.update;
       const kind = u.sessionUpdate;
+      if (kind === "usage_update") {
+        if (typeof u.used === "number" && typeof u.size === "number"
+          && Number.isFinite(u.used) && Number.isFinite(u.size) && u.used >= 0 && u.size > 0) {
+          contextUsage = { used: u.used, size: u.size };
+        }
+        return;
+      }
       if (kind === "agent_message_chunk") {
         const text = !Array.isArray(u.content) && typeof u.content?.text === "string" ? u.content.text : "";
         if (text) {
@@ -1743,6 +1858,8 @@ export class AcpExecutor implements TaskExecutor {
 
         const { args, extractedCommand, toolKind } = buildStructuredAcpToolArgs(u, prev?.args, hint);
         const status = normalizeAcpToolStatus(u.status, prev?.status);
+        if (status === "pending") activeToolIds.add(tcId);
+        else activeToolIds.delete(tcId);
         if (!prev || u.rawInput) turnTracker.lastAction = { toolTitle: rawLabel, toolKind, command: extractedCommand };
 
         const freshPreview = extractAcpResultPreview(u);
@@ -1754,10 +1871,11 @@ export class AcpExecutor implements TaskExecutor {
         const effectiveToolName = (u.name || hint?.name || rawLabel || prevShortName).trim().toLowerCase();
         const isMutatingFileTool = isEditAcpRequest(toolKind, effectiveToolName)
           || DELETE_TOOL_KINDS.has(toolKind) || DELETE_TOOL_NAME_RE.test(effectiveToolName);
-        const isReadOnly = !isMutatingFileTool && (extractedCommand !== null
+        const annotations = extractAcpToolAnnotations(hint);
+        const isReadOnly = !annotations?.destructiveHint && !isMutatingFileTool && (extractedCommand !== null
           ? classifyAcpShellRisk(extractedCommand, pooled.cwd, pooled.boundary.writeRoots, pooled.boundary,
               parseShellAction(extractedCommand, pooled.cwd, args)).level === "read"
-          : ["read", "search", "think"].includes(toolKind));
+          : ["read", "search", "think"].includes(toolKind) || annotations?.readOnlyHint === true);
         const sideEffect = !isReadOnly && (isMutatingFileTool || extractedCommand !== null || prev?.sideEffect !== false);
         // B1 + B9: Stage mutating paths by toolCallId while pending/running so locations emitted
         // on `tool_call` (pending) are preserved when `tool_call_update` (completed) omits locations,
@@ -1835,12 +1953,15 @@ export class AcpExecutor implements TaskExecutor {
           : draftRecord;
         toolMap.set(tcId, finalRecord);
         syncAcpToolSpan(tcId, finalRecord, toolKind);
-        request.onProgress?.({ toolName, stepState: status, conversationId: pooled.acpSessionId });
+        const toolSummary = buildLiveAcpToolSummary(u, hint, rawLabel, extractedCommand, args);
+        request.onProgress?.({ toolName, ...(toolSummary ? { toolSummary } : {}), stepState: status, conversationId: pooled.acpSessionId });
       }
     };
 
     let bridgeError: string | undefined;
-    pooled.client.setHandlers({
+    const attachHandlers = () => pooled.client.setHandlers({
+      onElicitationRequest: preset.supportsFormElicitation
+        ? req => this.handleElicitation(request, pooled, attemptId, req) : undefined,
       onPermissionError: error => {
         bridgeError = "权限请求处理失败：" + redactAcpPreviewText(error instanceof Error ? error.message : String(error), 180);
       },
@@ -1890,24 +2011,25 @@ export class AcpExecutor implements TaskExecutor {
     let stopReason = "unknown";
     let usage: ExternalExecutorUsage | undefined;
 
-    const projectedPrompt = request.prompt + (request.sourceContext?.(true) ?? "");
-    const acpPrompt = isNewSession
-      ? prependAcpAgentsContract(projectedPrompt, request.agentsContract)
-      : { prompt: projectedPrompt, injected: false, contractHash: null };
-    acpAgentsContractInjected = acpPrompt.injected;
-    acpAgentsContractHash = acpPrompt.contractHash;
-    if (acpPrompt.injected) {
-      onFrame?.({
-        direction: "meta",
-        eventKind: "agents_contract_injected",
-        method: "session/prompt",
-        payload: { contractHash: acpPrompt.contractHash },
-      });
-    }
+    const sendPrompt = () => {
+      if (!this.isAttemptStillAuthorized(starting, request) || pooled.cancelled) throw new Error("Superseded ACP attempt");
+      attachHandlers();
+      const projectedPrompt = request.prompt + (request.sourceContext?.(true) ?? "");
+      const acpPrompt = isNewSession
+        ? prependAcpAgentsContract(projectedPrompt, request.agentsContract)
+        : { prompt: projectedPrompt, injected: false, contractHash: null };
+      acpAgentsContractInjected = acpPrompt.injected;
+      acpAgentsContractHash = acpPrompt.contractHash;
+      if (acpPrompt.injected) {
+        onFrame?.({
+          direction: "meta",
+          eventKind: "agents_contract_injected",
+          method: "session/prompt",
+          payload: { contractHash: acpPrompt.contractHash },
+        });
+      }
 
-    try {
-      if (request.isAuthorized && !request.isAuthorized()) throw new Error("Superseded ACP attempt");
-      const promptRes = await pooled.client.prompt(
+      return pooled.client.prompt(
         pooled.acpSessionId,
         [{ type: "text", text: acpPrompt.prompt }],
         {
@@ -1915,14 +2037,64 @@ export class AcpExecutor implements TaskExecutor {
           softStallMs,
           hardStallMs,
           isPaused: () => this.hasPendingPermissionForSession(workSessionId),
-          onSoftStall: ({ idleMs }) => {
+          hasActiveToolCalls: preset.earlyUsageBeforeToolCall
+            ? () => activeToolIds.size > 0 : undefined,
+          onSoftStall: ({ idleMs, waitingOnTools }) => {
             request.onProgress?.({
-              stepState: `stalled:${Math.round(idleMs / 1000)}s`,
+              stepState: `${waitingOnTools ? "waiting_on_tools" : "stalled"}:${Math.round(idleMs / 1000)}s`,
               conversationId: pooled.acpSessionId,
             });
           },
         },
       );
+    };
+
+    try {
+      let promptRes;
+      try {
+        promptRes = await sendPrompt();
+      } catch (err) {
+        if (!preset.detectPoisonedModelTable || starting.poisonRetried || !isPoisonedModelTableError(err)
+          || pooled.cancelled || pooled.shutdown || !this.isAttemptStillAuthorized(starting, request)
+          || this.hasPendingPermissionForSession(workSessionId) || turnTracker.backgroundBlocked || bridgeError
+          || turnTracker.lastFailure || Array.from(toolMap.values()).some(tool => tool.sideEffect)) throw err;
+
+        // Transfer ownership of the same worktree while the broken process is replaced.
+        starting.poisonRetried = true;
+        starting.worktree = pooled.worktree;
+        starting.externallyManagedWorktree = pooled.externallyManagedWorktree;
+        starting.client = null;
+        this.starting.set(workSessionId, starting);
+        pooled.busy = false;
+        try {
+          await this.evictSession(workSessionId, true, true);
+          this.sessionAllowedKeys.delete(workSessionId);
+          await Bun.sleep(this.config.poisonRetryDelayMs ?? 250);
+          if (!this.isAttemptStillAuthorized(starting, request)) {
+            pooled.cancelled = true;
+            throw err;
+          }
+          const fresh = await this.acquireOrCreateSession(request, agentConfig, starting, onFrame);
+          if ("aborted" in fresh) {
+            pooled.cancelled = true;
+            throw err;
+          }
+          pooled = fresh.pooled;
+          pooled.busy = true;
+          effectiveMode = fresh.effectiveMode;
+          isNewSession = fresh.isNewSession;
+          textParts.length = 0;
+          finalTurnTextParts.length = 0;
+          activeToolIds.clear();
+          toolCallHints.clear();
+          contextUsage = undefined;
+          onFrame?.({ direction: "meta", eventKind: "acp.poisoned_session_recovered",
+            method: "session/prompt", payload: { agentId, workSessionId } });
+        } finally {
+          if (this.starting.get(workSessionId) === starting) this.starting.delete(workSessionId);
+        }
+        promptRes = await sendPrompt();
+      }
       stopReason = typeof promptRes?.stopReason === "string" && promptRes.stopReason.trim()
         ? promptRes.stopReason.trim()
         : "unknown";
@@ -2099,6 +2271,7 @@ export class AcpExecutor implements TaskExecutor {
       diffSummary,
       handoffMetadata,
       externalUsage: usage,
+      ...(contextUsage && { contextUsage }),
       ...(configWarnings ? { configWarnings } : {}),
     };
 

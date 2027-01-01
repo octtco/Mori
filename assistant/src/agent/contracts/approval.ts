@@ -18,7 +18,7 @@ export interface AcpPermissionPort {
   hasPendingPermission(approvalId: string): boolean;
   resolvePermission(
     approvalId: string, decision: "approved" | "rejected" | "cancelled" | "expired",
-    optionId?: string, options?: { allowSimilar?: boolean; remember?: boolean },
+    optionId?: string, options?: Pick<ResolutionOptions, "allowSimilar" | "remember" | "note" | "answers">,
   ): boolean;
   grantSessionApprovalKey(workSessionId: string, permissionFamilyKey: string): void;
 }
@@ -26,6 +26,7 @@ export interface AcpPermissionPort {
 export type ApprovalDecision = "approve" | "reject" | "expire" | "revoke";
 export interface ResolutionOptions {
   note?: string;
+  answers?: Record<string, unknown>;
   remember?: boolean;
   allowSimilar?: boolean;
   optionId?: string;

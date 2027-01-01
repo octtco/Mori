@@ -10,7 +10,36 @@ export interface AcpPermissionOption {
   kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" | string;
 }
 
+export interface AcpElicitationRequest {
+  requestId: string | number;
+  sessionId: string;
+  mode: string;
+  message: string;
+  requestedSchema: unknown;
+  toolCallId?: string;
+}
+
+export type AcpElicitationResponse =
+  | { action: "accept"; content: Record<string, unknown> }
+  | { action: "decline" | "cancel" };
+
+export interface AcpStructuredQuestion {
+  id: string;
+  question: string;
+  multiSelect: boolean;
+  options: Array<{ value: string; label: string; description?: string }>;
+  allowsText: boolean;
+  fieldKey: string | null;
+  otherKey: string | null;
+}
+
 export interface AcpToolCallInfo {
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
   toolCallId?: string;
   title?: string;
   name?: string;
@@ -56,6 +85,10 @@ export interface AcpAgentPresetMeta {
   defaultArgs: readonly string[];
   envBinKey: string | null;
   extraCandidatePaths?: readonly string[];
+  supportsFormElicitation?: boolean;
+  detectPoisonedModelTable?: boolean;
+  earlyUsageBeforeToolCall?: boolean;
+  allowGeminiApiKey?: boolean;
   supportsSandboxFlag?: boolean;
   supportsSkipPermissionsFlag?: boolean;
   supportsLoginStatusCheck?: boolean;

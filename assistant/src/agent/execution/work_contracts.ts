@@ -1,5 +1,5 @@
 import type {
-  NodeExecutionPolicy, SessionRecord, StoredDataClass, StructuredFactCard, TraceRootKind, WorkHandoffContext,
+  NodeExecutionPolicy, SessionRecord, StoredDataClass, StructuredFactCard, TraceRootKind, WorkHandoffContext, WorkLiveProgressSnapshot,
 } from "../../types.ts";
 import type { TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
 import type { ExecutionModeIntent, ExecutionOutcome, ExecutionSource } from "../contracts/execution.ts";
@@ -57,15 +57,7 @@ export interface WorkAcceptance {
   review?: WorkReview;
 }
 
-export interface WorkLiveProgress {
-  stage: "starting" | "thinking" | "tool" | "streaming" | "stalled" | "finishing";
-  toolName?: string | null;
-  stepState?: string | null;
-  textSnippet?: string | null;
-  thoughtSnippet?: string | null;
-  stalled?: boolean;
-  updatedAt: string;
-}
+export type WorkLiveProgress = WorkLiveProgressSnapshot;
 
 export interface WorkScopeViolation {
   violatedFiles: string[];

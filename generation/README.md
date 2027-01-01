@@ -12,6 +12,9 @@
 | [D004](./D004-evolution-apply-blocked.md) | `self_evolution_service.ts`, `evolution_git.ts`, `server/routes/{approvals,evolution}.ts` | 审批后失败持久化 `apply_blocked` + 三态 `MERGE_HEAD` | 丢失审批态、把 git 报错误判为无合并冲突 |
 | [D005](./D005-relay-502-idle-timeout.md) | `server/server.ts`, `ops-huawei` Caddy | `Bun.serve` `idleTimeout: 120` 配 Caddy `keepalive 30s` | 空闲 10s 后反向代理复用断链触发 POST 502 |
 | [D006](./D006-zero-cycle-dag-and-modular-architecture.md) | `agent/{contracts,model_wire,policy,server/routes}/`, `bootstrap/`, `tests/support/architecture/` | AST 三图零环 DAG + 窄依赖领域路由 + 分阶段组合根 | 循环依赖回流、路由遮蔽、巨型入口高扇出耦合 |
+| [D007](./D007-acp-resilience-and-elicitation.md) | `policy/acp_registry.ts`, `orchestration/executors/acp_*.ts`, `execution/execution_boundary.ts` | 注册表声明式 ACP 弹性开关 + 表单提问降级 `decline` + MCP 破坏性注解硬拦 | `-32601` 炸断整轮、副作用重放、破坏性 MCP 误放行 |
+| [D008](./D008-ui-table-sugar-unified-siu.md) | `cards/siu/{ui_table_sugar,inline-cards}.ts`, `cards/siu/prompt/guide.ts` | `ui` 表格简写单围栏编译进 SIU `<card>` + 无损回退原表 + 零静态提示词膨胀 | 双引擎分裂、后续交互卡 `range` 偏移、Prompt Cache 膨胀 |
+| [D009](./D009-work-live-progress-and-identity.md) | `execution/work_{contracts,sessions}.ts`, `executors/acp_executor.ts`, `server/routes/work.ts` | 内置/ACP 后台任务统一上报实时代理进度 + `/api/work` 内存快照 + 先扫后截脱敏 | 后台盲等、WS 序号反序、重连丢进度、跨分片密钥泄漏 |
 
 ## 怎么记（保持轻量）
 

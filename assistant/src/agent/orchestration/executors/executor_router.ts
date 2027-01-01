@@ -924,28 +924,31 @@ export class WorkExecutorRouter implements TaskExecutor {
     nodePolicy?: NodeExecutionPolicy;
   }): {
     executorName: string;
+    agentId?: string;
     budgetCapMode: BudgetCapMode;
     isExternal: boolean;
   } {
     const settings = this.getSettings();
     const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings, params.taskKind);
     const isExternal = selected === this.acpExecutor;
-    if (isExternal) {
+    const agentId = isExternal ? this.resolveTargetAcpAgentId(settings, params.explicitExecutor, params.acpAgentId) : undefined;
+    if (agentId) {
       const route = this.resolveNodeRoute(params);
       if (this.remoteNodeExecutor && !route.isLocal) {
         return {
           executorName: this.remoteNodeExecutor.name,
+          agentId,
           budgetCapMode: this.remoteNodeExecutor.budgetCapMode,
           isExternal: true,
         };
       }
       if (params.allowDisabled !== true) {
-        const targetAgentId = this.resolveTargetAcpAgentId(settings, params.explicitExecutor, params.acpAgentId);
-        this.assertAcpAgentEnabled(settings, targetAgentId);
+        this.assertAcpAgentEnabled(settings, agentId);
       }
     }
     return {
       executorName: selected.name,
+      agentId,
       budgetCapMode: selected.budgetCapMode ?? "hard_cap",
       isExternal,
     };

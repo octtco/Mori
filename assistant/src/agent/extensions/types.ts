@@ -87,7 +87,7 @@ export interface TaskExecutionRequest {
   /** Re-resolve at dispatch, never serialize the projection in a task brief. */
   sourceContext?: (external: boolean) => string;
   handoffContext?: WorkHandoffContext | null;
-  onProgress?: (event: { textDelta?: string; thoughtDelta?: string; toolName?: string; stepState?: string; conversationId?: string }) => void;
+  onProgress?: (event: { textDelta?: string; thoughtDelta?: string; toolName?: string; toolSummary?: string; stepState?: string; conversationId?: string }) => void;
 }
 export interface ExternalExecutorUsage {
   inputTokens: number;
@@ -138,6 +138,7 @@ export interface TaskExecutor {
     nodePolicy?: NodeExecutionPolicy;
   }): {
     executorName: string;
+    agentId?: string;
     budgetCapMode: BudgetCapMode;
     isExternal: boolean;
   };
