@@ -225,6 +225,15 @@ export class AcpStdioClient {
     onPermissionRequest?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
     onFrame?: (event: AcpRawFrameEvent) => void;
   }): void {
+    // Partial updates merge handlers. An empty set explicitly ends the turn.
+    if (!Object.keys(handlers).length) {
+      this.updateHandler = undefined;
+      this.onPermissionError = undefined;
+      this.elicitationHandler = undefined;
+      this.permissionHandler = undefined;
+      this.frameHandler = undefined;
+      return;
+    }
     if ("onSessionUpdate" in handlers) this.updateHandler = handlers.onSessionUpdate;
     if ("onPermissionError" in handlers) this.onPermissionError = handlers.onPermissionError;
     if ("onElicitationRequest" in handlers) this.elicitationHandler = handlers.onElicitationRequest;
@@ -285,7 +294,7 @@ export class AcpStdioClient {
     }
   }
 
-  private writeFrame(payload: Record<string, unknown>, eventKind?: string): void {
+  private writeFrame(payload: Record<string, unknown>, eventKind?: string, diagnosticPayload?: Record<string, unknown>): void {
     if (!this.isAlive() || !this.child.stdin || this.child.stdin.destroyed) {
       throw new Error("ACP stdin is closed.");
     }
@@ -294,7 +303,7 @@ export class AcpStdioClient {
       rpcId: (typeof payload.id === "string" || typeof payload.id === "number") ? payload.id : null,
       method: typeof payload.method === "string" ? payload.method : (eventKind ?? null),
       eventKind,
-      payload,
+      payload: diagnosticPayload ?? payload,
     });
     this.child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
@@ -393,7 +402,9 @@ export class AcpStdioClient {
           result = { action: "decline" };
         }
       }
-      if (this.isAlive()) this.writeFrame({ jsonrpc: "2.0", id, result }, "elicitation_response");
+      if (this.isAlive()) this.writeFrame({ jsonrpc: "2.0", id, result }, "elicitation_response", {
+        jsonrpc: "2.0", id, result: { action: result.action, fieldCount: result.action === "accept" ? Object.keys(result.content).length : 0 },
+      });
       return;
     }
     if (method === "session/request_permission") {

@@ -47,6 +47,17 @@ export {
   formatCrossWorkerHandoffBlock,
 } from "./work_spec_parser.ts";
 
+function projectLiveProgress(progress: WorkLiveProgress, restricted: boolean, workSessionId: string): WorkLiveProgress {
+  if (!restricted) return { ...progress, textSnippet: null, thoughtSnippet: null };
+  const { stage, agentId, agentLabel, executor, toolName, stepState, stalled, startedAt, updatedAt } = progress;
+  return {
+    stage, agentId, agentLabel, executor, stepState, stalled, startedAt, updatedAt,
+    title: "受限事务 #" + workSessionId.slice(-4),
+    toolName: toolName && /^(?:acp:[\w-]+:)?[a-zA-Z_][\w.-]{0,63}$/.test(toolName) ? toolName : null,
+    toolSummary: null, textSnippet: null, thoughtSnippet: null,
+  };
+}
+
 const ACP_AGENT_EXECUTOR_CHOICES = new Set<string>(["agy", "claude_code", "codex", "opencode", "pi", "custom"]);
 
 function resolveExplicitExecutorChoice(executor?: WorkExecutorChoice, acpAgentId?: string | null): WorkExecutorChoice | undefined {
@@ -145,7 +156,8 @@ export class RuntimeTaskExecutor implements TaskExecutor {
     const onProgress = request.onProgress;
     if (!onProgress) return this.run(request);
     // Finish broadcasting the original event before progress emits a higher WebSocket sequence.
-    const progress: typeof onProgress = (signal) => queueMicrotask(() => onProgress(signal));
+    let active = true;
+    const progress: typeof onProgress = (signal) => queueMicrotask(() => { if (active) onProgress(signal); });
     const unsubscribe = this.runtime.subscribe((ev) => {
       if (!("sessionId" in ev) || ev.sessionId !== request.workSession.id) return;
       switch (ev.type) {
@@ -158,6 +170,7 @@ export class RuntimeTaskExecutor implements TaskExecutor {
     try {
       return await this.run(request);
     } finally {
+      active = false;
       unsubscribe();
     }
   }
@@ -371,10 +384,10 @@ export class WorkSessionManager {
   public getActiveAttemptId(workSessionId: string): string | null { return this.activeAttempts.get(workSessionId)?.attemptId ?? null; }
   public getLiveProgress(workSessionId: string): WorkLiveProgress | null {
     const entry = this.liveProgress.get(workSessionId);
-    return entry ? { ...entry } : null;
+    return entry ? projectLiveProgress(entry, this.db.getSession(workSessionId)?.dataClass === "restricted", workSessionId) : null;
   }
   public listLiveProgress(): Record<string, WorkLiveProgress> {
-    return Object.fromEntries(Array.from(this.liveProgress, ([id, progress]) => [id, { ...progress }]));
+    return Object.fromEntries(Array.from(this.liveProgress.keys(), id => [id, this.getLiveProgress(id)!]));
   }
   public isRunning(workSessionId: string): boolean {
     const cur = this.running.get(workSessionId);
@@ -1697,6 +1710,7 @@ export class WorkSessionManager {
       sourceMessageIds?: readonly string[];
       callerScope?: ChannelDataScope;
       temporaryOverride?: Omit<TemporaryConstraintOverride, "taskRevision">;
+      privateGuidance?: boolean;
       keepPendingClarification?: boolean;
       clearPendingClarification?: boolean;
       remainingQuestion?: string;
@@ -1724,7 +1738,7 @@ export class WorkSessionManager {
       && this.sideEffects.getApproval(options.approvalGrantId)?.status !== "approved") {
       throw new Error("指定审批尚未批准或已失效，无法恢复事务。");
     }
-    this.db.appendAuditEvent({ eventType: `work.control_${action}`, sessionId: workSessionId, actor: options?.actor ?? "user", dataClass: session.dataClass, payload: { note: note ?? null } });
+    this.db.appendAuditEvent({ eventType: `work.control_${action}`, sessionId: workSessionId, actor: options?.actor ?? "user", dataClass: session.dataClass, payload: { note: options?.privateGuidance ? null : note ?? null } });
     const disclosedSideEffects = this.sideEffects.listExecutions(workSessionId, 100)
       .filter((e) => e.sideEffect && (e.status === "completed" || e.status === "unknown" || e.status === "pending"))
       .map((e) => ({ id: e.id, toolName: e.toolName, status: e.status }));
@@ -1863,7 +1877,7 @@ export class WorkSessionManager {
 
     let updateId: string | null = null;
     if ((action === "update" || action === "resume") && note?.trim()) {
-      const text = pendingQ ? `用户已回复澄清问题「${pendingQ}」：${note.trim()}` : note.trim();
+      const text = pendingQ && !options?.privateGuidance ? `用户已回复澄清问题「${pendingQ}」：${note.trim()}` : note.trim();
       if (action === "update" && session.status === "paused") {
         // UX4 + D: Record user-supplied info durably while keeping the task paused (0 executions).
         rememberNotes(spec, [text]);
@@ -2334,13 +2348,13 @@ export class WorkSessionManager {
       if (updates.length) rememberNotes(initSpec, updates);
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
     }
+    let progressOpen = true;
     const WORK_PROGRESS_THROTTLE_MS = 250;
     let lastProgressEmitAt = 0;
     let progressEmitTimer: ReturnType<typeof setTimeout> | null = null;
-    const secrets = this.getDynamicSecrets?.();
     const safeProgressText = (raw: string): string => {
-      // Inspect before clipping, including credentials split across adjacent model deltas.
-      if (classifyLocalSensitivity(raw).level === "secret" || redactSecretString(raw, secrets).replacedCount
+      // Inspect the original tool preview before whitespace normalization or clipping.
+      if (classifyLocalSensitivity(raw).level === "secret" || redactSecretString(raw, this.getDynamicSecrets?.()).replacedCount
         || /\b(?:sk-|gh[pousr]_|github_pat_|Bearer\s+\S|(?:api[_-]?key|token|secret|password|passwd)\s*[:=])/i.test(raw)) {
         return "[redacted]";
       }
@@ -2362,14 +2376,16 @@ export class WorkSessionManager {
       startedAt,
       updatedAt: startedAt,
     };
-    const appendSnippet = (previous: string | null | undefined, delta?: string) => {
-      if (!delta || previous === "[redacted]") return previous;
-      return safeProgressText((previous ?? "") + delta).slice(-220);
+    const publishSnapshot = (cur: SessionRecord | null) => {
+      latestProgress = projectLiveProgress(latestProgress, dataClass === "restricted" || cur?.dataClass === "restricted", workSessionId);
+      this.liveProgress.set(workSessionId, latestProgress);
     };
     const emitLiveWorkProgress = () => {
+      if (!progressOpen) return;
       try {
         const cur = this.db.getSession(workSessionId);
         if (this.fenceFailure(fence, cur)) return;
+        publishSnapshot(cur);
         lastProgressEmitAt = Date.now();
         const ev: RuntimeEvent = {
           type: "work.updated",
@@ -2397,7 +2413,6 @@ export class WorkSessionManager {
         progressEmitTimer.unref?.();
       }
     };
-    this.liveProgress.set(workSessionId, latestProgress);
     scheduleLiveWorkProgress(true);
     let agentsContract: string | undefined;
     if (target.isExternal && this.identity) {
@@ -2440,9 +2455,11 @@ export class WorkSessionManager {
             return this.projectSources(initSpec, outbound || external);
           },
           onProgress: (ev) => {
-            if (this.fenceFailure(fence)) return;
+            if (!progressOpen) return;
+            const cur = this.db.getSession(workSessionId);
+            if (this.fenceFailure(fence, cur)) return;
             const hasSignal = Boolean(ev.toolName || ev.textDelta || ev.thoughtDelta || ev.stepState);
-            if (!hasSignal) return;
+            if (!hasSignal) return publishSnapshot(cur);
             const previous = latestProgress;
             const isStallSignal = ev.stepState?.startsWith("stalled:") === true;
             const waiting = ev.stepState?.startsWith("waiting_on_tools:");
@@ -2457,7 +2474,7 @@ export class WorkSessionManager {
 
             let toolSummary = toolChanged || startsTool ? null : previous.toolSummary;
             if (ev.toolSummary !== undefined) {
-              toolSummary = safeProgressText(ev.toolSummary.replace(/\s+/g, " ").trim()).slice(0, 100) || null;
+              toolSummary = safeProgressText(ev.toolSummary).replace(/\s+/g, " ").trim().slice(0, 100) || null;
             }
             latestProgress = {
               ...previous,
@@ -2465,12 +2482,10 @@ export class WorkSessionManager {
               toolName,
               toolSummary,
               stepState: ev.stepState ?? null,
-              textSnippet: appendSnippet(previous.textSnippet, ev.textDelta),
-              thoughtSnippet: appendSnippet(previous.thoughtSnippet, ev.thoughtDelta),
               stalled: isStallSignal,
               updatedAt: new Date().toISOString(),
             };
-            this.liveProgress.set(workSessionId, latestProgress);
+            publishSnapshot(cur);
             scheduleLiveWorkProgress((isStallSignal && !previous.stalled) || stage !== previous.stage || toolChanged);
           },
         }),
@@ -2522,6 +2537,7 @@ export class WorkSessionManager {
       finishAttemptTrace("error", { error: errorMessage.slice(0, 300) }, "work_attempt_exception");
       throw err;
     } finally {
+      progressOpen = false;
       if (progressEmitTimer) {
         clearTimeout(progressEmitTimer);
         progressEmitTimer = null;
@@ -2659,6 +2675,10 @@ export class WorkSessionManager {
     const spec = parseTaskSpec(latest.taskSpecJson);
     const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
     if (effectiveDataClass !== latest.dataClass) this.db.updateSessionDataClass(workSessionId, effectiveDataClass);
+    if (effectiveDataClass === "restricted") {
+      const progress = this.liveProgress.get(workSessionId);
+      if (progress) this.liveProgress.set(workSessionId, projectLiveProgress(progress, true, workSessionId));
+    }
     let state = this.workState(workSessionId, result.toolExecutions);
     const steerPause = this.steerPauseReasons.get(attempt.id) ?? "";
     if (steerPause) this.steerPauseReasons.delete(attempt.id);

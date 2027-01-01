@@ -4,9 +4,9 @@
 
 ## 决定
 - 延续 [D003](./D003-acp-boundaries-and-stall.md)：`supportsFormElicitation`、`detectPoisonedModelTable`、`earlyUsageBeforeToolCall` 全部集中声明在 `policy/acp_registry.ts`，`arch_guard.test.ts` 同步将 `acp_executor.ts` 与 `acp_resilience.ts` 纳入禁止散写预设字面量守卫。
-- 入站 `elicitation/create` 在无处理器、Schema 非法或回调异常时一律回 `{ action: "decline" }`，绝不回 JSON-RPC `-32601`；等待人工回答期间暂停 `softStallMs`/`hardStallMs`/`timeoutMs` 计时。
-- 模型表毒化自愈最多自动重试 1 次，且仅在无挂起审批、未取消、**无已执行副作用工具**时触发，重建进程期间原地过户同一 `worktree` 所有权。
-- 识别 MCP 工具注解 `destructiveHint` / `readOnlyHint` 并扩充高置信凭据路径；凡 `destructiveHint: true`、删除类、硬红线或敏感路径均标 `riskLevel: "destructive"`，禁止自动放行、禁用 `canRemember` 与 `allowSimilar`。
+- 入站 `elicitation/create` 在无处理器、Schema 非法、无人值守 `evolution`/`evolution_review` 任务或回调异常时一律回 `{ action: "decline" }`，绝不回 JSON-RPC `-32601`；表单题数/选项设上限并脱敏，必填与合法选项在审批事务提交前经 `execution/elicitation_answer.ts` 严格校验（非法回 400 保持 pending），`elicitation_response` 诊断帧仅记 `action`/`fieldCount` 不落明文 `content`，拒绝续聊说明亦与 `public` 审计备注隔离。
+- 模型表毒化自愈最多自动重试 1 次，且仅在尚未发生任何权限交互、表单提问或工具调用时触发；重建期间过户同一 `worktree` 所有权并在失权/中止时显式清理托管工作树。
+- 外部 MCP 注解**只升不降**：仅允许 `destructiveHint: true` 将风险抬升为 `destructive`（禁自动放行、禁 `canRemember`/`allowSimilar`），严禁从 `annotations`/`rawInput._meta`/`rawOutput._meta` 读取 `readOnlyHint` 将未知工具降级为 `read` 或 `sideEffect: false`；非 Shell 工具的嵌入式命令仅做危险拦截不授予只读 Shell 权限。
 
 ## 为什么不换回旧方案
 - **不对 `elicitation/create` 返回 `-32601`**：`agy` 会将 RPC 报错视为致命中断直接中止整轮，而非优雅跳过提问。

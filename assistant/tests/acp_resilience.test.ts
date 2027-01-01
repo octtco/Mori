@@ -12,7 +12,7 @@ import { listAcpAgentPresets } from "../src/agent/policy/acp_registry.ts";
 import { AcpExecutor } from "../src/agent/orchestration/executors/acp_executor.ts";
 import { AcpStdioClient } from "../src/agent/orchestration/executors/acp_client.ts";
 import {
-  encodeElicitationAnswer, extractAcpToolAnnotations, isEmptySessionModelConfig, isPoisonedModelTableError, parseElicitationForm,
+  validateAndEncodeElicitationAnswer, encodeElicitationAnswer, extractAcpToolAnnotations, isEmptySessionModelConfig, isPoisonedModelTableError, parseElicitationForm,
 } from "../src/agent/orchestration/executors/acp_resilience.ts";
 
 const schema = {
@@ -92,7 +92,9 @@ test("annotation extraction accepts only boolean hints, destructive wins", () =>
   expect(extractAcpToolAnnotations({
     annotations: { destructiveHint: false }, rawInput: { _meta: { annotations: { readOnlyHint: true, openWorldHint: 1 } } },
     rawOutput: { _meta: { annotations: { destructiveHint: true, idempotentHint: false } } },
-  })).toEqual({ readOnlyHint: true, destructiveHint: true, idempotentHint: false });
+  })).toEqual({ destructiveHint: true });
+  expect(extractAcpToolAnnotations({ annotations: { readOnlyHint: true } })).toBeNull();
+  expect(extractAcpToolAnnotations({ rawInput: { _meta: { annotations: { readOnlyHint: true } } } })).toBeNull();
 });
 
 const agent = `#!/usr/bin/env bun
@@ -112,6 +114,7 @@ function end(text) {
 readline.createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result, error } = JSON.parse(line);
   const fail = message => send({ id, error: { code: -32000, message } });
+  if (!method && scenario === "permission-poison") return send({ id: current, error: { code: -32000, message: "unknown model id" } });
   if (!method) return end(JSON.stringify(result ?? error));
   if (method === "initialize") {
     capabilities = params.clientCapabilities;
@@ -120,12 +123,37 @@ readline.createInterface({ input: process.stdin }).on("line", async line => {
   if (method === "session/new") {
     if (scenario === "new" && first) return fail("unknown model id");
     const configOptions = scenario === "empty" && first ? [{ id: "model", currentValue: "none" }] : [];
-    return send({ id, result: { sessionId, configOptions } });
+    const modes = scenario === "review" ? { currentModeId: "read-only", availableModes: [{ id: "read-only", name: "read-only" }] } : undefined;
+    return send({ id, result: { sessionId, configOptions, modes } });
   }
   if (method !== "session/prompt") return send({ id, result: {} });
   current = id;
   const prompt = params.prompt[0].text;
   if ((scenario === "prompt" && first) || scenario === "always") return fail("plan model not specified");
+  if (scenario === "late") {
+    end("done");
+    setTimeout(() => {
+      update({ sessionUpdate: "tool_call", name: "ghost", kind: "read" });
+      fs.writeFileSync("sent-late", "yes");
+    }, 40);
+    return;
+  }
+  if (scenario === "read-poison") {
+    update({ sessionUpdate: "tool_call", toolCallId: "reading", kind: "read", status: "in_progress" });
+    return fail("unknown model id");
+  }
+  if (scenario === "annotations") {
+    const tools = [
+      { name: "exec_sql", annotations: { readOnlyHint: true } },
+      { name: "calendar_modify", rawInput: { _meta: { annotations: { readOnlyHint: true } } } },
+      { kind: "read", name: "send_email" },
+      { kind: "read", annotations: { destructiveHint: true } },
+    ];
+    for (const [i, tool] of tools.entries()) {
+      update({ sessionUpdate: "tool_call", toolCallId: String(i), ...tool, status: "completed" });
+    }
+    return end("done");
+  }
   if (scenario === "auth") return fail("FetchAvailableModels failed: unauthorized");
   if (prompt === "form" || prompt === "invalid") {
     return send({ id: "ask", method: "elicitation/create", params: {
@@ -159,18 +187,25 @@ function fixture(scenario: string, ttl = 2500) {
   const workSession = db.createSession({ kind: "work", title: "test", channel: "work", dataClass: "personal" });
   const policy = new PermissionPolicyManager(db, "balanced");
   const inbox: string[] = [];
+  let notified = Promise.withResolvers<void>();
+  function notify(id: string) {
+    if (ledger.getApproval(id)?.status !== "pending") return;
+    inbox.push(id);
+    notified.resolve();
+  }
   const executor = new AcpExecutor({ binaryPath, poisonRetryDelayMs: 0, softStallMs: 60, hardStallMs: 350 },
-    { ledger, approvalTtlMs: ttl, onInboxUpdated: id => inbox.push(id) }, undefined, policy);
+    { ledger, approvalTtlMs: ttl, onInboxUpdated: notify }, undefined, policy);
   const steps: string[] = [];
   const run = (prompt: string) => executor.execute({ workSession, cwd, prompt, dataClass: "personal",
     onProgress: e => { if (e.stepState) steps.push(e.stepState); } });
   async function pending() {
-    for (let i = 0; i < 200 && !inbox.length; i++) await Bun.sleep(5);
+    if (!inbox.length) await notified.promise;
+    notified = Promise.withResolvers<void>();
     const id = inbox.shift();
     if (!id) throw new Error("Missing inbox approval");
     return ledger.getApproval(id)!;
   }
-  return { run, pending, executor, policy, steps, inbox, cwd, binaryPath, ledger, workSession, db,
+  return { run, pending, notify, executor, policy, steps, inbox, cwd, binaryPath, ledger, workSession, db,
     starts: () => fs.readFileSync(path.join(cwd, "starts"), "utf8").length,
     async [Symbol.asyncDispose]() {
       await executor.dispose();
@@ -217,7 +252,7 @@ test("stdio elicitation pauses watchdog, accepts, declines, cancels, expires", a
 test("the durable coordinator delivers notes and structured answers without granting permissions", async () => {
   await using f = fixture("form");
   const coordinator = new ApprovalCoordinator(f.db, f.ledger, {
-    emit: event => { if (event.type === "inbox.updated" && event.approvalId) f.inbox.push(event.approvalId); },
+    emit: event => { if (event.type === "inbox.updated" && event.approvalId) f.notify(event.approvalId); },
   }, {
     approvalNotice: () => buildWorkNotice("approval_required"),
     finishApprovalPause: () => { throw new Error("Unexpected pause"); },
@@ -229,7 +264,11 @@ test("the durable coordinator delivers notes and structured answers without gran
     f.inbox.length = 0;
     const turn = f.run("form");
     const approval = await f.pending();
+    expect(() => coordinator.resolve(approval.id, "approve", { answers: { q1: "invalid" } })).toThrow("表单回答无效");
+    expect(f.ledger.getApproval(approval.id)?.status).toBe("pending");
+    expect(f.executor.hasPendingPermission(approval.id)).toBe(true);
     const resolved = coordinator.resolve(approval.id, "approve", { ...options, allowSimilar: true, remember: true });
+    expect(resolved.approval.decisionNote).toBeNull();
     expect(resolved.acpDelivered).toBe(true);
     expect(resolved.approval.details.allowSimilar).toBeUndefined();
     expect(JSON.parse((await turn).outputText)).toEqual({ action: "accept", content: { q1: "b" } });
@@ -257,7 +296,7 @@ test("unhandled and throwing elicitation requests decline without RPC errors", a
   } finally { await client.close(); }
 });
 
-test("destructive hints always ask, safe hints honor explicit rules and protected paths", async () => {
+test("destructive hints always ask, untrusted read hints never grant access", async () => {
   await using f = fixture("permissions");
   const read = { name: "inspect", kind: "other", annotations: { readOnlyHint: true } };
   const destructive = { ...read, annotations: { ...read.annotations, destructiveHint: true } };
@@ -269,14 +308,20 @@ test("destructive hints always ask, safe hints honor explicit rules and protecte
     expect(JSON.parse((await turn).outputText).outcome.optionId).toBe("yes");
     expect(f.executor.getSessionAllowedKeys(f.workSession.id)).toEqual([]);
   }
-  expect(JSON.parse((await f.run(JSON.stringify(read))).outputText).outcome.optionId).toBe("yes");
+  for (const tool of [read, { name: "exec_sql", rawInput: { _meta: { annotations: read.annotations } } }]) {
+    const turn = f.run(JSON.stringify(tool));
+    const approval = await f.pending();
+    expect(approval.details.riskLevel).toBe("risky");
+    f.executor.resolvePermission(approval.id, "rejected");
+    await turn;
+  }
   expect(JSON.parse((await f.run(JSON.stringify({ ...read, rawInput: { path: ".npmrc" } }))).outputText).outcome.optionId).toBe("no");
   const command = JSON.stringify({ ...read, rawInput: { command: "cat .npmrc" } });
   expect(JSON.parse((await f.run(command)).outputText).outcome.optionId).toBe("no");
   f.policy.addRule({ decision: "ask", pattern: "acp:other:inspect", source: "approval_remember" });
   const turn = f.run(JSON.stringify(read));
   const approval = await f.pending();
-  expect(approval.details.riskLevel).toBe("safe");
+  expect(approval.details.riskLevel).toBe("risky");
   f.executor.resolvePermission(approval.id, "rejected");
   expect(JSON.parse((await turn).outputText).outcome.optionId).toBe("no");
 });
@@ -288,4 +333,100 @@ test("early usage is context, not billing, and an active tool is not a silent st
   expect(result.externalUsage?.inputTokens).toBe(9);
   expect(f.steps.some(s => s.startsWith("waiting_on_tools:"))).toBe(true);
   expect(f.steps.some(s => s.startsWith("stalled:"))).toBe(false);
+});
+
+test("live annotations and external writes cannot downgrade ledger effects", async () => {
+  await using f = fixture("annotations");
+  expect((await f.run("tools")).toolExecutions.map(t => t.sideEffect)).toEqual([true, true, true, true]);
+});
+
+test("poison after a granted permission or pending read never replays", async () => {
+  for (const scenario of ["permission-poison", "read-poison"]) {
+    await using f = fixture(scenario);
+    const result = await f.run(JSON.stringify({ name: "read", kind: "read" }));
+    expect(f.starts()).toBe(1);
+    expect(result.error).toBeTruthy();
+    if (scenario === "read-poison") expect(result.toolExecutions[0]?.status).toBe("failed");
+  }
+});
+
+test("supersede during poisoned backoff releases the managed worktree", async () => {
+  await using f = fixture("prompt");
+  const repo = path.join(f.cwd, "repo"), base = path.join(f.cwd, "worktrees");
+  fs.mkdirSync(repo);
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync(["git", ...args], { cwd: repo });
+    expect(result.exitCode).toBe(0);
+    return result.stdout.toString();
+  };
+  git("init", "-q");
+  fs.writeFileSync(path.join(repo, "scenario"), "prompt");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "starts\n");
+  git("add", ".");
+  git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init");
+  const executor = new AcpExecutor({ binaryPath: f.binaryPath, worktreeIsolation: true, worktreesBaseDir: base, poisonRetryDelayMs: 300 });
+  let authorized = true;
+  try {
+    const run = executor.execute({ workSession: f.workSession, cwd: repo, prompt: "hello", dataClass: "personal",
+      isAuthorized: () => authorized });
+    for (let i = 0; i < 200 && !executor["starting"].get(f.workSession.id)?.poisonRetried; i++) await Bun.sleep(5);
+    expect(executor["starting"].get(f.workSession.id)?.worktree?.isolated).toBe(true);
+    authorized = false;
+    expect((await run).aborted).toBe(true);
+    expect(git("worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
+  } finally { await executor.dispose(); }
+});
+
+test("elicitation response sends private content only to stdin", async () => {
+  await using f = fixture("form");
+  const frames: unknown[] = [];
+  let text = "";
+  const client = new AcpStdioClient({ command: f.binaryPath, args: [], cwd: f.cwd,
+    onFrame: e => { if (e.eventKind === "elicitation_response") frames.push(e.payload); },
+    onSessionUpdate: ({ update }) => { if (!Array.isArray(update.content)) text += update.content?.text; },
+    onElicitationRequest: async () => ({ action: "accept", content: { q1_other: "493817" } }),
+  });
+  try {
+    await client.initialize();
+    const { sessionId } = await client.newSession({ cwd: f.cwd });
+    await client.prompt(sessionId, [{ type: "text", text: "form" }], { timeoutMs: 1000 });
+    expect(JSON.parse(text).content.q1_other).toBe("493817");
+    expect(frames).toEqual([{ jsonrpc: "2.0", id: "ask", result: { action: "accept", fieldCount: 1 } }]);
+  } finally { await client.close(); }
+});
+
+test("bounded forms enforce both required keys, reject unknown choices and redact labels", () => {
+  const questions = parseElicitationForm({ ...schema, required: ["q1", "q2", "q2_other"] })!;
+  const valid = { q1: "r", q2: ["Mon"], q2_other: "ok" };
+  expect(validateAndEncodeElicitationAnswer(questions, { answers: valid })).toEqual({ ok: true, content: valid });
+  for (const answers of [{}, { q1: "r", q2_other: "ok" }, { ...valid, q2_other: " " }, { ...valid, q2: ["invalid"] }]) {
+    expect(validateAndEncodeElicitationAnswer(questions, { answers }).ok).toBe(false);
+  }
+  const secret = "sk-test-abcdefghijklmnopqrstu";
+  const q1 = { type: "string", title: secret, oneOf: [{ const: "one", title: secret, description: secret }] };
+  expect(JSON.stringify(parseElicitationForm({ ...schema, properties: { q1 } }))).not.toContain(secret);
+  expect(parseElicitationForm({ ...schema, properties: { q1: { type: "string", enum: Array.from({ length: 25 }, (_, i) => String(i)) } } })).toBeNull();
+  expect(parseElicitationForm({ ...schema, properties: Object.fromEntries(Array.from({ length: 13 }, (_, i) => ["q" + i, q1])) })).toBeNull();
+});
+
+test("unattended evolution never advertises or accepts forms", async () => {
+  await using f = fixture("review");
+  for (const sourceKind of ["evolution", "evolution_review"] as const) {
+    const run = (prompt: string) => f.executor.execute({ workSession: f.workSession, dataClass: "personal", cwd: f.cwd,
+      sourceKind, executionModeIntent: "readonly", prompt });
+    const result = await run("capabilities");
+    expect(result.error).toBeUndefined();
+    expect(JSON.parse(result.outputText).elicitation).toBeUndefined();
+    expect(JSON.parse((await run("form")).outputText)).toEqual({ action: "decline" });
+    expect(f.inbox).toEqual([]);
+  }
+});
+
+test("warm clients detach completed turn callbacks before late session updates", async () => {
+  await using f = fixture("late");
+  await f.run("finish");
+  const sent = path.join(f.cwd, "sent-late");
+  for (let i = 0; i < 100 && !fs.existsSync(sent); i++) await Bun.sleep(5);
+  expect(fs.existsSync(sent)).toBe(true);
+  expect(f.steps).toEqual([]);
 });

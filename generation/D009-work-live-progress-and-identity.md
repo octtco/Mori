@@ -6,8 +6,8 @@
 ## 决定
 
 1. `WorkLiveProgressSnapshot`（向后兼容可选字段）携带 `agentId`、`agentLabel`、`executor`、`title`、`toolSummary`、`startedAt`；任务启动时立即发首条 `stage: "starting"` 的 `work.updated`，并经 `GET /api/work` 暴露 `liveProgress` 内存快照供重连恢复。
-2. 内置 `RuntimeTaskExecutor` 订阅 `runtime` 事件转发工具/思考/流式进度，且通过 `queueMicrotask` 延迟派发进度事件。
-3. 所有进度摘要与滚动片段（含跨 delta 拼接）必须先经过 `classifyLocalSensitivity` + `redactSecretString` + 常见凭证模式检查，命中即锁定 `"[redacted]"`，再做长度截断。
+2. 内置 `RuntimeTaskExecutor` 订阅 `runtime` 事件经 `queueMicrotask`（带 `active` 守卫）转发进度；`AcpExecutor` 在 `finally` 立刻置 `turnActive = false` 并 `setHandlers({})` 解绑热池回调，配合 `runWorkPass` 的 `progressOpen` 守卫彻底杜绝迟到帧复活幽灵进度。
+3. 所有实时进度摘要必须先按完整原文做 `classifyLocalSensitivity` + `redactSecretString`（含动态密钥）再截断，全域不广播 `textSnippet`/`thoughtSnippet`；`dataClass === "restricted"` 任务（含运行中提级）一律强制投影为脱敏骨架（匿名标题、零 `toolSummary`）。
 
 ## 为什么不换回旧方案
 

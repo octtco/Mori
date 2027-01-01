@@ -1,3 +1,5 @@
+import type { AcpStructuredQuestion } from "../contracts/acp.ts";
+import { ElicitationValidationError, validateAndEncodeElicitationAnswer } from "./elicitation_answer.ts";
 import fs from "node:fs";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { SideEffectLedger } from "../../kernel/tool_gateway.ts";
@@ -145,6 +147,10 @@ export class ApprovalCoordinator {
       const error = expired ? "审批已过期，任务已暂停。" : decision === "approve" ? this.invalidReason(a) : null;
       const status = error || decision === "expire" || decision === "revoke" ? "expired"
         : decision === "approve" ? "approved" : "rejected";
+      if (status === "approved" && a.details.acpElicitation) {
+        const validation = validateAndEncodeElicitationAnswer(a.details.questions as AcpStructuredQuestion[], options);
+        if (!validation.ok) throw new ElicitationValidationError(validation.error);
+      }
       const pattern = meta.rememberablePattern;
       const remember = options.remember === true && meta.canRemember && !!pattern && !isHardRedLineAllowPattern(pattern)
         && this.policy.evaluateTargets([pattern])?.decision !== "ask";
@@ -159,9 +165,9 @@ export class ApprovalCoordinator {
         ...(options.device ? { resolvedByDevice: options.device } : {}),
         ...(options.allowSimilar && meta.canRemember ? { allowSimilar: true } : {}),
         ...(remember ? { remember: true } : {}),
-        ...(options.optionId ? { selectedOptionId: options.optionId } : {}),
+        ...(options.optionId && !a.details.acpElicitation ? { selectedOptionId: options.optionId } : {}),
       });
-      const approval = this.ledger.resolveApproval(id, status, error ?? options.note, decision === "revoke" ? "revoked" : status);
+      const approval = this.ledger.resolveApproval(id, status, error ?? (a.details.acpElicitation ? undefined : options.note), decision === "revoke" ? "revoked" : status);
       let message: MessageRecord | undefined;
       if (status !== "approved" && meta.resumableBackground) {
         const reason = error ?? (status === "rejected" ? "操作已拒绝，任务已暂停。" : "审批已失效，任务已暂停。");
