@@ -17,10 +17,14 @@ interface LocalExecOptions {
 
 const sandbox = "/usr/bin/sandbox-exec";
 const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+// /usr/bin/python3 is an xcrun shim that needs process-fork, which stays denied.
+const macPythonDirs = ["/Library/Developer/CommandLineTools/usr/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"];
 const profile = `(version 1)
 (deny default)
 (allow process-exec sysctl-read file-read-metadata)
+(allow file-read-data (literal "/"))
 (allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/System/Library") (subpath "/Library/Developer")
+  (subpath "/Applications/Xcode.app/Contents/Developer") (subpath "/private/var/db/timezone")
   (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (literal "/private/etc/localtime"))
 (allow file-read* file-write* (subpath (param "ROOT")))
 (allow file-write-data (literal "/dev/null"))`;
@@ -87,7 +91,9 @@ export function createLocalExecTool(options: LocalExecOptions = {}): ToolHandler
       throw new Error("Unsupported executable. Use structured diagnostics or python3 -I -c.");
     }
     if (bin === "python3" && (argv[1] !== "-I" || argv[2] !== "-c" || !argv[3]?.trim())) throw new Error("Expected python3 -I -c SCRIPT");
-    const executable = systemPath.split(":").map(root => path.join(root, bin)).find(file => fs.existsSync(file));
+    const dirs = systemPath.split(":");
+    if (process.platform === "darwin" && bin === "python3") dirs.unshift(...macPythonDirs);
+    const executable = dirs.map(root => path.join(root, bin)).find(file => fs.existsSync(file));
     if (!executable) throw new Error(`Unavailable executable: ${bin}`);
     const risk = classifyLocalShellRisk(command);
     const environment = !read && canSandbox() ? "isolated" : "host";

@@ -17,6 +17,7 @@ import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { formatConstraintsForPromptWithMeta, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { isTruncatedFinishReason } from "../model_wire/conversation.ts";
+import { formatLocalTimeAnchor } from "../model_wire/time.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { ApprovalCoordinatorPort } from "../contracts/approval.ts";
@@ -119,17 +120,22 @@ function rememberNotes(spec: WorkTaskSpec, notes: string[]): void {
   spec.confirmedNotes = merged.slice(-12);
 }
 
-function composeWorkPrompt(spec: WorkTaskSpec, executions: ReturnType<SideEffectLedger["listExecutions"]>, updates: string[]): string {
+function composeWorkPrompt(
+  spec: WorkTaskSpec, executions: ReturnType<SideEffectLedger["listExecutions"]>, updates: string[], initial: boolean,
+): string {
+  const basePrompt = [
+    spec.handoffContext ? formatCrossWorkerHandoffBlock(spec.handoffContext) : "",
+    formatScopeConstraintLines(spec),
+    `当前本机时间：${formatLocalTimeAnchor(new Date())}\n任务目标：${spec.goal}`,
+  ].filter(Boolean).join("\n\n");
+  if (initial && !updates.length) return basePrompt;
+
   const progress = executions.slice(0, 12).map((e) => {
     const detail = e.errorText ?? JSON.stringify(e.result ?? "");
     return `- ${e.toolName} [${e.status}] ${JSON.stringify(e.args).slice(0, 120)} → ${detail.slice(0, 180)}`;
   });
-  const handoffBlock = spec.handoffContext ? formatCrossWorkerHandoffBlock(spec.handoffContext) : "";
-  const scopeBlock = formatScopeConstraintLines(spec);
   return [
-    handoffBlock,
-    scopeBlock,
-    `任务目标：${spec.goal}`,
+    basePrompt,
     `已确认的约束与澄清：\n${spec.confirmedNotes?.join("\n") || "（无）"}`,
     spec.pendingClarification ? `仍待用户确认：${spec.pendingClarification.question}` : "",
     `工具进度（仅作记录，已完成的外部操作不要重复执行，未知结果须先核实）：\n${progress.join("\n") || "（无）"}`,
@@ -2342,11 +2348,7 @@ export class WorkSessionManager {
       this.feedbackLedger.recordResolutionDelivery({ taskId: workSessionId, taskRevision, attemptId: attempt.id, resolution });
     }
     const briefBlock = formattedConstraints?.text ?? "";
-    const handoffBlock = initSpec.handoffContext ? formatCrossWorkerHandoffBlock(initSpec.handoffContext) : "";
-    const scopeBlock = formatScopeConstraintLines(initSpec);
-    const basePrompt = initial && !updates.length
-      ? [handoffBlock, scopeBlock, `任务目标：${initSpec.goal}`].filter(Boolean).join("\n\n")
-      : composeWorkPrompt(initSpec, prior, updates);
+    const basePrompt = composeWorkPrompt(initSpec, prior, updates, initial);
     const prompt = [briefBlock, basePrompt, initSpec.internalReworkInstruction,
       prefix !== undefined ? "上次正文因长度限制中断。请从以下末尾接续，只输出后续正文，不重复操作或前文：\n" + prefix.slice(-2000) : "",
     ].filter(Boolean).join("\n\n");

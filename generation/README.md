@@ -17,6 +17,7 @@
 | [D009](./D009-work-live-progress-and-identity.md) | `execution/work_{contracts,sessions}.ts`, `executors/acp_executor.ts`, `server/routes/work.ts` | 内置/ACP 后台任务统一上报实时代理进度 + `/api/work` 内存快照 + 先扫后截脱敏 | 后台盲等、WS 序号反序、重连丢进度、跨分片密钥泄漏 |
 | [D010](./D010-evolution-readonly-diff-binding.md) | `orchestration/evolution_diff.ts`, `self_evolution_service.ts`, `routes/evolution.ts` | 自进化只读 Diff 接口锁定已验证提交 + 硬链接/引号路径/二进制与先脱敏围栏 | 所审非所合、恢复补丁禁区/二进制绕过、本地路径无法审查 |
 | [D011](./D011-lorebook-and-persona-stage-gate.md) | `execution/{lorebook_*,persona_stage_*}.ts`, `orchestration/lorebook_service.ts`, `routes/lorebooks.ts` | 世界书按需注入 + 角色 3 级物理门禁 + 代码层 `+1`/轮次/`historyFloors` 围栏 | 9B 提前剧透/出戏代号、重置后旧对话重放晋级、`bound` 误变 `global` |
+| [D012](./D012-work-time-anchor-and-seatbelt-sandbox.md) | `model_wire/time.ts`, `execution/work_sessions.ts`, `tools/{macos_pim,local_exec}.ts` | 后台任务/日历本机时间锚点 + Seatbelt 最小 `/` 与时区/直连 `python3` 规则 | 跨天日程触发 `date`、`sandbox-exec` SIGABRT 误降级 `host` 弹审批与 UTC 时区偏移 |
 
 ## 怎么记（保持轻量）
 

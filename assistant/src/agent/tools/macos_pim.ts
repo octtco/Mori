@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, IndeterminateSideEffectError, type ToolHandler } from "../../kernel/tool_gateway.ts";
+import { getLocalTimeAnchor } from "../model_wire/time.ts";
 
 export interface CalendarEventItem { id: string; calendarName: string; title: string; startIso: string; endIso: string; isAllDay?: boolean; notes?: string; }
 export type CalendarEvent = CalendarEventItem;
@@ -518,7 +519,7 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
   return [
     {
       descriptor: {
-        name: "calendar_list_events", description: "只读查看未来 N 天内的本机日历日程（免审批）。",
+        name: "calendar_list_events", description: "只读查看未来 N 天内的本机日历日程（免审批），附当前本机日期、星期与时区。",
         parameters: { type: "object", properties: { daysAhead: { type: "integer", minimum: 1, maximum: 30 } }, additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "personal",
       },
@@ -529,7 +530,8 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
           ...ev,
           ...(typeof ev.isAllDay === "boolean" ? { isAllDay: ev.isAllDay } : {}),
         }));
-        return { output: { backend: backend.backendName, daysAhead: days, events }, dataClass: "personal" };
+        const { nowIso, today, weekday, timeZone } = getLocalTimeAnchor(new Date());
+        return { output: { backend: backend.backendName, daysAhead: days, nowIso, today, weekday, timeZone, events }, dataClass: "personal" };
       },
     },
     {
