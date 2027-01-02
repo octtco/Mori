@@ -52,7 +52,7 @@ export function checkBinding(db: KernelDatabase, gateway: KernelGateway, session
 function estimateHistoryTokens(messages: ModelStreamRequest["messages"]): number {
   let chars = 0;
   for (const m of messages) chars += m.content.length;
-  return Math.ceil(chars * 0.8);
+  return Math.ceil(chars * 0.85);
 }
 
 function localRpSamplingDefaults(
@@ -62,16 +62,16 @@ function localRpSamplingDefaults(
 ): Record<string, unknown> | null {
   if (!cacheLane || !/^(?:chat|group):/.test(cacheLane) || /:(?:director|alcor)$/.test(cacheLane)) return null;
   const hasPriorAssistant = messages.some(m => m.role === "assistant");
-  const historyCtx = hasPriorAssistant ? Math.min(720, Math.max(64, estimateHistoryTokens(messages))) : 0;
+  const historyCtx = hasPriorAssistant ? Math.min(2048, Math.max(64, estimateHistoryTokens(messages))) : 0;
   if (binding.runtime === "mlx" || (binding.runtime === "openai_compatible" && /(?:mlx|mxfp)/i.test(binding.model))) {
     return {
-      temperature: 0.80,
+      temperature: 0.85,
       top_p: 0.90,
       min_p: 0.05,
-      ...(historyCtx > 0 ? { presence_penalty: 0.42, presence_context_size: historyCtx } : {}),
+      ...(historyCtx > 0 ? { presence_penalty: 1.25, presence_context_size: historyCtx } : {}),
     };
   }
-  return { temperature: 0.80, top_p: 0.90, ...(hasPriorAssistant ? { presence_penalty: 0.42 } : {}) };
+  return { temperature: 0.85, top_p: 0.90, ...(hasPriorAssistant ? { presence_penalty: 1.25 } : {}) };
 }
 
 /** Pure loopback local inference without turn_traces / TraceStore writes (reused by foreground turns and private background distillation). */

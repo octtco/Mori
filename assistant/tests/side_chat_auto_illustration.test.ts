@@ -13,7 +13,7 @@ import { resolveSideChatCapabilities } from "../src/agent/cognition/side_chat_po
 import { createInlineImageTagFilter } from "../src/agent/execution/inline_image_tag.ts";
 import { LocalImageService, validateLanEndpointUrl, type ImageFetch } from "../src/agent/execution/local_image_service.ts";
 import {
-  buildDirectorTranslationMessages, buildImageWorkflow, buildTranslationMessages, planDirectorImage, planImage, sanitizeTags,
+  buildDirectorTranslationMessages, buildImageWorkflow, buildTranslationMessages, extractLocationHint, planDirectorImage, planImage, sanitizeTags,
 } from "../src/agent/execution/local_image_workflow.ts";
 
 const cleanups: (() => void)[] = [];
@@ -206,6 +206,23 @@ describe("local image boundaries", () => {
     expect(sanitizeTags("camera angle front-on, wine‑red hair", 1, "她拿着相机")).toBe("camera angle front-on, wine-red hair");
     expect(sanitizeTags("1girl, long legs, close up, floor, speech bubble, text", 1)).toBe("1girl, long legs, cowboy shot, floor");
     expect(sanitizeTags("1girl, amber eyes, close-up, smiling", 1)).toBe("1girl, amber eyes, close-up, smiling");
+  });
+
+  test("bathtub details survive bathroom hints in both regular and SnapRef prompts", () => {
+    const previousLocation = extractLocationHint("她在浴缸里");
+    expect(previousLocation).toBe("浴室浴缸");
+    for (const [sceneZh, background, previous] of [
+      ["她轻轻闭眼", "warm light", previousLocation],
+      ["她轻轻闭眼", "dim bathroom", previousLocation],
+      ["她在浴室的浴缸里轻轻闭眼", "dim bathroom", undefined],
+    ] as const) {
+      const plan = planImage(JSON.stringify({ people_count: 1, scene_zh: sceneZh, action: "eyes closed", background }),
+        sceneZh, "auto", { previousLocation: previous });
+      for (const prompt of [plan.tags, plan.snaprefPrompt]) {
+        expect(prompt).toContain("bathtub");
+        expect(prompt).toContain("warm bath water");
+      }
+    }
   });
 
   test("off-screen address stays portrait while visible interaction and male traits preserve two bodies", () => {
@@ -711,7 +728,7 @@ describe("local_only image pipeline", () => {
     expect(llm[0]).toContain("仅输出文本，不调用工具。");
     expect(llm[0]).not.toMatch(/酒红|琥珀/);
     expect(JSON.parse(llm[0]!)).toMatchObject({
-      temperature: 0.80, top_p: 0.90, min_p: 0.05,
+      temperature: 0.85, top_p: 0.90, min_p: 0.05,
     });
     expect(JSON.parse(llm[0]!).presence_penalty).toBeUndefined();
     expect(JSON.parse(llm[0]!).xtc_probability).toBeUndefined();
@@ -1184,11 +1201,33 @@ describe("local_only image pipeline", () => {
       expect(String(walkGraph["6"]?.inputs.text)).toContain("purple eyes");
       expect(String(walkGraph["6"]?.inputs.text)).toContain("narrow alluring eyes");
       expect(String(walkGraph["6"]?.inputs.text)).not.toContain("black hair");
+      expect(String(walkGraph["6"]?.inputs.text)).not.toContain("hair between eyes");
       expect(String(walkGraph["6"]?.inputs.text)).not.toContain("glossy skin highlights");
       expect(String(walkGraph["7"]?.inputs.text)).toContain("phone, smartphone, cellphone");
       expect(String(walkGraph["7"]?.inputs.text)).toContain("floating hand, 1boy, male hand");
       expect(String(walkGraph["7"]?.inputs.text)).toContain("oily skin");
       expect(String(walkGraph["7"]?.inputs.text)).toContain("big eyes");
+    }
+
+    // 1c. Mentioning multiple building venues in dialogue ("一楼酒廊 + 地下泡池") never merges a hot spring tub into the bar scene
+    const tourPlan = planDirectorImage(
+      JSON.stringify({
+        should_draw: true, style: "night", people_count: 1, framing: "medium", male_presence: "none",
+        clothing: "black velvet lace dress", action: "holding perfume bottle, tilting head",
+        expression: "soft smile, alluring gaze", background: "warm lamp, marble wall",
+        scene_en: "She tilts her head holding a perfume bottle in the lounge bar.",
+        scene_zh: "江瑶在一楼吧台前轻晃香水瓶微笑",
+      }),
+      "我带你逛逛这栋公馆吧，一楼是酒廊吧台，地下还有恒温泡池。",
+      "anima_uncle_ai",
+      { expectedSolo: true, userMessage: "带我逛逛吧", speakerAppearance: "成年冻龄成熟高挑御姐，偏分及腰乌黑长卷发、狭长暗紫眼" },
+    );
+    expect(tourPlan.shouldDraw).toBe(true);
+    if (tourPlan.shouldDraw) {
+      const tourGraph = buildImageWorkflow(tourPlan, 304, { snaprefImage: "pa_ref_jy.png" });
+      expect(String(tourGraph["6"]?.inputs.text)).toContain("marble bar counter");
+      expect(String(tourGraph["6"]?.inputs.text)).not.toContain("hot spring bath");
+      expect(String(tourGraph["6"]?.inputs.text)).not.toContain("hair between eyes");
     }
 
     // 2. Non-Uncle-AI Anima LoRA style (anima_rda) stays on Base + rda_anima_v3.0 even if snaprefImage passed

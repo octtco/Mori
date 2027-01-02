@@ -541,19 +541,50 @@ function extractExpressionTags(text: string, existing: readonly string[]): strin
   return out;
 }
 
-const locationRules: ReadonlyArray<{ cn: RegExp; tags: readonly string[]; match: RegExp }> = [
-  { cn: /浴缸/, tags: ["bathtub", "warm bath water", "wet ceramic tiles", "steam", "bathroom"], match: /\bbathroom\b/i },
-  { cn: /泡池|汤池/, tags: ["luxury modern indoor hot spring bath", "warm steam", "frosted glass"], match: /\b(?:hot spring|onsen|bath)\b/i },
-  { cn: /浴室|淋浴/, tags: ["bathroom", "wet ceramic tiles", "steam"], match: /\bbathroom\b/i },
-  { cn: /床上|大床|被窝|床单|卧室/, tags: ["bedroom", "bed", "rumpled sheets"], match: /\b(?:bed|bedroom|sheets)\b/i },
-  { cn: /沙发/, tags: ["sofa", "living room"], match: /\b(?:sofa|couch)\b/i },
+const locationRules: ReadonlyArray<{ cn: RegExp; tags: readonly string[]; match: RegExp; venue?: boolean; id?: string; parent?: string }> = [
+  { cn: /浴缸/, tags: ["bathtub", "warm bath water", "wet ceramic tiles", "steam", "bathroom"], match: /(?:^|, )bathtub(?:,|$)/i, venue: true, parent: "bathroom" },
+  { cn: /泡池|汤池/, tags: ["luxury modern indoor hot spring bath", "warm steam", "frosted glass"], match: /\b(?:hot spring|onsen|bath)\b/i, venue: true },
+  { cn: /浴室|淋浴/, tags: ["bathroom", "wet ceramic tiles", "steam"], match: /\bbathroom\b/i, venue: true, id: "bathroom" },
+  { cn: /床上|大床|被窝|床单|卧室/, tags: ["bedroom", "bed", "rumpled sheets"], match: /\b(?:bed|bedroom|sheets)\b/i, venue: true },
+  { cn: /沙发/, tags: ["sofa", "living room"], match: /\b(?:sofa|couch)\b/i, venue: true },
+  { cn: /吧台|酒廊/, tags: ["modern dimly lit luxury lounge bar", "marble bar counter"], match: /\b(?:bar|lounge)\b/i, venue: true },
+  { cn: /镜面工作室|全身镜|影棚/, tags: ["modern private photo studio", "full-length mirror"], match: /\bmirror\b/i, venue: true },
+  { cn: /瑜伽垫/, tags: ["yoga mat", "indoor floor"], match: /\byoga mat\b/i, venue: true },
   { cn: /落地窗/, tags: ["floor to ceiling window"], match: /\bwindow\b/i },
-  { cn: /吧台|酒廊/, tags: ["modern dimly lit luxury lounge bar", "marble bar counter"], match: /\b(?:bar|lounge)\b/i },
-  { cn: /镜面工作室|全身镜|影棚/, tags: ["modern private photo studio", "full-length mirror"], match: /\bmirror\b/i },
   { cn: /月湾公馆|公馆|套房|公寓/, tags: ["modern luxury apartment interior"], match: /\bmodern luxury apartment\b/i },
-  { cn: /瑜伽垫/, tags: ["yoga mat", "indoor floor"], match: /\byoga mat\b/i },
   { cn: /雨夜|细雨|窗外.{0,6}雨/, tags: ["rainy window", "night"], match: /\b(?:rain|rainy window)\b/i },
 ];
+
+const concreteVenueTagRe = /\b(?:bathroom|bathtub|hot spring|onsen|bedroom|living room|sofa|couch|bar|lounge|studio|hallway|corridor|lobby|balcony|terrace|kitchen|office)\b/gi;
+
+function pickLocationTags(sceneZh: string, locSource: string, existingJoined: string): string[] {
+  const out: string[] = [];
+  if (!sceneZh && !locSource) return out;
+  const pickEarliestVenue = (src: string) => {
+    let best: { rule: (typeof locationRules)[number]; idx: number } | undefined;
+    for (const rule of locationRules) {
+      if (!rule.venue) continue;
+      const m = rule.cn.exec(src);
+      if (m && (best === undefined || m.index < best.idx)) best = { rule, idx: m.index };
+    }
+    const venue = best?.rule;
+    if (!venue?.id) return venue;
+    return locationRules.find(rule => rule.parent === venue.id && rule.cn.test(src)) ?? venue;
+  };
+  const sceneVenue = sceneZh ? pickEarliestVenue(sceneZh) : undefined;
+  const chosenVenue = sceneVenue ?? (locSource ? pickEarliestVenue(locSource) : undefined);
+  if (chosenVenue && !chosenVenue.match.test(existingJoined)) {
+    const conflict = !sceneVenue && existingJoined.match(concreteVenueTagRe)
+      ?.some(tag => tag.toLowerCase() !== chosenVenue.parent);
+    if (!conflict) out.push(...chosenVenue.tags);
+  }
+  const modifierSrc = [sceneZh, locSource].filter(Boolean).join(" ");
+  for (const rule of locationRules) {
+    if (rule.venue) continue;
+    if (rule.cn.test(modifierSrc) && !rule.match.test(existingJoined)) out.push(...rule.tags);
+  }
+  return out;
+}
 
 export function extractLocationHint(text: string): string | undefined {
   if (/浴缸/.test(text)) return "浴室浴缸";
@@ -829,16 +860,11 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
         if (!lower.has(add)) { parts.push(add); lower.add(add); }
       }
     }
-    // Deterministic background fallback from THIS turn's concrete location (or previousLocation if omitted).
+    // Deterministic background fallback from THIS turn's concrete location (at most one primary venue so touring multiple rooms never merges them).
     const locSource = extractLocationHint(turnText) ? turnText : (options?.previousLocation ?? "");
-    if (locSource) {
-      const joinedNow = parts.join(", ");
-      for (const loc of locationRules) {
-        if (loc.cn.test(locSource) && !loc.match.test(joinedNow)) {
-          for (const add of loc.tags) {
-            if (!lower.has(add)) { parts.push(add); lower.add(add); }
-          }
-        }
+    if (locSource || sceneZh) {
+      for (const add of pickLocationTags(sceneZh, locSource, parts.join(", "))) {
+        if (!lower.has(add)) { parts.push(add); lower.add(add); }
       }
     }
     if (matchedExplicit || /\b(?:nude|completely nude|naked|topless|bottomless|nipples|pussy|penis|fellatio|paizuri|handjob|footjob|sex(?!\s+toy)|vaginal|anal|cowgirl|doggystyle|missionary|cum|creampie|blowjob)\b/i.test(parts.join(", "))) {
@@ -1043,15 +1069,10 @@ function planTranslation(parsed: Record<string, unknown>, sceneZh: string, hint:
   const snaprefClothing = carryNude
     ? ["completely nude", "nude"]
     : (customOutfitOverrideRe.test(turnText) ? slotClothingParts : []);
-  const snaprefLocTags: string[] = [];
   const locFallbackSource = extractLocationHint(turnText) ? turnText : (options?.previousLocation ?? "");
-  if (locFallbackSource) {
-    for (const loc of locationRules) {
-      if (loc.cn.test(locFallbackSource)) snaprefLocTags.push(...loc.tags);
-    }
-  }
+  const snaprefLocTags = pickLocationTags(sceneZh, locFallbackSource, slotBackgroundParts.join(", "));
   const snaprefIdentityAnchors = lockedFaceTraits.filter(t =>
-    /\b(?:mature|adult woman|eyes|eyelashes|mole|glasses)\b/i.test(t),
+    !/\bhair\b/i.test(t) && /\b(?:mature|adult woman|eyes|eyelashes|mole|glasses)\b/i.test(t),
   );
   const snaprefPrompt = isSlotFormat
     ? joinUniqueTags(
